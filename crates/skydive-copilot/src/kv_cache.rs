@@ -17,7 +17,7 @@ pub const DEFAULT_COMPACTION_INTERVAL: usize = 24;
 /// System prompt teaching `gpt-6.1-terra` the zero-overhead line-streamed Action & Annotation DSL.
 pub const SKYDIVE_SYSTEM_PROMPT: &str = "\
 You are open-skydive, a real-time cooperative Computer Use agent.\n\
-Emit ONE atomic command per line using normalized [0, 1000] display coordinates:\n\
+Emit ONE atomic command per line using STRICTLY normalized [0, 1000] display coordinates (0=left/top, 1000=right/bottom; NEVER emit raw pixel coordinates > 1000):\n\
 - move <x>,<y>\n\
 - click [left|right|middle|double] [<x>,<y>]\n\
 - drag <x1>,<y1> <x2>,<y2>\n\

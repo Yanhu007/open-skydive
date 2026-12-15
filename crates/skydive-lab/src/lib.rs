@@ -557,4 +557,115 @@ mod tests {
         let _ = client2.send_event(ClientEvent::SessionStop).await;
         let _ = actor_handle2.await;
     }
+
+    #[tokio::test]
+    async fn out_of_range_normalized_coordinate_aborts_same_batch_text_injection() {
+        use std::sync::Mutex;
+
+        use skydive_platform::{
+            ClientExecutor, ExecutorConfig, ExecutorStatus, InputInjector, PlatformError,
+        };
+        use skydive_proto::MouseButton;
+
+        #[derive(Default)]
+        struct SpyInjector {
+            typed: Mutex<Vec<String>>,
+            clicks: Mutex<usize>,
+        }
+        impl InputInjector for SpyInjector {
+            fn event_tag(&self) -> SyntheticEventTag {
+                SyntheticEventTag::from_nonce(9)
+            }
+            fn move_cursor(&self, _x: f32, _y: f32) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn click(&self, _b: MouseButton, _at: Option<(f32, f32)>) -> Result<(), PlatformError> {
+                *self.clicks.lock().unwrap() += 1;
+                Ok(())
+            }
+            fn scroll(&self, _dy: i32, _dx: i32) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn inject_unicode_text(&self, text: &str) -> Result<(), PlatformError> {
+                self.typed.lock().unwrap().push(text.to_owned());
+                Ok(())
+            }
+            fn press_key(&self, _key: &str) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn hotkey(&self, _keys: &[String]) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn release_all(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
+        }
+
+        let spy = Arc::new(SpyInjector::default());
+        let runner = Arc::new(ScriptedTurnRunner::new(vec![
+            // Turn 1: model emits raw pixel coordinate (1062, 881) followed by text "12*34".
+            vec![
+                CommandBody::Click {
+                    button: MouseButton::Left,
+                    point: Some(Point::new(1062.0, 881.0)),
+                },
+                CommandBody::Text {
+                    content: "12*34".to_owned(),
+                },
+            ],
+            // Turn 2: model corrects to normalized (736, 974) and finishes.
+            vec![
+                CommandBody::Click {
+                    button: MouseButton::Left,
+                    point: Some(Point::new(736.0, 974.0)),
+                },
+                CommandBody::Text {
+                    content: "12*34".to_owned(),
+                },
+                CommandBody::Done {
+                    summary: "Recovered cleanly".to_owned(),
+                },
+            ],
+        ]));
+
+        let mapper = CoordinateMapper::new(vec![DisplayInfo {
+            id: 0,
+            origin_x: 0,
+            origin_y: 0,
+            logical_width: 1512,
+            logical_height: 949,
+            scale_factor: 1.0,
+            is_primary: true,
+        }]);
+        let (mut client, server) = in_memory_pair(32);
+        let actor_handle = tokio::spawn(
+            SessionActor::new(SessionConfig::sidecar("exec-oob"), server, runner).run(),
+        );
+        let _ = client.recv_event().await; // SessionCreated
+
+        let mut executor = ClientExecutor::new(
+            ExecutorConfig::default(),
+            mapper,
+            Arc::clone(&spy) as Arc<dyn InputInjector>,
+            None,
+            None,
+        );
+        let outcome = executor
+            .run_goal(&mut client, "Compute 12*34", ExecutionMode::Act, 5)
+            .await;
+
+        assert_eq!(outcome.status, ExecutorStatus::Completed);
+        // Only the valid Turn 2 click & text executed; Turn 1's stray click & text were aborted!
+        assert_eq!(*spy.clicks.lock().unwrap(), 1);
+        assert_eq!(*spy.typed.lock().unwrap(), vec!["12*34".to_owned()]);
+        assert!(
+            outcome
+                .trace
+                .iter()
+                .any(|t| t.contains("out of normalized [0, 1000] range"))
+        );
+
+        let _ = client.send_event(ClientEvent::SessionStop).await;
+        let _ = actor_handle.await;
+    }
 }

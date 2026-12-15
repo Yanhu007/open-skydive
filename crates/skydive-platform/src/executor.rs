@@ -236,6 +236,7 @@ impl ClientExecutor {
         let mut batch_results: Vec<CommandExecutionResult> = Vec::new();
         let mut current_batch_seq: u64 = 0;
         let mut nacked_current_batch = false;
+        let mut failed_batch_seq: Option<u64> = None;
         let mut overlay_commands = Vec::new();
         let mut trace = Vec::new();
 
@@ -243,6 +244,11 @@ impl ClientExecutor {
             match event {
                 ServerEvent::ComputerCommands { batch_seq, updates } => {
                     current_batch_seq = batch_seq;
+                    if failed_batch_seq == Some(batch_seq) {
+                        // A prior command in this streamed batch failed (e.g. out-of-range coordinate);
+                        // skip remaining dependent commands in the same batch to avoid typing into the wrong app.
+                        continue;
+                    }
                     for upd in updates {
                         if upd.op != CommandUpdateOp::Ready {
                             continue;
@@ -370,6 +376,10 @@ impl ClientExecutor {
                                         exec_ms,
                                     },
                                 });
+                                // Abort remaining commands in this streamed batch so subsequent `text`/`press`
+                                // actions never type into the wrong window after a failed click/move.
+                                failed_batch_seq = Some(batch_seq);
+                                break;
                             }
                         }
                     }
@@ -423,8 +433,10 @@ impl ClientExecutor {
                     if nacked_current_batch {
                         batch_results.clear();
                         nacked_current_batch = false;
+                        failed_batch_seq = None;
                         continue;
                     }
+                    failed_batch_seq = None;
                     if batch_results.is_empty() {
                         let _ = self.injector.release_all();
                         return self.finish_outcome(
@@ -619,6 +631,14 @@ impl ClientExecutor {
     }
 
     fn map_point(&self, point: Point) -> Result<(f32, f32), PlatformError> {
+        if self.config.coord_mode == CoordMode::Normalized1000
+            && (point.x < 0.0 || point.x > 1000.0 || point.y < 0.0 || point.y > 1000.0)
+        {
+            return Err(PlatformError::InputInjection(format!(
+                "coordinate ({},{}) out of normalized [0, 1000] range; use normalized 0..1000 coordinates, not raw pixels",
+                point.x, point.y
+            )));
+        }
         self.mapper
             .to_global_logical(self.config.display_id, point, self.config.coord_mode)
             .ok_or_else(|| {
