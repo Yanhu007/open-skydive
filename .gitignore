@@ -23,6 +23,8 @@ artifacts/
 coverage/
 *.log
 *.profraw
+__pycache__/
+*.pyc
 
 # OS & Editor
 .DS_Store
