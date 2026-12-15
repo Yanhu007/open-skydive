@@ -30,6 +30,7 @@ OpenAI's official `Skydive.app` (`com.openai.sky.dive`) demonstrated a major lea
 | [Wire Protocol, DSL & Host Integration](./docs/design/protocol-and-host-integration.md) | Line-streamed Action DSL grammar, `SkyLink v1` binary/JSON wire schemas, MCP tool contracts (`Codex` / `Claude` / `DeepSeek`), and PM Studio `Host RPC` delegation |
 | [Workspace Layout & Implementation Roadmap](./docs/design/implementation-roadmap.md) | Rust Cargo workspace + Tauri v2 crate boundaries, parallel dependency graph, phased milestones (Phase 1 MVP vs. Phase 2 Voice), and `skydive-lab` benchmark acceptance |
 | [Implementation Plan & Delivery Checklist](./docs/design/implementation-checklist.md) | Stage 0–11 granular delivery checklist tracking completed baseline and remaining Phase 1 / Phase 2 milestones |
+| [Community Evaluation & Benchmarks](./docs/design/evaluation-and-benchmarks.md) | Four-tier Computer Use benchmark taxonomy (ScreenSpot-Pro, OSWorld-G, RedTeamCUA, WAA, OSWorld 2.0) and `skydive-lab` integration plan |
 | [Engineering Guidelines (`CLAUDE.md`)](./CLAUDE.md) | Repository conventions, architectural invariants, security/credential rules, and verification requirements for contributors and AI coding agents |
 
 ---

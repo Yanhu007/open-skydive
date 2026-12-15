@@ -19,6 +19,7 @@ Before implementing or modifying any component, read the corresponding design do
 | Action DSL, `SkyLink v1` wire frames, MCP tools, or PM Studio Host RPC | [docs/design/protocol-and-host-integration.md](docs/design/protocol-and-host-integration.md) |
 | Crate boundaries, dependency order, milestones, or `skydive-lab` benchmarks | [docs/design/implementation-roadmap.md](docs/design/implementation-roadmap.md) |
 | Granular Stage 0–11 delivery checklist and current progress | [docs/design/implementation-checklist.md](docs/design/implementation-checklist.md) |
+| Community benchmarks (ScreenSpot-Pro, RedTeamCUA, WAA, OSWorld) & `skydive-lab` evals | [docs/design/evaluation-and-benchmarks.md](docs/design/evaluation-and-benchmarks.md) |
 
 ## Non-Negotiable Architectural & Safety Invariants
 
