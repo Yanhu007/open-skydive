@@ -1,12 +1,14 @@
 //! Standard MCP Server (`stdio` + Streamable HTTP) and PM Studio Host RPC bridge.
 
 pub mod server;
+pub mod sidecar_backend;
 pub mod tools;
 
 pub use server::{
     JsonRpcError, JsonRpcRequest, JsonRpcResponse, MAX_PIP_HEIGHT, MAX_PIP_WIDTH, McpBackend,
     McpDispatcher, validate_activity_frame,
 };
+pub use sidecar_backend::SidecarMcpBackend;
 pub use tools::{
     ComputerAnnotateArgs, ComputerInspectArgs, ComputerSteerArgs, ComputerTaskArgs,
     McpToolDescriptor, tool_catalog,
@@ -96,5 +98,65 @@ mod tests {
             webp_base64: String::new(),
         };
         assert!(!validate_activity_frame(&too_large));
+    }
+
+    #[test]
+    fn sidecar_mcp_backend_runs_task_and_steer_end_to_end() {
+        use std::sync::Arc;
+
+        use skydive_proto::{CommandBody, Point};
+        use skydive_server::ScriptedTurnRunner;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let runner = Arc::new(ScriptedTurnRunner::new(vec![
+            vec![CommandBody::Move {
+                point: Point::new(100.0, 200.0),
+            }],
+            vec![CommandBody::Done {
+                summary: "Steered done".to_owned(),
+            }],
+        ]));
+        let backend = SidecarMcpBackend::spawn(rt.handle().clone(), "mcp-live", runner, None, None);
+        let dispatcher = McpDispatcher::new(backend);
+
+        let task_resp = dispatcher
+            .handle(JsonRpcRequest {
+                jsonrpc: "2.0".to_owned(),
+                id: Some(json!(10)),
+                method: "tools/call".to_owned(),
+                params: json!({
+                    "name": "computer_task",
+                    "arguments": { "goal": "Open Excel" }
+                }),
+            })
+            .unwrap();
+        let payload: Value = serde_json::from_str(
+            task_resp.result.unwrap()["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(payload["status"], "completed");
+        assert_eq!(payload["steps_executed"], 1);
+
+        let task_id = payload["task_id"].as_str().unwrap().to_owned();
+        let steer_resp = dispatcher
+            .handle(JsonRpcRequest {
+                jsonrpc: "2.0".to_owned(),
+                id: Some(json!(11)),
+                method: "tools/call".to_owned(),
+                params: json!({
+                    "name": "computer_steer",
+                    "arguments": { "task_id": task_id, "instruction": "Use blue chart" }
+                }),
+            })
+            .unwrap();
+        let steer_payload: Value = serde_json::from_str(
+            steer_resp.result.unwrap()["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(steer_payload["status"], "completed");
     }
 }

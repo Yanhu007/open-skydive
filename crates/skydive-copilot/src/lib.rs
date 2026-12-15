@@ -3,6 +3,7 @@
 
 pub mod auth;
 pub mod client;
+pub mod device_auth;
 pub mod kv_cache;
 pub mod sse;
 
@@ -12,6 +13,10 @@ pub use auth::{
 };
 pub use client::{
     COPILOT_VISION_HEADER, CopilotClientError, CopilotResponsesClient, StreamedTurnItem,
+};
+pub use device_auth::{
+    DeviceCodePrompt, DevicePollStatus, GitHubDeviceAuthClient, HostLeaseFetcher,
+    HostRpcTokenProvider, TOKEN_REFRESH_LEAD_MS,
 };
 pub use kv_cache::{
     ConversationPrefix, DEFAULT_COMPACTION_INTERVAL, SKYDIVE_SYSTEM_PROMPT, TemporalVisionBundle,
@@ -110,5 +115,38 @@ mod tests {
             provider.acquire_for_request().await,
             Err(AuthError::Revoked(3))
         ));
+    }
+
+    #[tokio::test]
+    async fn host_rpc_token_provider_caches_refreshes_and_revokes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        let provider = HostRpcTokenProvider::new(Arc::new(move || {
+            let n = calls_clone.fetch_add(1, Ordering::SeqCst) + 1;
+            Box::pin(async move {
+                Ok(HostAuthLease {
+                    bearer_token: format!("tok-{n}"),
+                    profile_generation: n as u64,
+                    expires_at_unix_ms: 9_999_999_999_999,
+                    endpoint: None,
+                })
+            })
+        }));
+
+        let t1 = provider.acquire_for_request().await.unwrap();
+        let t2 = provider.acquire_for_request().await.unwrap();
+        assert_eq!(t1.bearer_secret(), "tok-1");
+        assert_eq!(t2.bearer_secret(), "tok-1");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Revoking generation 1 forces a fresh fetch of generation 2.
+        provider.revoke_generation(1);
+        let t3 = provider.acquire_for_request().await.unwrap();
+        assert_eq!(t3.bearer_secret(), "tok-2");
+        assert_eq!(t3.profile_generation(), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

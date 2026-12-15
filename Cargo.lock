@@ -1231,9 +1231,15 @@ dependencies = [
 name = "skydive-mcp"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "bytes",
  "serde",
  "serde_json",
+ "skydive-copilot",
+ "skydive-platform",
  "skydive-proto",
+ "skydive-server",
+ "skydive-transport",
  "thiserror",
  "tokio",
  "tracing",
