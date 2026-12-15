@@ -16,7 +16,7 @@ open-skydive/
 │   ├── skydive-guardian/           # Tier-1 (<2ms deterministic probe) & Tier-2 (Terra safety check + approvals)
 │   ├── skydive-copilot/            # GitHub OAuth / Host token provider, warm HTTP/2 /responses SSE, KV-cache
 │   ├── skydive-server/             # Axum + Tokio orchestrator (embedded Sidecar or standalone remote server)
-│   ├── skydive-mcp/                # MCP Server (stdio + Streamable HTTP) & PM Studio Host RPC bridge
+│   ├── skydive-mcp/                # MCP Server (stdio + Streamable HTTP) & Host RPC bridge
 │   └── skydive-lab/                # Cross-platform deterministic GUI target app + automated TTFA/DPI benchmarks
 ├── apps/
 │   └── skydive-desktop/            # Tauri v2 shell: non-activating top HUD pill + 60/120fps click-through overlay
@@ -90,7 +90,7 @@ Once Milestone 1 (`skydive-proto` + workspace scaffold) lands, four major tracks
 7. **`build-tauri-hud-overlay` (`apps/skydive-desktop`)**:
    - Top-center draggable non-activating HUD pill (`Ctrl/Opt + Space` toggle, live status label, mid-flight text steering input, `Deliberate`/`Balanced`/`Fast` speed selector, `Pause`/`Stop`) + click-through full-screen 60/120 fps Canvas/WebGL2 overlay (spring-physics virtual cursor, glowing boxes, spotlights, arrows, markdown platters, ink strokes, and near-target `GuardianCard`).
 8. **`build-mcp-and-host-sdk` (`skydive-mcp`)**:
-   - `stdio` and Streamable HTTP MCP server (`computer_task`, `computer_steer`, `computer_annotate`, `computer_clear_annotations`, `computer_inspect`) verified with Codex CLI / Claude / DeepSeek configs, plus `skydive-host-rpc` adapter for PM Studio.
+   - `stdio` and Streamable HTTP MCP server (`computer_task`, `computer_steer`, `computer_annotate`, `computer_clear_annotations`, `computer_inspect`) verified with Codex CLI / Claude / DeepSeek configs, plus `skydive-host-rpc` adapter for custom desktop hosts.
 9. **`build-validation-lab-benchmarks` (`skydive-lab`)**:
    - Deterministic cross-platform GUI harness and automated latency/accuracy verification suite.
 

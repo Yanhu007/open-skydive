@@ -18,7 +18,7 @@ We investigated three questions to guide our next-generation Computer Use strate
 | **Official source code** | **Closed-source** | `Skydive` (18.2 MB) and `SkydiveHelper` (255 KB) are stripped/compiled native Swift Mach-O binaries. No official SDK, npm package, or GitHub repository exists. Unaffiliated community reverse-engineering notes (`OttoOps/opendyv`, `Wangnov/skydive-cli`) corroborate our binary inspection. |
 | **Why performance & UX are so strong** | **End-to-end architectural shift** | Replaces sequential `request screenshot -> PNG upload -> full LLM turn -> 1 action -> sleep` polling with: (1) continuous hardware screen capture + WebRTC streaming to `gpt-6.1-terra`, (2) streaming/batched DataChannel commands, (3) two-tier synchronous safety probes, (4) shared virtual cursor + focus-steal suppression + instant physical-input yield, and (5) GPU-accelerated screen ink/annotations. |
 
-**Strategic Decision**: Build **`open-skydive`**—a clean-room, cross-platform (**macOS + Windows**) Rust + Tauri v2 client/server/MCP engine powered by **GitHub Copilot API (`gpt-6.1-terra` over `/responses`)** that matches and surpasses Skydive's speed and cooperative UX while exposing first-class **MCP** and **Host RPC** interfaces for PM Studio, Codex, Claude, and DeepSeek Harness.
+**Strategic Decision**: Build **`open-skydive`**—a clean-room, cross-platform (**macOS + Windows**) Rust + Tauri v2 client/server/MCP engine powered by **GitHub Copilot API (`gpt-6.1-terra` over `/responses`)** that matches and surpasses Skydive's speed and cooperative UX while exposing first-class **MCP** and **Host RPC** interfaces for Codex, Claude, DeepSeek Harness, and custom desktop hosts.
 
 ---
 
@@ -122,7 +122,7 @@ Cross-referencing static binary strings in `Skydive` (`v26.1213.1002518`) with c
 
 ## 5. Why `Skydive.app` Cannot Be Repurposed Like Legacy Codex Computer Use
 
-In our previous Codex Computer Use integration, we were able to drive OpenAI's signed native helper from PM Studio because `codex app-server` used standard OpenAI `/responses` HTTP calls, allowing an invocation-local `127.0.0.1` gateway to authenticate against **GitHub Copilot API** instead of OpenAI consumer accounts.
+In previous Codex Computer Use integrations, OpenAI's signed native helper could be driven via a local loopback gateway because `codex app-server` used standard OpenAI `/responses` HTTP calls, allowing an invocation-local `127.0.0.1` gateway to authenticate against **GitHub Copilot API** instead of OpenAI consumer accounts.
 
 That strategy **cannot** work for `Skydive.app` due to five hard technical and legal barriers:
 

@@ -6,7 +6,7 @@
 
 - **Stack**: Rust Cargo workspace (`tokio`, `axum`, `reqwest` with HTTP/2, `serde`, platform-native macOS/Windows crates) + **Tauri v2** lightweight desktop shell (`apps/skydive-desktop`) for the non-activating floating HUD and click-through 60/120 fps GPU annotation overlay.
 - **Deployment Modes**: Dual-mode architecture—runs either as an all-in-one local desktop daemon/Sidecar (zero external server setup, zero-copy `mmap` frame ring) or with a standalone remote `skydive-server` over `SkyLink v1` binary WebSocket multiplexing.
-- **Host Ecosystem**: Serves standalone users via global hotkey HUD (`Ctrl/Opt + Space`), general Desktop Agents (**Codex CLI**, **Claude Desktop / Claude Code**, **DeepSeek Harness**) via standard **MCP (`stdio` + Streamable HTTP)**, and **PM Studio** via the bidirectional **Host RPC Bridge**.
+- **Host Ecosystem**: Serves standalone users via global hotkey HUD (`Ctrl/Opt + Space`), general Desktop Agents (**Codex CLI**, **Claude Desktop / Claude Code**, **DeepSeek Harness**) via standard **MCP (`stdio` + Streamable HTTP)**, and custom desktop hosts via the bidirectional **Host RPC Bridge**.
 
 ## Context Loading Guide
 
@@ -16,7 +16,7 @@ Before implementing or modifying any component, read the corresponding design do
 | --- | --- |
 | Upstream Skydive behavior, constraints, or parity targets | [docs/research/openai-skydive-investigation.md](docs/research/openai-skydive-investigation.md) |
 | Overall system design, capture/settlement, Copilot KV-cache, or UX engines | [docs/design/architecture.md](docs/design/architecture.md) |
-| Action DSL, `SkyLink v1` wire frames, MCP tools, or PM Studio Host RPC | [docs/design/protocol-and-host-integration.md](docs/design/protocol-and-host-integration.md) |
+| Action DSL, `SkyLink v1` wire frames, MCP tools, or Host RPC | [docs/design/protocol-and-host-integration.md](docs/design/protocol-and-host-integration.md) |
 | Crate boundaries, dependency order, milestones, or `skydive-lab` benchmarks | [docs/design/implementation-roadmap.md](docs/design/implementation-roadmap.md) |
 | Granular Stage 0–11 delivery checklist and current progress | [docs/design/implementation-checklist.md](docs/design/implementation-checklist.md) |
 | Community benchmarks (ScreenSpot-Pro, RedTeamCUA, WAA, OSWorld) & `skydive-lab` evals | [docs/design/evaluation-and-benchmarks.md](docs/design/evaluation-and-benchmarks.md) |
@@ -26,7 +26,7 @@ Before implementing or modifying any component, read the corresponding design do
 1. **English-Only Repository Content**: All code, comments, documentation, commit messages, PR descriptions, schemas, and logs must be written in English. Exceptions apply only to test fixtures explicitly validating CJK/multilingual IME text injection.
 2. **Credential Hygiene & Per-Request Copilot Auth**:
    - Never log, persist in plaintext, or forward raw GitHub OAuth or Copilot session tokens into child tool outputs, telemetry, or UI logs.
-   - In Host-delegated mode (e.g., PM Studio), acquire request-scoped credentials over the authenticated local IPC channel and honor host profile/session revocation immediately.
+   - In Host-delegated mode, acquire request-scoped credentials over the authenticated local IPC channel and honor host profile/session revocation immediately.
    - Always send `Copilot-Vision-Request: true` when `/responses` payloads include `input_image` items.
 3. **Zero Self-Occlusion in Screen Capture**:
    - Both the floating HUD window and the full-screen annotation/cursor overlay **must** be excluded at the OS compositor capture boundary (`SCContentFilter` window exclusion on macOS; `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)` on Windows) so model vision never ingests its own bounding boxes, labels, or ink strokes.

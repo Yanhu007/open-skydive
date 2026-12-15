@@ -1,4 +1,4 @@
-//! Bidirectional Host RPC schemas for deep integration with hosts such as PM Studio.
+//! Bidirectional Host RPC schemas for deep integration with managing desktop hosts.
 
 use std::fmt;
 
@@ -34,7 +34,7 @@ impl fmt::Debug for HostAuthLease {
     }
 }
 
-/// RPC requests initiated by `open-skydive` toward a managing host (e.g., PM Studio).
+/// RPC requests initiated by `open-skydive` toward a managing host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params")]
 pub enum HostRpcRequest {

@@ -4,7 +4,7 @@
 
 ## 1. Architectural Goals & Latency Budget
 
-`open-skydive` is engineered to deliver real-time, cooperative Computer Use across **macOS and Windows** using **GitHub Copilot API (`POST https://api.githubcopilot.com/responses` with `gpt-6.1-terra`)**, while serving both standalone desktop users and external Desktop Agent hosts (**PM Studio**, **Codex CLI**, **Claude Desktop / Claude Code**, **DeepSeek Harness**).
+`open-skydive` is engineered to deliver real-time, cooperative Computer Use across **macOS and Windows** using **GitHub Copilot API (`POST https://api.githubcopilot.com/responses` with `gpt-6.1-terra`)**, while serving both standalone desktop users and external Desktop Agent hosts (**Codex CLI**, **Claude Desktop / Claude Code**, **DeepSeek Harness**, and custom **Host RPC** apps).
 
 ### 1.1 End-to-End Latency Target (Per Interactive Step)
 
@@ -27,7 +27,7 @@
 ```text
 +---------------------------------------------------------------------------------------------------+
 | External Desktop Agent Hosts                                                                      |
-| - PM Studio (Host RPC Bridge: per-request Copilot auth delegation, approval cards, PiP thumbnails)|
+| - Custom Desktop Hosts (Host RPC Bridge: per-request Copilot auth delegation, approval cards, PiP)|
 | - Codex CLI / Claude Desktop / Claude Code / DeepSeek Harness (MCP: stdio & Streamable HTTP)      |
 | - Standalone User HUD (Tauri v2 non-activating top pill: Ctrl/Opt+Space, mid-flight text steer)   |
 +-------------------------------------------------+-------------------------------------------------+
@@ -162,7 +162,7 @@ To give a stateless `/responses` endpoint **temporal & motion awareness** while 
    - Users and hosts independently choose `Deliberate` (easy to follow/teach), `Balanced` (default), or `Fast` (instantaneous workflow execution) without slowing model inference.
 4. **Two-Tier Synchronous `Guardian` Safety Stack**:
    - **Tier 1 (`< 2 ms`, deterministic local + server rules)**: Blocks self-control of `open-skydive` / password managers / OS keychain / terminal `sudo rm` patterns, detects `AXSecureTextField` / `IsPassword` password inputs before `text` injection, and flags external send/delete/payment UI buttons (`Send`, `Delete Permanently`, `Pay`, `Submit Order`, `git push --force`).
-   - **Tier 2 (`~180–250 ms` parallel minimal-effort Terra check + `GuardianCard`)**: Escalated actions pause at the exact target coordinate and render a non-modal `GuardianCard` right next to the button (or delegate an approval request to PM Studio via `Host RPC`) with a 1-click `Approve` / `Cancel` control.
+   - **Tier 2 (`~180–250 ms` parallel minimal-effort Terra check + `GuardianCard`)**: Escalated actions pause at the exact target coordinate and render a non-modal `GuardianCard` right next to the button (or delegate an approval request to the managing host via `Host RPC`) with a 1-click `Approve` / `Cancel` control.
 
 ---
 

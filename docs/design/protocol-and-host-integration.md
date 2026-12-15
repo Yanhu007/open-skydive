@@ -132,13 +132,13 @@ A core design goal of `open-skydive` is enabling **any** Desktop Agent app to ga
   }
   ```
 
-### 3.2 Mode B: Deep Host RPC Bridge (`PM Studio` Native Integration)
+### 3.2 Mode B: Deep Host RPC Bridge (Native Host Integration)
 
-For first-party hosts like **PM Studio** (`max-studio`) that manage their own authenticated GitHub Copilot lifecycle, `open-skydive` exposes a typed bidirectional JSON-RPC socket (`skydive-host-rpc`):
+For desktop hosts that manage their own authenticated GitHub Copilot lifecycle, `open-skydive` exposes a typed bidirectional JSON-RPC socket (`skydive-host-rpc`):
 
 1. **Zero-ReAuth Per-Request Credential Delegation**:
-   - `skydive-server` never writes PM Studio tokens to disk. Before each upstream `/responses` call (or via short-lived in-memory lease), `skydive-copilot` requests a validity-checked Copilot bearer token + active `profile_generation` from PM Studio's `MainAuthManager.getCopilotAuthForRequest()`.
-   - Profile switch, sign-out, or project deletion in PM Studio sends `host.revoke_generation`, immediately aborting in-flight HTTP/2 streams, releasing held keys, and clearing overlays.
+   - `skydive-server` never writes host tokens to disk. Before each upstream `/responses` call (or via short-lived in-memory lease), `skydive-copilot` requests a validity-checked Copilot bearer token + active `profile_generation` from the host over `host.get_auth`.
+   - Profile switch, sign-out, or session reset in the managing host sends `host.revoke_generation`, immediately aborting in-flight HTTP/2 streams, releasing held keys, and clearing overlays.
 2. **Unified Approval & PiP Forwarding**:
-   - When `Guardian` flags a `confirm_required` action (or first-time target app access), `open-skydive` can either show its native near-cursor `GuardianCard` or delegate the prompt to PM Studio's chat approval card (`host.request_approval`).
-   - Bounded settled observation thumbnails (`<= 480×300` WebP, max 2 fps) stream over `host.activity_frame` to populate PM Studio's in-chat Picture-in-Picture preview without opening a duplicate OS screen-capture session.
+   - When `Guardian` flags a `confirm_required` action (or first-time target app access), `open-skydive` can either show its native near-cursor `GuardianCard` or delegate the prompt to the host's native approval card (`host.request_approval`).
+   - Bounded settled observation thumbnails (`<= 480×300` WebP, max 2 fps) stream over `host.activity_frame` to populate the host's in-app Picture-in-Picture preview without opening a duplicate OS screen-capture session.
