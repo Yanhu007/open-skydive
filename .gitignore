@@ -1,0 +1,33 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# Tauri / Frontend UI
+node_modules/
+dist/
+dist-ssr/
+apps/*/dist/
+apps/*/src-tauri/target/
+apps/*/src-tauri/gen/schemas/
+
+# Environment & Local Credentials (never commit tokens)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local Runtime / Validation Lab Artifacts
+.skydive-local/
+artifacts/
+coverage/
+*.log
+*.profraw
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
