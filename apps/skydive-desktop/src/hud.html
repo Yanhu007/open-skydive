@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>open-skydive HUD</title>
+    <link rel="stylesheet" href="./hud.css" />
+  </head>
+  <body>
+    <main class="hud-pill" data-tauri-drag-region>
+      <div class="status-dot" id="status-dot" title="Session active"></div>
+      <span class="status-label" id="status-label">Ready</span>
+      <input
+        id="steer-input"
+        class="steer-input"
+        type="text"
+        placeholder="Goal or mid-flight steer (Enter)..."
+        autocomplete="off"
+      />
+      <select id="speed-select" class="speed-select" aria-label="Cursor speed">
+        <option value="deliberate">Deliberate</option>
+        <option value="balanced" selected>Balanced</option>
+        <option value="fast">Fast</option>
+      </select>
+      <button id="pause-btn" class="hud-btn" type="button">Pause</button>
+      <button id="stop-btn" class="hud-btn hud-btn-danger" type="button">Stop</button>
+    </main>
+    <script src="./hud.js"></script>
+  </body>
+</html>

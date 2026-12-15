@@ -1,0 +1,9 @@
+{
+  "name": "skydive-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Tauri v2 dual-window shell for open-skydive: non-activating HUD pill + 60/120fps click-through GPU overlay.",
+  "scripts": {
+    "tauri": "tauri"
+  }
+}

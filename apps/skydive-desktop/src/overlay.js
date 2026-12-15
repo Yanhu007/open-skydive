@@ -1,0 +1,126 @@
+(() => {
+  const canvas = document.getElementById("overlay-canvas");
+  const ctx = canvas.getContext("2d");
+
+  const state = {
+    cursor: { x: 500, y: 500, vx: 0, vy: 0, targetX: 500, targetY: 500, visible: false },
+    annotations: [],
+  };
+
+  function resize() {
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.floor(window.innerWidth * dpr);
+    canvas.height = Math.floor(window.innerHeight * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener("resize", resize);
+  resize();
+
+  const toPxX = (nx) => (nx / 1000) * window.innerWidth;
+  const toPxY = (ny) => (ny / 1000) * window.innerHeight;
+
+  function drawAnnotation(item, t) {
+    ctx.save();
+    const color = item.color || "#22D3EE";
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineWidth = 2.5;
+
+    if (item.kind === "box") {
+      const x = toPxX(item.rect.x1);
+      const y = toPxY(item.rect.y1);
+      const w = toPxX(item.rect.x2) - x;
+      const h = toPxY(item.rect.y2) - y;
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 12;
+      ctx.strokeRect(x, y, w, h);
+    } else if (item.kind === "circle") {
+      const cx = toPxX(item.center.x);
+      const cy = toPxY(item.center.y);
+      const pulse = 1 + 0.06 * Math.sin(t / 180);
+      ctx.beginPath();
+      ctx.arc(cx, cy, item.radius * pulse, 0, Math.PI * 2);
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 14;
+      ctx.stroke();
+    } else if (item.kind === "line" || item.kind === "arrow") {
+      const x1 = toPxX(item.from.x);
+      const y1 = toPxY(item.from.y);
+      const x2 = toPxX(item.to.x);
+      const y2 = toPxY(item.to.y);
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+      if (item.kind === "arrow") {
+        const angle = Math.atan2(y2 - y1, x2 - x1);
+        const head = 10;
+        ctx.beginPath();
+        ctx.moveTo(x2, y2);
+        ctx.lineTo(x2 - head * Math.cos(angle - 0.45), y2 - head * Math.sin(angle - 0.45));
+        ctx.lineTo(x2 - head * Math.cos(angle + 0.45), y2 - head * Math.sin(angle + 0.45));
+        ctx.closePath();
+        ctx.fill();
+      }
+    } else if (item.kind === "ink" && Array.isArray(item.points) && item.points.length >= 2) {
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.lineWidth = item.tool === "highlighter" ? 14 : item.tool === "marker" ? 6 : 3;
+      ctx.globalAlpha = item.tool === "highlighter" ? 0.35 : 1.0;
+      ctx.beginPath();
+      ctx.moveTo(toPxX(item.points[0].x), toPxY(item.points[0].y));
+      for (let i = 1; i < item.points.length; i++) {
+        ctx.lineTo(toPxX(item.points[i].x), toPxY(item.points[i].y));
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function frame(now) {
+    ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+
+    for (const item of state.annotations) {
+      drawAnnotation(item, now);
+    }
+
+    if (state.cursor.visible) {
+      // Critically damped spring physics for 60/120fps virtual cursor glide.
+      const stiffness = 0.22;
+      const damping = 0.72;
+      state.cursor.vx = (state.cursor.vx + (state.cursor.targetX - state.cursor.x) * stiffness) * damping;
+      state.cursor.vy = (state.cursor.vy + (state.cursor.targetY - state.cursor.y) * stiffness) * damping;
+      state.cursor.x += state.cursor.vx;
+      state.cursor.y += state.cursor.vy;
+
+      const px = toPxX(state.cursor.x);
+      const py = toPxY(state.cursor.y);
+      ctx.save();
+      ctx.fillStyle = "#22D3EE";
+      ctx.shadowColor = "#22D3EE";
+      ctx.shadowBlur = 12;
+      ctx.beginPath();
+      ctx.arc(px, py, 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    requestAnimationFrame(frame);
+  }
+
+  window.__SKYDIVE_OVERLAY__ = {
+    moveCursor(x, y) {
+      state.cursor.visible = true;
+      state.cursor.targetX = x;
+      state.cursor.targetY = y;
+    },
+    pushAnnotation(annotation) {
+      state.annotations.push(annotation);
+    },
+    clear() {
+      state.annotations.length = 0;
+    },
+  };
+
+  requestAnimationFrame(frame);
+})();

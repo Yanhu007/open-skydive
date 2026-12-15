@@ -1,0 +1,13 @@
+[package]
+name = "skydive-desktop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+skydive-platform = { path = "../../../crates/skydive-platform" }
+skydive-proto = { path = "../../../crates/skydive-proto" }
+skydive-server = { path = "../../../crates/skydive-server" }
+skydive-transport = { path = "../../../crates/skydive-transport" }
+tracing = "0.1"
