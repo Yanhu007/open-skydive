@@ -224,6 +224,9 @@ impl McpBackend for SidecarMcpBackend {
                 self.capture.clone(),
             )
             .with_human_interrupt_flag(Arc::clone(&self.human_interrupted));
+            if let Ok(logger) = skydive_platform::SessionTraceLogger::create_default(&task_id) {
+                executor = executor.with_trace_logger(Arc::new(logger));
+            }
             let transport = Arc::clone(&self.transport);
             let outcome = self.rt.block_on(async move {
                 let mut client = transport.lock().await;
@@ -246,6 +249,7 @@ impl McpBackend for SidecarMcpBackend {
                 "steps_executed": outcome.steps_executed,
                 "duration_ms": outcome.duration_ms,
                 "trace": outcome.trace,
+                "trace_log_path": outcome.trace_log_path,
                 "verification_webp_base64": outcome
                     .final_frame_webp
                     .map(|b| BASE64_STANDARD.encode(&b)),

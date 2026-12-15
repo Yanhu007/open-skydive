@@ -10,6 +10,7 @@ pub mod executor;
 pub mod macos;
 pub mod magic_tag;
 pub mod settlement;
+pub mod trace_log;
 pub mod traits;
 #[cfg(target_os = "windows")]
 pub mod windows;
@@ -37,6 +38,9 @@ pub use magic_tag::{
 };
 pub use settlement::{
     FrameDiffReport, SettlementConfig, SettlementDetector, TILE_GRID_DIM, TOTAL_TILES,
+};
+pub use trace_log::{
+    DEFAULT_TRACE_DIR, SessionTraceLogger, TraceRecord, redact_secrets, sanitize_command_for_log,
 };
 pub use traits::{
     AccessibilityProvider, AccessibilitySnapshot, DisplayTopologyProvider, InputInjector,

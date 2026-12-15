@@ -14,9 +14,10 @@ use skydive_proto::{
 use skydive_transport::ClientTransport;
 use tokio::sync::Notify;
 
-use crate::capture::{build_cursor_crop_payload, build_screen_frame_payload};
+use crate::capture::{build_cursor_crop_payload, build_screen_frame_payload, current_unix_ms};
 use crate::coordinates::{CoordinateMapper, magnetic_snap_logical};
 use crate::settlement::SettlementDetector;
+use crate::trace_log::{SessionTraceLogger, TraceRecord, sanitize_command_for_log};
 use crate::traits::{AccessibilityProvider, InputInjector, PlatformError, ScreenCaptureProvider};
 
 /// Terminal status returned by [`ClientExecutor::run_goal`].
@@ -53,6 +54,8 @@ pub struct ExecutorOutcome {
     pub overlay_commands: Vec<CommandBody>,
     /// Chronological execution trace (`"<dsl> -> ok"` or `"<dsl> -> ERR: ..."`).
     pub trace: Vec<String>,
+    /// Filesystem path of the sanitized local JSONL session trace log, if enabled.
+    pub trace_log_path: Option<String>,
 }
 
 /// Runtime tuning parameters for [`ClientExecutor`].
@@ -102,6 +105,7 @@ pub struct ClientExecutor {
     human_interrupted: Arc<AtomicBool>,
     ax_wakeup: Arc<Notify>,
     last_cursor_logical: (f32, f32),
+    trace_logger: Option<Arc<SessionTraceLogger>>,
 }
 
 impl std::fmt::Debug for ClientExecutor {
@@ -133,7 +137,15 @@ impl ClientExecutor {
             human_interrupted: Arc::new(AtomicBool::new(false)),
             ax_wakeup: Arc::new(Notify::new()),
             last_cursor_logical: (0.0, 0.0),
+            trace_logger: None,
         }
+    }
+
+    /// Attaches a sanitized local JSONL [`SessionTraceLogger`] for full auditability.
+    #[must_use]
+    pub fn with_trace_logger(mut self, logger: Arc<SessionTraceLogger>) -> Self {
+        self.trace_logger = Some(logger);
+        self
     }
 
     /// Returns a shared flag that `PhysicalInputMonitor` sets on `< 5 ms` human yield / double-`Esc`.
@@ -166,6 +178,22 @@ impl ClientExecutor {
         max_steps: u32,
     ) -> ExecutorOutcome {
         let started = Instant::now();
+        if let Some(logger) = &self.trace_logger {
+            logger.write_record(TraceRecord {
+                ts_unix_ms: current_unix_ms(),
+                session_id: String::new(),
+                turn: 0,
+                step: 0,
+                event: "session_start".to_owned(),
+                dsl: Some(format!("goal={goal:?} mode={mode:?} max_steps={max_steps}")),
+                frontmost_app: self.observe_frontmost_app(),
+                mapped_logical: None,
+                snapped_logical: None,
+                ok: Some(true),
+                error: None,
+                exec_ms: None,
+            });
+        }
 
         let mut latest_webp = self.capture_and_push_frame(transport);
         if let Err(err) = transport
@@ -247,7 +275,9 @@ impl ClientExecutor {
                         }
 
                         let exec_start = Instant::now();
-                        let dsl_line = skydive_proto::format_dsl_line(&cmd);
+                        let frontmost_app = self.observe_frontmost_app();
+                        let focused_pw = self.is_focused_password();
+                        let dsl_line = sanitize_command_for_log(&cmd, focused_pw);
                         let res = self
                             .execute_single_command(&upd.id, &cmd, transport, &mut overlay_commands)
                             .await;
@@ -257,6 +287,22 @@ impl ClientExecutor {
                         match res {
                             Ok(snapped_point) => {
                                 trace.push(format!("{dsl_line} -> ok ({exec_ms}ms)"));
+                                if let Some(logger) = &self.trace_logger {
+                                    logger.write_record(TraceRecord {
+                                        ts_unix_ms: current_unix_ms(),
+                                        session_id: String::new(),
+                                        turn: turns,
+                                        step: total_steps,
+                                        event: "command".to_owned(),
+                                        dsl: Some(dsl_line),
+                                        frontmost_app,
+                                        mapped_logical: Some(self.last_cursor_logical),
+                                        snapped_logical: snapped_point.map(|p| (p.x, p.y)),
+                                        ok: Some(true),
+                                        error: None,
+                                        exec_ms: Some(exec_ms),
+                                    });
+                                }
                                 batch_results.push(CommandExecutionResult {
                                     command_id: upd.id,
                                     ok: true,
@@ -269,12 +315,29 @@ impl ClientExecutor {
                                 });
                             }
                             Err(err) => {
-                                trace.push(format!("{dsl_line} -> ERR: {err}"));
+                                let err_str = err.to_string();
+                                trace.push(format!("{dsl_line} -> ERR: {err_str}"));
+                                if let Some(logger) = &self.trace_logger {
+                                    logger.write_record(TraceRecord {
+                                        ts_unix_ms: current_unix_ms(),
+                                        session_id: String::new(),
+                                        turn: turns,
+                                        step: total_steps,
+                                        event: "command".to_owned(),
+                                        dsl: Some(dsl_line),
+                                        frontmost_app,
+                                        mapped_logical: Some(self.last_cursor_logical),
+                                        snapped_logical: None,
+                                        ok: Some(false),
+                                        error: Some(err_str.clone()),
+                                        exec_ms: Some(exec_ms),
+                                    });
+                                }
                                 batch_results.push(CommandExecutionResult {
                                     command_id: upd.id,
                                     ok: false,
                                     snapped_point: None,
-                                    error: Some(err.to_string()),
+                                    error: Some(err_str),
                                     timing: CommandTiming {
                                         queued_ms: 0,
                                         exec_ms,
@@ -616,7 +679,23 @@ impl ClientExecutor {
         (elapsed_ms, latest_webp)
     }
 
-    #[allow(clippy::unused_self, clippy::too_many_arguments)]
+    fn observe_frontmost_app(&self) -> Option<String> {
+        self.accessibility
+            .as_ref()
+            .and_then(|a11y| a11y.inspect_frontmost().ok())
+            .map(|snap| snap.frontmost_app)
+            .filter(|name| !name.is_empty())
+    }
+
+    fn is_focused_password(&self) -> bool {
+        self.accessibility
+            .as_ref()
+            .and_then(|a11y| a11y.inspect_frontmost().ok())
+            .and_then(|snap| snap.focused_element)
+            .is_some_and(|el| el.is_password)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn finish_outcome(
         &self,
         status: ExecutorStatus,
@@ -627,14 +706,33 @@ impl ClientExecutor {
         overlay_commands: Vec<CommandBody>,
         trace: Vec<String>,
     ) -> ExecutorOutcome {
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let trace_log_path = self.trace_logger.as_ref().map(|logger| {
+            logger.write_record(TraceRecord {
+                ts_unix_ms: current_unix_ms(),
+                session_id: String::new(),
+                turn: 0,
+                step: steps_executed,
+                event: "session_end".to_owned(),
+                dsl: Some(format!("status={status:?} summary={summary:?}")),
+                frontmost_app: self.observe_frontmost_app(),
+                mapped_logical: None,
+                snapped_logical: None,
+                ok: Some(status == ExecutorStatus::Completed),
+                error: None,
+                exec_ms: u32::try_from(duration_ms).ok(),
+            });
+            logger.path().display().to_string()
+        });
         ExecutorOutcome {
             status,
             summary,
             steps_executed,
-            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            duration_ms,
             final_frame_webp,
             overlay_commands,
             trace,
+            trace_log_path,
         }
     }
 }

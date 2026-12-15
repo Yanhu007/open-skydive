@@ -3313,6 +3313,8 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "image",
+ "serde",
+ "serde_json",
  "skydive-proto",
  "skydive-transport",
  "thiserror 2.0.21",
