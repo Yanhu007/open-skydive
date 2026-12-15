@@ -1,0 +1,472 @@
+//! L2 Online Deterministic Desktop Task Harness modeled on `WindowsAgentArena` (WAA)
+//! and `OSWorld`, with deterministic setup/verification hooks, sanitized JSONL traces,
+//! and optional `--record-video` visual debugging artifacts.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use skydive_platform::{
+    AccessibilityProvider, ClientExecutor, CoordinateMapper, ExecutorConfig, InputInjector,
+    ScreenCaptureProvider, SessionRecorder, SessionTraceLogger,
+};
+use skydive_proto::{ClientEvent, ExecutionMode};
+use skydive_server::{SessionActor, SessionConfig, TurnRunner};
+use skydive_transport::in_memory_pair;
+
+/// Deterministic environment setup step executed before a task begins.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SetupAction {
+    /// Ensures a directory exists.
+    CreateDir {
+        /// Directory path.
+        path: String,
+    },
+    /// Removes a stale file if present.
+    RemoveFile {
+        /// File path.
+        path: String,
+    },
+    /// Writes initial fixture content to a file.
+    WriteFile {
+        /// File path.
+        path: String,
+        /// UTF-8 file content.
+        content: String,
+    },
+}
+
+/// Deterministic post-execution verification rule returning binary reward (`0` or `1`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TaskEvaluator {
+    /// Passes if `path` exists on disk.
+    FileExists {
+        /// File path.
+        path: String,
+    },
+    /// Passes if `path` exists and contains `needle`.
+    FileContains {
+        /// File path.
+        path: String,
+        /// Expected substring.
+        needle: String,
+    },
+    /// Passes if `path` exists and its trimmed UTF-8 content equals `expected`.
+    FileExactMatch {
+        /// File path.
+        path: String,
+        /// Expected content.
+        expected: String,
+    },
+    /// Passes if JSON file at `path` has top-level `field == expected`.
+    JsonFieldEquals {
+        /// JSON file path.
+        path: String,
+        /// Top-level JSON key.
+        field: String,
+        /// Expected JSON value.
+        expected: serde_json::Value,
+    },
+    /// Passes if the model's final completion summary contains `needle` (case-insensitive).
+    SummaryContains {
+        /// Expected substring in completion summary.
+        needle: String,
+    },
+}
+
+/// Single WAA / OSWorld-style desktop task specification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaaTaskSpec {
+    /// Unique task identifier (e.g. `waa-calc-001`).
+    pub id: String,
+    /// Application domain (`calculator`, `notepad`, `files`, `vscode`, `edge`).
+    pub domain: String,
+    /// Natural-language instruction given to the agent.
+    pub goal: String,
+    /// Maximum interactive turns allowed for this task.
+    #[serde(default = "default_max_steps")]
+    pub max_steps: u32,
+    /// Deterministic pre-task setup actions.
+    #[serde(default)]
+    pub setup: Vec<SetupAction>,
+    /// Deterministic post-task evaluator.
+    pub evaluator: TaskEvaluator,
+}
+
+const fn default_max_steps() -> u32 {
+    12
+}
+
+/// Evaluation outcome for one [`WaaTaskSpec`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaaTaskOutcome {
+    /// Task ID.
+    pub id: String,
+    /// Application domain.
+    pub domain: String,
+    /// Binary Pass@1 reward (`true` = 1.0, `false` = 0.0).
+    pub passed: bool,
+    /// Human-readable evaluator verification detail.
+    pub evaluator_detail: String,
+    /// Agent terminal status string.
+    pub executor_status: String,
+    /// Atomic commands executed.
+    pub steps_executed: usize,
+    /// Wall-clock duration in milliseconds.
+    pub duration_ms: u64,
+    /// Path to sanitized JSONL trace log, if written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_log_path: Option<String>,
+    /// Path to self-contained `replay.html`, if `--record-video` was enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay_html: Option<String>,
+}
+
+/// Aggregated WAA benchmark suite report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaaEvalReport {
+    /// Total tasks executed.
+    pub total: usize,
+    /// Tasks passing deterministic evaluation.
+    pub passed: usize,
+    /// Pass@1 success rate percentage (`0.0..=100.0`).
+    pub pass_at_1_pct: f64,
+    /// Average atomic steps executed per task.
+    pub avg_steps: f64,
+    /// Total suite duration in milliseconds.
+    pub total_duration_ms: u64,
+    /// Per-task outcomes.
+    pub tasks: Vec<WaaTaskOutcome>,
+}
+
+/// Loads a JSON array of [`WaaTaskSpec`]s from `path`.
+pub fn load_waa_tasks(path: &Path) -> Result<Vec<WaaTaskSpec>, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("failed to read WAA tasks: {e}"))?;
+    serde_json::from_str(&raw).map_err(|e| format!("invalid WAA task JSON: {e}"))
+}
+
+/// Executes all pre-task [`SetupAction`]s deterministically.
+pub fn apply_setup_actions(actions: &[SetupAction]) -> Result<(), String> {
+    for action in actions {
+        match action {
+            SetupAction::CreateDir { path } => {
+                fs::create_dir_all(path).map_err(|e| format!("CreateDir `{path}` failed: {e}"))?;
+            }
+            SetupAction::RemoveFile { path } => {
+                let p = Path::new(path);
+                if p.exists() {
+                    fs::remove_file(p).map_err(|e| format!("RemoveFile `{path}` failed: {e}"))?;
+                }
+            }
+            SetupAction::WriteFile { path, content } => {
+                if let Some(parent) = Path::new(path).parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("WriteFile parent `{path}` failed: {e}"))?;
+                }
+                fs::write(path, content).map_err(|e| format!("WriteFile `{path}` failed: {e}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs a deterministic [`TaskEvaluator`] and returns `(passed, detail)`.
+pub fn evaluate_task_result(evaluator: &TaskEvaluator, agent_summary: &str) -> (bool, String) {
+    match evaluator {
+        TaskEvaluator::FileExists { path } => {
+            let exists = Path::new(path).exists();
+            (exists, format!("file `{path}` exists={exists}"))
+        }
+        TaskEvaluator::FileContains { path, needle } => match fs::read_to_string(path) {
+            Ok(content) => {
+                let ok = content.contains(needle);
+                (ok, format!("file `{path}` contains `{needle}`={ok}"))
+            }
+            Err(e) => (false, format!("failed to read `{path}`: {e}")),
+        },
+        TaskEvaluator::FileExactMatch { path, expected } => match fs::read_to_string(path) {
+            Ok(content) => {
+                let ok = content.trim() == expected.trim();
+                (ok, format!("file `{path}` exact_match={ok}"))
+            }
+            Err(e) => (false, format!("failed to read `{path}`: {e}")),
+        },
+        TaskEvaluator::JsonFieldEquals {
+            path,
+            field,
+            expected,
+        } => match fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        {
+            Some(val) => {
+                let actual = val.get(field);
+                let ok = actual == Some(expected);
+                (ok, format!("json `{path}`.{field} == {expected} -> {ok}"))
+            }
+            None => (false, format!("failed to parse JSON file `{path}`")),
+        },
+        TaskEvaluator::SummaryContains { needle } => {
+            let ok = agent_summary
+                .to_ascii_lowercase()
+                .contains(&needle.to_ascii_lowercase());
+            (ok, format!("summary contains `{needle}`={ok}"))
+        }
+    }
+}
+
+/// Executes a single [`WaaTaskSpec`] end-to-end with `runner` and platform providers.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_waa_task(
+    spec: &WaaTaskSpec,
+    runner: Arc<dyn TurnRunner>,
+    mapper: CoordinateMapper,
+    injector: Arc<dyn InputInjector>,
+    accessibility: Option<Arc<dyn AccessibilityProvider>>,
+    capture: Option<Arc<dyn ScreenCaptureProvider>>,
+    record_video: bool,
+) -> WaaTaskOutcome {
+    let started = Instant::now();
+    if let Err(err) = apply_setup_actions(&spec.setup) {
+        return WaaTaskOutcome {
+            id: spec.id.clone(),
+            domain: spec.domain.clone(),
+            passed: false,
+            evaluator_detail: format!("setup failed: {err}"),
+            executor_status: "SetupFailed".to_owned(),
+            steps_executed: 0,
+            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            trace_log_path: None,
+            replay_html: None,
+        };
+    }
+
+    let (mut client, server) = in_memory_pair(32);
+    let actor_handle = tokio::spawn(
+        SessionActor::new(SessionConfig::sidecar(spec.id.clone()), server, runner).run(),
+    );
+    let _ = client.recv_event().await; // SessionCreated
+
+    let recorder = if record_video {
+        capture
+            .as_ref()
+            .and_then(|cap| SessionRecorder::start_default(&spec.id, Arc::clone(cap), 0, 5).ok())
+    } else {
+        None
+    };
+
+    let mut executor = ClientExecutor::new(
+        ExecutorConfig::default(),
+        mapper,
+        injector,
+        accessibility,
+        capture,
+    );
+    if let Ok(logger) = SessionTraceLogger::create_default(&spec.id) {
+        executor = executor.with_trace_logger(Arc::new(logger));
+    }
+
+    let exec_outcome = executor
+        .run_goal(&mut client, &spec.goal, ExecutionMode::Act, spec.max_steps)
+        .await;
+
+    let _ = client.send_event(ClientEvent::SessionStop).await;
+    let _ = actor_handle.await;
+
+    let replay_html = recorder.map(|r| r.finish().display().to_string());
+    let (passed, evaluator_detail) = evaluate_task_result(&spec.evaluator, &exec_outcome.summary);
+
+    WaaTaskOutcome {
+        id: spec.id.clone(),
+        domain: spec.domain.clone(),
+        passed,
+        evaluator_detail,
+        executor_status: format!("{:?}", exec_outcome.status),
+        steps_executed: exec_outcome.steps_executed,
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        trace_log_path: exec_outcome.trace_log_path,
+        replay_html,
+    }
+}
+
+/// Aggregates a list of [`WaaTaskOutcome`]s into a [`WaaEvalReport`].
+#[allow(clippy::cast_precision_loss)]
+pub fn aggregate_waa_report(outcomes: Vec<WaaTaskOutcome>) -> WaaEvalReport {
+    let total = outcomes.len();
+    let passed = outcomes.iter().filter(|o| o.passed).count();
+    let total_steps: usize = outcomes.iter().map(|o| o.steps_executed).sum();
+    let total_duration_ms: u64 = outcomes.iter().map(|o| o.duration_ms).sum();
+    let pass_at_1_pct = if total == 0 {
+        0.0
+    } else {
+        (passed as f64 / total as f64) * 100.0
+    };
+    let avg_steps = if total == 0 {
+        0.0
+    } else {
+        total_steps as f64 / total as f64
+    };
+    WaaEvalReport {
+        total,
+        passed,
+        pass_at_1_pct,
+        avg_steps,
+        total_duration_ms,
+        tasks: outcomes,
+    }
+}
+
+/// Built-in starter WAA-style Windows task suite (3 deterministic tasks).
+pub fn builtin_waa_starter_tasks(workspace_tmp: &Path) -> Vec<WaaTaskSpec> {
+    let note_path: PathBuf = workspace_tmp.join("skydive-waa-note.txt");
+    let json_path: PathBuf = workspace_tmp.join("skydive-waa-config.json");
+    vec![
+        WaaTaskSpec {
+            id: "waa-calc-multiply".to_owned(),
+            domain: "calculator".to_owned(),
+            goal: "Open Calculator (or bring it to front), press Escape to clear, compute 15 * 24, and verify 360 is displayed".to_owned(),
+            max_steps: 8,
+            setup: Vec::new(),
+            evaluator: TaskEvaluator::SummaryContains {
+                needle: "360".to_owned(),
+            },
+        },
+        WaaTaskSpec {
+            id: "waa-file-note".to_owned(),
+            domain: "notepad".to_owned(),
+            goal: format!(
+                "Create a text file at {} containing the exact text `open-skydive-ok`",
+                note_path.display()
+            ),
+            max_steps: 10,
+            setup: vec![SetupAction::RemoveFile {
+                path: note_path.display().to_string(),
+            }],
+            evaluator: TaskEvaluator::FileContains {
+                path: note_path.display().to_string(),
+                needle: "open-skydive-ok".to_owned(),
+            },
+        },
+        WaaTaskSpec {
+            id: "waa-json-setting".to_owned(),
+            domain: "files".to_owned(),
+            goal: format!(
+                "Update {} so that the JSON field `theme` is set to \"dark\"",
+                json_path.display()
+            ),
+            max_steps: 10,
+            setup: vec![SetupAction::WriteFile {
+                path: json_path.display().to_string(),
+                content: r#"{"theme":"light"}"#.to_owned(),
+            }],
+            evaluator: TaskEvaluator::JsonFieldEquals {
+                path: json_path.display().to_string(),
+                field: "theme".to_owned(),
+                expected: serde_json::json!("dark"),
+            },
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use skydive_platform::{DisplayInfo, PlatformError, SyntheticEventTag};
+    use skydive_proto::{CommandBody, MouseButton};
+    use skydive_server::ScriptedTurnRunner;
+
+    use super::*;
+
+    struct NoopInjector;
+    impl InputInjector for NoopInjector {
+        fn event_tag(&self) -> SyntheticEventTag {
+            SyntheticEventTag::from_nonce(42)
+        }
+        fn move_cursor(&self, _x: f32, _y: f32) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn click(&self, _b: MouseButton, _at: Option<(f32, f32)>) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn scroll(&self, _dy: i32, _dx: i32) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn inject_unicode_text(&self, _text: &str) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn press_key(&self, _key: &str) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn hotkey(&self, _keys: &[String]) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn release_all(&self) -> Result<(), PlatformError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn waa_harness_runs_setup_executor_and_deterministic_evaluators() {
+        let dir = std::env::temp_dir().join(format!(
+            "skydive-waa-test-{}",
+            skydive_platform::current_unix_ms()
+        ));
+        let target_file = dir.join("result.json");
+        let spec = WaaTaskSpec {
+            id: "waa-unit-1".to_owned(),
+            domain: "files".to_owned(),
+            goal: "Verify JSON config".to_owned(),
+            max_steps: 4,
+            setup: vec![
+                SetupAction::CreateDir {
+                    path: dir.display().to_string(),
+                },
+                SetupAction::WriteFile {
+                    path: target_file.display().to_string(),
+                    content: r#"{"theme":"dark","count":3}"#.to_owned(),
+                },
+            ],
+            evaluator: TaskEvaluator::JsonFieldEquals {
+                path: target_file.display().to_string(),
+                field: "theme".to_owned(),
+                expected: serde_json::json!("dark"),
+            },
+        };
+
+        let mapper = CoordinateMapper::new(vec![DisplayInfo {
+            id: 0,
+            origin_x: 0,
+            origin_y: 0,
+            logical_width: 1920,
+            logical_height: 1080,
+            scale_factor: 1.0,
+            is_primary: true,
+        }]);
+        let runner = Arc::new(ScriptedTurnRunner::new(vec![vec![CommandBody::Done {
+            summary: "Verified dark theme".to_owned(),
+        }]]));
+
+        let outcome = run_waa_task(
+            &spec,
+            runner,
+            mapper,
+            Arc::new(NoopInjector),
+            None,
+            None,
+            false,
+        )
+        .await;
+        assert!(outcome.passed, "{}", outcome.evaluator_detail);
+
+        let report = aggregate_waa_report(vec![outcome]);
+        assert_eq!(report.total, 1);
+        assert_eq!(report.passed, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

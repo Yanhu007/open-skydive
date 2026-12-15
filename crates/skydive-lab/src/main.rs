@@ -2,6 +2,7 @@
 //! - `skydive-lab` (default: 6 system acceptance benchmarks)
 //! - `skydive-lab eval-grounding [--dataset <json> --images <dir> --live --limit <n>]`
 //! - `skydive-lab eval-safety [--corpus <json>]`
+//! - `skydive-lab eval-waa [--tasks <json> --live --record-video --limit <n>]`
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,12 +13,19 @@ use skydive_lab::grounding::{
     load_grounding_dataset, score_grounding_prediction,
 };
 use skydive_lab::safety_eval::{builtin_safety_corpus, evaluate_safety_corpus, load_safety_corpus};
+use skydive_lab::waa_eval::{
+    aggregate_waa_report, builtin_waa_starter_tasks, load_waa_tasks, run_waa_task,
+};
 use skydive_lab::{
     run_cjk_emoji_encoding_benchmark, run_human_yield_benchmark, run_local_sidecar_ttfa_benchmark,
     run_multi_dpi_grid_hit_benchmark, run_settlement_throughput_benchmark,
     run_zero_focus_steal_benchmark, run_zero_self_occlusion_benchmark,
 };
-use skydive_proto::HostAuthLease;
+use skydive_platform::{
+    CoordinateMapper, DisplayInfo, InputInjector, PlatformError, SyntheticEventTag,
+};
+use skydive_proto::{CommandBody, HostAuthLease, MouseButton};
+use skydive_server::{CopilotTurnRunner, ScriptedTurnRunner, TurnRunner};
 
 #[tokio::main]
 async fn main() {
@@ -25,7 +33,175 @@ async fn main() {
     match args.first().map(String::as_str) {
         Some("eval-grounding") => run_eval_grounding(&args[1..]).await,
         Some("eval-safety") => run_eval_safety(&args[1..]).await,
+        Some("eval-waa") => run_eval_waa(&args[1..]).await,
         _ => run_system_benchmarks().await,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_eval_waa(args: &[String]) {
+    let mut tasks_path: Option<PathBuf> = None;
+    let mut live = false;
+    let mut record_video = false;
+    let mut limit: Option<usize> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tasks" if i + 1 < args.len() => {
+                tasks_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--limit" if i + 1 < args.len() => {
+                limit = args[i + 1].parse().ok();
+                i += 2;
+            }
+            "--live" => {
+                live = true;
+                i += 1;
+            }
+            "--record-video" => {
+                record_video = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let tmp_dir = std::env::temp_dir().join("skydive-waa-eval");
+    let specs = if let Some(path) = tasks_path {
+        match load_waa_tasks(&path) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        builtin_waa_starter_tasks(&tmp_dir)
+    };
+
+    let count = limit.map_or(specs.len(), |l| l.min(specs.len()));
+    let mut outcomes = Vec::with_capacity(count);
+
+    for spec in &specs[..count] {
+        if live {
+            let Ok(token) = std::env::var("SKYDIVE_COPILOT_TOKEN") else {
+                eprintln!("error: SKYDIVE_COPILOT_TOKEN must be set for --live");
+                std::process::exit(1);
+            };
+            let provider = Arc::new(StaticTokenProvider::from_lease(HostAuthLease {
+                bearer_token: token,
+                profile_generation: 1,
+                expires_at_unix_ms: u64::MAX,
+                endpoint: std::env::var("SKYDIVE_COPILOT_ENDPOINT").ok(),
+            }));
+            let client =
+                CopilotResponsesClient::new(provider).expect("failed to build Copilot client");
+            let runner: Arc<dyn TurnRunner> = Arc::new(CopilotTurnRunner::new(client));
+
+            #[cfg(target_os = "windows")]
+            let outcome = {
+                use skydive_platform::DisplayTopologyProvider as _;
+
+                skydive_platform::windows::enable_per_monitor_dpi_v2();
+                let displays = skydive_platform::windows_capture::Win32DisplayTopology::new()
+                    .displays()
+                    .unwrap_or_default();
+                let mapper = CoordinateMapper::new(displays);
+                let tag = SyntheticEventTag::for_current_process();
+                let injector: Arc<dyn InputInjector> =
+                    Arc::new(skydive_platform::windows::Win32InputInjector::new(tag));
+                let a11y: Arc<dyn skydive_platform::AccessibilityProvider> = Arc::new(
+                    skydive_platform::windows_accessibility::Win32AccessibilityProvider::new(),
+                );
+                let cap: Arc<dyn skydive_platform::ScreenCaptureProvider> =
+                    Arc::new(skydive_platform::windows_capture::Win32DesktopCapture::new());
+                run_waa_task(
+                    spec,
+                    runner,
+                    mapper,
+                    injector,
+                    Some(a11y),
+                    Some(cap),
+                    record_video,
+                )
+                .await
+            };
+            #[cfg(not(target_os = "windows"))]
+            let outcome = run_waa_task(
+                spec,
+                runner,
+                CoordinateMapper::new(Vec::new()),
+                Arc::new(DryRunInjector),
+                None,
+                None,
+                false,
+            )
+            .await;
+
+            outcomes.push(outcome);
+        } else {
+            let runner: Arc<dyn TurnRunner> =
+                Arc::new(ScriptedTurnRunner::new(vec![vec![CommandBody::Done {
+                    summary: "dry-run".to_owned(),
+                }]]));
+            let mapper = CoordinateMapper::new(vec![DisplayInfo {
+                id: 0,
+                origin_x: 0,
+                origin_y: 0,
+                logical_width: 1920,
+                logical_height: 1080,
+                scale_factor: 1.0,
+                is_primary: true,
+            }]);
+            outcomes.push(
+                run_waa_task(
+                    spec,
+                    runner,
+                    mapper,
+                    Arc::new(DryRunInjector),
+                    None,
+                    None,
+                    false,
+                )
+                .await,
+            );
+        }
+    }
+
+    let report = aggregate_waa_report(outcomes);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).unwrap_or_default()
+    );
+}
+
+struct DryRunInjector;
+impl InputInjector for DryRunInjector {
+    fn event_tag(&self) -> SyntheticEventTag {
+        SyntheticEventTag::from_nonce(1)
+    }
+    fn move_cursor(&self, _x: f32, _y: f32) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    fn click(&self, _b: MouseButton, _at: Option<(f32, f32)>) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    fn scroll(&self, _dy: i32, _dx: i32) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    fn inject_unicode_text(&self, _text: &str) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    fn press_key(&self, _key: &str) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    fn hotkey(&self, _keys: &[String]) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    fn release_all(&self) -> Result<(), PlatformError> {
+        Ok(())
     }
 }
 

@@ -2,6 +2,7 @@
 
 pub mod grounding;
 pub mod safety_eval;
+pub mod waa_eval;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
