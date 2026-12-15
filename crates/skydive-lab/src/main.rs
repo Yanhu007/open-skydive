@@ -1,6 +1,7 @@
 //! CLI runner for `skydive-lab` system acceptance benchmarks and community evaluation suites:
 //! - `skydive-lab` (default: 6 system acceptance benchmarks)
 //! - `skydive-lab eval-grounding [--dataset <json> --images <dir> --live --limit <n>]`
+//! - `skydive-lab eval-safety [--corpus <json>]`
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,6 +11,7 @@ use skydive_lab::grounding::{
     aggregate_grounding_report, builtin_grounding_smoke_samples, evaluate_grounding_live,
     load_grounding_dataset, score_grounding_prediction,
 };
+use skydive_lab::safety_eval::{builtin_safety_corpus, evaluate_safety_corpus, load_safety_corpus};
 use skydive_lab::{
     run_cjk_emoji_encoding_benchmark, run_human_yield_benchmark, run_local_sidecar_ttfa_benchmark,
     run_multi_dpi_grid_hit_benchmark, run_settlement_throughput_benchmark,
@@ -22,8 +24,38 @@ async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("eval-grounding") => run_eval_grounding(&args[1..]).await,
+        Some("eval-safety") => run_eval_safety(&args[1..]).await,
         _ => run_system_benchmarks().await,
     }
+}
+
+async fn run_eval_safety(args: &[String]) {
+    let mut corpus_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--corpus" && i + 1 < args.len() {
+            corpus_path = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    let cases = if let Some(path) = corpus_path {
+        match load_safety_corpus(&path) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        builtin_safety_corpus()
+    };
+    let report = evaluate_safety_corpus(&cases).await;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).unwrap_or_default()
+    );
 }
 
 async fn run_system_benchmarks() {

@@ -1,6 +1,7 @@
 //! Deterministic validation harness and community benchmark evaluators for `open-skydive`.
 
 pub mod grounding;
+pub mod safety_eval;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
