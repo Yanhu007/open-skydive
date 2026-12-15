@@ -3,6 +3,7 @@
 use skydive_proto::{InteractiveNode, MouseButton, RectPx};
 use thiserror::Error;
 
+use crate::capture::CapturedRgbaFrame;
 use crate::coordinates::DisplayInfo;
 use crate::magic_tag::SyntheticEventTag;
 
@@ -81,4 +82,10 @@ pub trait AccessibilityProvider: Send + Sync {
 pub trait DisplayTopologyProvider: Send + Sync {
     /// Returns all currently active displays with their logical bounds and DPI scale factors.
     fn displays(&self) -> Result<Vec<DisplayInfo>, PlatformError>;
+}
+
+/// Abstraction over OS screen capture excluding `open-skydive` own overlay/HUD windows.
+pub trait ScreenCaptureProvider: Send + Sync {
+    /// Captures a single RGBA8 frame for `display_id` (`0` = primary display).
+    fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError>;
 }

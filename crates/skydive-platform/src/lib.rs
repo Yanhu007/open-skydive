@@ -2,6 +2,7 @@
 //! `16x16` perceptual settlement detection, multi-DPI coordinate mapping,
 //! and accessibility inspection.
 
+pub mod capture;
 pub mod coordinates;
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -10,7 +11,17 @@ pub mod settlement;
 pub mod traits;
 #[cfg(target_os = "windows")]
 pub mod windows;
+#[cfg(target_os = "windows")]
+pub mod windows_accessibility;
+#[cfg(target_os = "windows")]
+pub mod windows_capture;
+#[cfg(target_os = "windows")]
+pub mod windows_hook;
 
+pub use capture::{
+    CapturedRgbaFrame, build_cursor_crop_payload, build_screen_frame_payload, current_unix_ms,
+    downscale_rgba_if_needed, encode_rgba_to_webp,
+};
 pub use coordinates::{CoordinateMapper, DisplayInfo, VirtualDesktopBounds, magnetic_snap_logical};
 pub use magic_tag::{
     BASE_MAGIC_TAG, DOUBLE_ESC_WINDOW, RawInputEvent, SyntheticEventTag, YieldAction, YieldDetector,
@@ -20,7 +31,7 @@ pub use settlement::{
 };
 pub use traits::{
     AccessibilityProvider, AccessibilitySnapshot, DisplayTopologyProvider, InputInjector,
-    PlatformError,
+    PlatformError, ScreenCaptureProvider,
 };
 
 #[cfg(test)]
@@ -172,5 +183,47 @@ mod tests {
         let inputs = windows::build_unicode_inputs(text, tag);
         let expected_utf16_len = text.encode_utf16().count();
         assert_eq!(inputs.len(), expected_utf16_len * 2);
+    }
+
+    #[test]
+    fn webp_encoding_and_2x_cursor_crop_roundtrip() {
+        let w = 64u32;
+        let h = 64u32;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for px in rgba.chunks_exact_mut(4) {
+            px[0] = 34;
+            px[1] = 211;
+            px[2] = 238;
+            px[3] = 255;
+        }
+        let frame = CapturedRgbaFrame {
+            capture_ntp_ms: 1234,
+            display_id: 0,
+            width: w,
+            height: h,
+            rgba,
+        };
+        let mut detector = SettlementDetector::default();
+        let (payload, diff) = build_screen_frame_payload(&frame, &mut detector, 1440).unwrap();
+        assert_eq!(&payload.webp_bytes[..4], b"RIFF");
+        assert_eq!(&payload.webp_bytes[8..12], b"WEBP");
+        assert_eq!(diff.dirty_tiles, 256);
+
+        let crop = build_cursor_crop_payload(&frame, 32, 32, 32).unwrap();
+        assert_eq!(crop.crop_px, 32);
+        assert_eq!(&crop.webp_bytes[..4], b"RIFF");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn win32_topology_and_accessibility_smoke() {
+        let topo = windows_capture::Win32DisplayTopology::new();
+        let displays = topo.displays().unwrap();
+        assert!(!displays.is_empty());
+        assert!(displays[0].logical_width > 0);
+        assert!(displays[0].logical_height > 0);
+
+        let a11y = windows_accessibility::Win32AccessibilityProvider::new();
+        let _snapshot = a11y.inspect_frontmost().unwrap();
     }
 }

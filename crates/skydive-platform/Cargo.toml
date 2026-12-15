@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 bytes.workspace = true
+image.workspace = true
 skydive-proto.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
