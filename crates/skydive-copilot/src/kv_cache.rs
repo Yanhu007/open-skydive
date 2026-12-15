@@ -178,13 +178,20 @@ impl ConversationPrefix {
         let mut input = self.prefix_items.clone();
 
         let mut tail_content = Vec::with_capacity(4);
-        if let Some(prev) = &tail.prev_keyframe_webp {
+        if let Some(prev) = &tail.prev_keyframe_webp
+            && !prev.is_empty()
+        {
             tail_content.push(image_part(prev, "low"));
         }
-        tail_content.push(image_part(&tail.curr_screen_webp, "high"));
-        if let Some(crop) = &tail.cursor_crop_2x_webp {
+        if !tail.curr_screen_webp.is_empty() {
+            tail_content.push(image_part(&tail.curr_screen_webp, "high"));
+        }
+        if let Some(crop) = &tail.cursor_crop_2x_webp
+            && !crop.is_empty()
+        {
             tail_content.push(image_part(crop, "high"));
         }
+        let has_vision = !tail_content.is_empty();
         let prompt_text = match &tail.inspect_summary {
             Some(ax) => format!("Current desktop observation (with AX/UIA inspect):\n{ax}"),
             None => "Current desktop observation. Emit next atomic DSL lines.".to_owned(),
@@ -197,7 +204,8 @@ impl ConversationPrefix {
         }));
 
         let effort_str = match self.effort {
-            ReasoningEffort::Minimal => "minimal",
+            // `gpt-6.1-terra` uses `"none"` for its lowest-TTFT reasoning effort tier.
+            ReasoningEffort::Minimal => "none",
             ReasoningEffort::Low => "low",
             ReasoningEffort::Medium => "medium",
         };
@@ -209,7 +217,7 @@ impl ConversationPrefix {
             "input": input,
         });
 
-        (payload, true)
+        (payload, has_vision)
     }
 }
 

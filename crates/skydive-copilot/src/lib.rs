@@ -70,6 +70,21 @@ mod tests {
         let tail_str = serde_json::to_string(&input2[4]).unwrap();
         assert!(tail_str.contains("input_image"));
         assert_eq!(p2["reasoning"]["effort"], "low");
+
+        // Empty image buffers must never produce invalid `data:image/webp;base64,` URLs.
+        let empty_bundle = TemporalVisionBundle {
+            prev_keyframe_webp: Some(Bytes::new()),
+            curr_screen_webp: Bytes::new(),
+            cursor_crop_2x_webp: None,
+            inspect_summary: None,
+        };
+        let (p_empty, has_vision_empty) = prefix.build_responses_payload(&empty_bundle);
+        assert!(!has_vision_empty);
+        assert!(
+            !serde_json::to_string(&p_empty)
+                .unwrap()
+                .contains("input_image")
+        );
     }
 
     #[test]
