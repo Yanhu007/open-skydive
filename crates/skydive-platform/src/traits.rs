@@ -1,0 +1,84 @@
+//! Cross-platform OS abstraction traits and deterministic simulated backend.
+
+use skydive_proto::{InteractiveNode, MouseButton, RectPx};
+use thiserror::Error;
+
+use crate::coordinates::DisplayInfo;
+use crate::magic_tag::SyntheticEventTag;
+
+/// Errors returned by OS platform backends.
+#[derive(Debug, Error)]
+pub enum PlatformError {
+    /// OS rejected or failed an input injection call.
+    #[error("input injection failed: {0}")]
+    InputInjection(String),
+    /// Screen capture failed or permission was denied (e.g. macOS TCC).
+    #[error("screen capture failed: {0}")]
+    Capture(String),
+    /// Accessibility / `UIAutomation` query failed.
+    #[error("accessibility query failed: {0}")]
+    Accessibility(String),
+    /// Window capture-exclusion call failed.
+    #[error("failed to exclude window from capture: {0}")]
+    WindowExclusion(String),
+    /// Feature is not supported on the current platform.
+    #[error("unsupported on this platform: {0}")]
+    Unsupported(&'static str),
+}
+
+/// Snapshot of frontmost window & interactive accessibility controls.
+#[derive(Debug, Clone, Default)]
+pub struct AccessibilitySnapshot {
+    /// Frontmost application name / executable.
+    pub frontmost_app: String,
+    /// Frontmost window bounds in logical pixels.
+    pub window_bounds: RectPx,
+    /// Currently focused UI element, if any.
+    pub focused_element: Option<InteractiveNode>,
+    /// Bounded list of interactive elements.
+    pub interactive_nodes: Vec<InteractiveNode>,
+}
+
+/// Abstraction over OS synthetic pointer and keyboard injection.
+///
+/// Implementations MUST stamp every injected event with [`SyntheticEventTag`].
+pub trait InputInjector: Send + Sync {
+    /// Returns the magic tag stamped onto every synthetic event.
+    fn event_tag(&self) -> SyntheticEventTag;
+
+    /// Moves the cursor to global logical coordinates `(x, y)`.
+    fn move_cursor(&self, x: f32, y: f32) -> Result<(), PlatformError>;
+
+    /// Performs a mouse click at the current or specified global logical coordinate.
+    fn click(&self, button: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError>;
+
+    /// Scrolls vertically (`dy`) and horizontally (`dx`).
+    fn scroll(&self, dy: i32, dx: i32) -> Result<(), PlatformError>;
+
+    /// Injects arbitrary Unicode text (including CJK and Emoji) bypassing OS IMEs.
+    fn inject_unicode_text(&self, text: &str) -> Result<(), PlatformError>;
+
+    /// Taps a single normalized key (e.g. `Return`, `Tab`, `Escape`).
+    fn press_key(&self, key: &str) -> Result<(), PlatformError>;
+
+    /// Dispatches a keyboard shortcut chord (e.g. `["ctrl", "shift", "p"]`).
+    fn hotkey(&self, keys: &[String]) -> Result<(), PlatformError>;
+
+    /// Releases all currently held modifier keys and mouse buttons.
+    fn release_all(&self) -> Result<(), PlatformError>;
+}
+
+/// Abstraction over OS accessibility hit-testing (`AXUIElement` / `UIAutomation`).
+pub trait AccessibilityProvider: Send + Sync {
+    /// Performs a `< 1 ms` bounded hit-test at global logical `(x, y)`.
+    fn element_at_point(&self, x: f32, y: f32) -> Result<Option<InteractiveNode>, PlatformError>;
+
+    /// Captures a concise interactive tree for the frontmost window.
+    fn inspect_frontmost(&self) -> Result<AccessibilitySnapshot, PlatformError>;
+}
+
+/// Abstraction over live multi-monitor display topology discovery.
+pub trait DisplayTopologyProvider: Send + Sync {
+    /// Returns all currently active displays with their logical bounds and DPI scale factors.
+    fn displays(&self) -> Result<Vec<DisplayInfo>, PlatformError>;
+}

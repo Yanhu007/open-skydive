@@ -1,0 +1,199 @@
+//! Append-only KV-cache-friendly conversation prefix engine and 3-image tail temporal vision bundler.
+//!
+//! Enforces CLAUDE.md Invariant #5:
+//! - Never mutates or re-serializes prior turn items in `input[]`.
+//! - Never leaves stale full-resolution screenshots in historical turns.
+//! - Images live ONLY in the active tail observation item.
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use bytes::Bytes;
+use serde_json::{Value, json};
+use skydive_proto::{ExecutionMode, ReasoningEffort};
+
+/// Default periodic compaction cadence (`K = 24` turns) to avoid KV-cache thrashing.
+pub const DEFAULT_COMPACTION_INTERVAL: usize = 24;
+
+/// System prompt teaching `gpt-6.1-terra` the zero-overhead line-streamed Action & Annotation DSL.
+pub const SKYDIVE_SYSTEM_PROMPT: &str = "\
+You are open-skydive, a real-time cooperative Computer Use agent.\n\
+Emit ONE atomic command per line using normalized [0, 1000] display coordinates:\n\
+- move <x>,<y>\n\
+- click [left|right|middle|double] [<x>,<y>]\n\
+- drag <x1>,<y1> <x2>,<y2>\n\
+- scroll <dy>[,<dx>]\n\
+- text \"<string>\"\n\
+- press <Key> | hotkey <Mod+Key> | hold <Target> | release | sleep <ms>\n\
+- inspect | confirm \"<reason>\" | done \"<summary>\"\n\
+- label \"<title>\" [@<x>,<y>] | box <x1>,<y1> <x2>,<y2> [color=#hex] | circle <cx>,<cy> <r> [color=#hex]\n\
+- line <x1>,<y1> <x2>,<y2> | arrow <x1>,<y1> <x2>,<y2> | platter <x>,<y> \"<md>\" | clear\n\
+Do not wrap output in markdown fences or prose. Emit `label` first when helpful, then minimal atomic steps.";
+
+/// Three-image temporal vision bundle attached ONLY to the active tail observation turn.
+#[derive(Debug, Clone)]
+pub struct TemporalVisionBundle {
+    /// Low-detail keyframe immediately preceding the last action batch.
+    pub prev_keyframe_webp: Option<Bytes>,
+    /// High-detail current full desktop WebP frame.
+    pub curr_screen_webp: Bytes,
+    /// Native-resolution `2x` crop (`256x256`) around the current virtual cursor or active target.
+    pub cursor_crop_2x_webp: Option<Bytes>,
+    /// Optional bounded AX/UIA element table attached on `inspect` / `nack` recovery turns.
+    pub inspect_summary: Option<String>,
+}
+
+/// Append-only conversation prefix preserving byte-identical historical items for prompt caching.
+#[derive(Debug, Clone)]
+pub struct ConversationPrefix {
+    model: String,
+    /// Immutable serialized JSON items forming the append-only KV-cache prefix.
+    prefix_items: Vec<Value>,
+    step_count: usize,
+    compaction_interval: usize,
+    effort: ReasoningEffort,
+}
+
+impl ConversationPrefix {
+    /// Initializes a new conversation prefix with the system prompt and initial user goal.
+    pub fn new(model: impl Into<String>, goal: &str, mode: ExecutionMode) -> Self {
+        let mode_str = match mode {
+            ExecutionMode::Act => "act",
+            ExecutionMode::Guide => "guide",
+        };
+        let prefix_items = vec![
+            json!({
+                "role": "system",
+                "content": [{ "type": "input_text", "text": SKYDIVE_SYSTEM_PROMPT }]
+            }),
+            json!({
+                "role": "user",
+                "content": [{ "type": "input_text", "text": format!("[Mode={mode_str}] Goal: {goal}") }]
+            }),
+        ];
+        Self {
+            model: model.into(),
+            prefix_items,
+            step_count: 0,
+            compaction_interval: DEFAULT_COMPACTION_INTERVAL,
+            effort: ReasoningEffort::Minimal,
+        }
+    }
+
+    /// Returns the current adaptive reasoning effort tier.
+    pub const fn reasoning_effort(&self) -> ReasoningEffort {
+        self.effort
+    }
+
+    /// Escalates reasoning effort on `nack` or `inspect` (`Minimal -> Low -> Medium`).
+    pub const fn escalate_effort(&mut self) {
+        self.effort = match self.effort {
+            ReasoningEffort::Minimal => ReasoningEffort::Low,
+            ReasoningEffort::Low | ReasoningEffort::Medium => ReasoningEffort::Medium,
+        };
+    }
+
+    /// Resets reasoning effort back to `Minimal` after a clean settled action batch.
+    pub const fn reset_effort(&mut self) {
+        self.effort = ReasoningEffort::Minimal;
+    }
+
+    /// Appends a mid-flight user steering instruction to the prefix.
+    pub fn append_steer(&mut self, instruction: &str) {
+        self.prefix_items.push(json!({
+            "role": "user",
+            "content": [{ "type": "input_text", "text": format!("[Steer] {instruction}") }]
+        }));
+    }
+
+    /// Appends a deterministic compact text record of a completed step.
+    ///
+    /// Historical turns NEVER store `input_image` blobs.
+    pub fn append_completed_step(
+        &mut self,
+        app_name: &str,
+        executed_summary: &str,
+        settled_in_ms: u32,
+    ) {
+        self.step_count += 1;
+        let line = format!(
+            "[Step {} | app={app_name} | executed: {executed_summary} -> settled in {settled_in_ms}ms]",
+            self.step_count
+        );
+        self.prefix_items.push(json!({
+            "role": "user",
+            "content": [{ "type": "input_text", "text": line }]
+        }));
+    }
+
+    /// Appends a `nack` recovery record and escalates reasoning effort for the next turn.
+    pub fn append_nack(&mut self, reason: &str, aborted_command_id: &str) {
+        self.escalate_effort();
+        self.prefix_items.push(json!({
+            "role": "user",
+            "content": [{
+                "type": "input_text",
+                "text": format!("[Nack | reason={reason} | aborted_from={aborted_command_id}]")
+            }]
+        }));
+    }
+
+    /// Returns the immutable prefix length (useful for verifying append-only stability).
+    pub fn prefix_len(&self) -> usize {
+        self.prefix_items.len()
+    }
+
+    /// Returns whether periodic compaction is due.
+    pub const fn should_compact(&self) -> bool {
+        self.step_count > 0 && self.step_count % self.compaction_interval == 0
+    }
+
+    /// Builds a `POST /responses` JSON request body with the immutable prefix + active 3-image tail.
+    ///
+    /// Returns `(payload_json, has_vision_images)`.
+    pub fn build_responses_payload(&self, tail: &TemporalVisionBundle) -> (Value, bool) {
+        let mut input = self.prefix_items.clone();
+
+        let mut tail_content = Vec::with_capacity(4);
+        if let Some(prev) = &tail.prev_keyframe_webp {
+            tail_content.push(image_part(prev, "low"));
+        }
+        tail_content.push(image_part(&tail.curr_screen_webp, "high"));
+        if let Some(crop) = &tail.cursor_crop_2x_webp {
+            tail_content.push(image_part(crop, "high"));
+        }
+        let prompt_text = match &tail.inspect_summary {
+            Some(ax) => format!("Current desktop observation (with AX/UIA inspect):\n{ax}"),
+            None => "Current desktop observation. Emit next atomic DSL lines.".to_owned(),
+        };
+        tail_content.push(json!({ "type": "input_text", "text": prompt_text }));
+
+        input.push(json!({
+            "role": "user",
+            "content": tail_content,
+        }));
+
+        let effort_str = match self.effort {
+            ReasoningEffort::Minimal => "minimal",
+            ReasoningEffort::Low => "low",
+            ReasoningEffort::Medium => "medium",
+        };
+
+        let payload = json!({
+            "model": self.model,
+            "stream": true,
+            "reasoning": { "effort": effort_str },
+            "input": input,
+        });
+
+        (payload, true)
+    }
+}
+
+fn image_part(webp_bytes: &[u8], detail: &str) -> Value {
+    let b64 = BASE64_STANDARD.encode(webp_bytes);
+    json!({
+        "type": "input_image",
+        "image_url": format!("data:image/webp;base64,{b64}"),
+        "detail": detail,
+    })
+}

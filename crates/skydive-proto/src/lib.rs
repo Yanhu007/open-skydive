@@ -1,1 +1,25 @@
-//! Zero-IO wire types: streaming single-line action DSL, SkyLink v1 binary framing, and control event schemas.
+//! Zero-IO wire types: streaming single-line action DSL, `SkyLink v1` binary framing,
+//! control event schemas, and PM Studio Host RPC contracts.
+
+pub mod dsl;
+pub mod events;
+pub mod frame;
+pub mod host_rpc;
+pub mod types;
+
+pub use dsl::{CommandBody, DslLineStream, DslParseError, format_dsl_line, parse_dsl_line};
+pub use events::{
+    ApprovalScope, ClientEvent, CommandExecutionResult, CommandTiming, CommandUpdate,
+    CommandUpdateOp, InspectScope, InteractiveNode, NackReason, RectPx, SafetyOutcome, SafetyTier,
+    ServerEvent, SessionCapabilities,
+};
+pub use frame::{
+    AudioOpusPayload, CursorCropPayload, ENVELOPE_HEADER_LEN, Envelope, FrameCodecError,
+    FrameFlags, FrameType, MAX_CONTROL_JSON_LEN, MAX_PAYLOAD_LEN, SKYLINK_MAGIC, SKYLINK_VERSION,
+    ScreenFramePayload, SharedMemoryDescriptorPayload,
+};
+pub use host_rpc::{HostAuthLease, HostRpcNotification, HostRpcRequest, HostRpcResponse};
+pub use types::{
+    CoordMode, CursorSpeed, ExecutionMode, InkTool, MouseButton, Point, ReasoningEffort, Rect,
+    ServerMode, is_valid_hex_color,
+};

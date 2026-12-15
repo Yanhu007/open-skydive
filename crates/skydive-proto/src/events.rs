@@ -1,0 +1,391 @@
+//! Control-plane JSON events exchanged between `skydive-server` and `skydive-client`.
+
+use serde::{Deserialize, Serialize};
+
+use crate::dsl::CommandBody;
+use crate::types::{CoordMode, ExecutionMode, Point, ServerMode};
+
+/// Capabilities advertised when a session is created.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCapabilities {
+    /// Supported coordinate space for model-emitted commands.
+    pub coord_mode: CoordMode,
+    /// Whether mid-flight steering preemption is enabled.
+    pub supports_steer: bool,
+    /// Whether on-screen overlay/teaching primitives are enabled.
+    pub supports_annotations: bool,
+    /// Whether `SharedMemoryDescriptor` local frame transport is available.
+    pub supports_shm_frames: bool,
+}
+
+impl Default for SessionCapabilities {
+    fn default() -> Self {
+        Self {
+            coord_mode: CoordMode::Normalized1000,
+            supports_steer: true,
+            supports_annotations: true,
+            supports_shm_frames: false,
+        }
+    }
+}
+
+/// Lifecycle operation for a streamed command update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandUpdateOp {
+    /// Command parsing has begun.
+    Begin,
+    /// Incremental update for an in-progress command.
+    Delta,
+    /// Command is complete, Tier-1 validated, and ready for immediate execution.
+    Ready,
+    /// Previously queued command was cancelled (e.g. by mid-flight `steer`).
+    Cancelled,
+}
+
+/// A single streamed command update inside `computer.commands`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandUpdate {
+    /// Streaming operation kind.
+    pub op: CommandUpdateOp,
+    /// Unique command identifier within the session.
+    pub id: String,
+    /// Capture timestamp of the screen frame that motivated this command.
+    pub input_video_capture_ntp_ms: u64,
+    /// Parsed command body (present for `ready` and optionally `begin`/`delta`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<CommandBody>,
+}
+
+/// Guardian safety evaluation tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SafetyTier {
+    /// Synchronous `< 2 ms` deterministic rule/AX probe.
+    #[serde(rename = "1")]
+    Tier1 = 1,
+    /// Parallel minimal-effort Terra safety classifier + human approval gate.
+    #[serde(rename = "2")]
+    Tier2 = 2,
+}
+
+/// Outcome of a Guardian safety check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SafetyOutcome {
+    /// Action is safe to execute immediately.
+    Allowed,
+    /// Action is hard-blocked by policy.
+    Blocked,
+    /// Action requires explicit user or Host approval before proceeding.
+    ConfirmRequired,
+    /// Check was cancelled (e.g. session stopped or steered away).
+    Cancelled,
+}
+
+/// Scope for an `inspect` accessibility query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InspectScope {
+    /// Only the currently focused UI control.
+    Focused,
+    /// Interactive controls in the frontmost application window.
+    FrontmostWindow,
+    /// Element under a specific screen coordinate.
+    Point,
+}
+
+/// Events sent from `skydive-server` to `skydive-client`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum ServerEvent {
+    /// Initial handshake confirming session creation.
+    #[serde(rename = "session.created")]
+    SessionCreated {
+        /// Unique session identifier.
+        session_id: String,
+        /// Whether running as local Sidecar or remote server.
+        server_mode: ServerMode,
+        /// Upstream model identifier (e.g. `gpt-6.1-terra`).
+        model: String,
+        /// Negotiated session capabilities.
+        capabilities: SessionCapabilities,
+    },
+    /// Acknowledges receipt of a user or host instruction.
+    #[serde(rename = "input.accepted")]
+    InputAccepted {
+        /// Client-assigned idempotency event ID.
+        client_event_id: String,
+        /// Server-assigned submission ID.
+        submission_id: String,
+    },
+    /// Streamed micro-action command updates.
+    #[serde(rename = "computer.commands")]
+    ComputerCommands {
+        /// Monotonic command batch sequence number.
+        batch_seq: u64,
+        /// Ordered command updates.
+        updates: Vec<CommandUpdate>,
+    },
+    /// Updates the floating HUD status label.
+    #[serde(rename = "computer.label.updated")]
+    ComputerLabelUpdated {
+        /// Label identifier.
+        label_id: String,
+        /// Human-readable status text.
+        title: String,
+    },
+    /// Signals that a Guardian safety check has started.
+    #[serde(rename = "computer.safety.started")]
+    ComputerSafetyStarted {
+        /// Unique safety check identifier.
+        check_id: String,
+        /// Evaluation tier.
+        tier: SafetyTier,
+        /// Target coordinate for near-cursor `GuardianCard` placement.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target_point: Option<Point>,
+    },
+    /// Reports the result of a Guardian safety check.
+    #[serde(rename = "computer.safety.finished")]
+    ComputerSafetyFinished {
+        /// Unique safety check identifier.
+        check_id: String,
+        /// Evaluation tier.
+        tier: SafetyTier,
+        /// Policy outcome.
+        outcome: SafetyOutcome,
+        /// Concise user-facing explanation.
+        explanation: String,
+    },
+    /// Requests an immediate AX/UIA accessibility snapshot from the client.
+    #[serde(rename = "computer.inspect.started")]
+    ComputerInspectStarted {
+        /// Inspection request identifier.
+        id: String,
+        /// Requested inspection scope.
+        scope: InspectScope,
+    },
+    /// Per-turn latency and KV-cache token telemetry.
+    #[serde(rename = "telemetry.frame")]
+    TelemetryFrame {
+        /// Frame identifier.
+        frame_id: u64,
+        /// End-to-end `capture -> first action` latency in milliseconds.
+        capture_to_first_action_ms: u64,
+        /// Upstream model time-to-first-token in milliseconds.
+        ttft_ms: u64,
+        /// Prompt-cached input tokens.
+        cached_input_tokens: u64,
+        /// Total input tokens.
+        input_tokens: u64,
+        /// Output tokens generated.
+        output_tokens: u64,
+    },
+    /// Recoverable or fatal protocol error.
+    #[serde(rename = "error")]
+    Error {
+        /// Machine-readable error code.
+        code: String,
+        /// Short reason category.
+        reason: String,
+        /// Human-readable error message.
+        message: String,
+    },
+    /// Clean session termination notification.
+    #[serde(rename = "session.closed")]
+    SessionClosed {
+        /// Machine-readable close code.
+        code: String,
+        /// Short close reason.
+        reason: String,
+        /// Human-readable summary.
+        message: String,
+    },
+}
+
+/// Execution timing metrics for a single dispatched command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CommandTiming {
+    /// Time spent waiting in local queue before dispatch (ms).
+    pub queued_ms: u32,
+    /// Time spent executing the OS input/annotation call (ms).
+    pub exec_ms: u32,
+}
+
+/// Per-command execution outcome reported back to `skydive-server`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandExecutionResult {
+    /// Command identifier from `CommandUpdate.id`.
+    pub command_id: String,
+    /// Whether execution succeeded.
+    pub ok: bool,
+    /// Adjusted coordinate if `< 1 ms` AX/UIA magnetic snap moved the click point.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapped_point: Option<Point>,
+    /// Error description if `ok == false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Execution timing breakdown.
+    pub timing: CommandTiming,
+}
+
+/// Reason why a speculative command batch was aborted locally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NackReason {
+    /// Untagged physical mouse or keyboard input from the human user.
+    HumanTakeover,
+    /// Active foreground window PID changed unexpectedly mid-batch.
+    WindowChanged,
+    /// A modal dialog or major screen transition (`>= 35%` dirty tiles) appeared.
+    ModalDetected,
+    /// Local Guardian Tier-1 policy denied the action.
+    GuardianDenied,
+    /// Command referenced an outdated screen frame.
+    StaleFrame,
+}
+
+/// Integer pixel bounding box for accessibility nodes and window frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RectPx {
+    /// Left edge in logical pixels.
+    pub x: i32,
+    /// Top edge in logical pixels.
+    pub y: i32,
+    /// Width in logical pixels.
+    pub width: u32,
+    /// Height in logical pixels.
+    pub height: u32,
+}
+
+/// Concise interactive UI element returned by `computer.inspect.result`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InteractiveNode {
+    /// Accessibility role (e.g. `AXButton`, `Button`, `Edit`, `MenuItem`).
+    pub role: String,
+    /// Visible label or title.
+    pub name: String,
+    /// Element bounding box in display logical pixels.
+    pub bounds: RectPx,
+    /// Whether the element is currently enabled for interaction.
+    pub enabled: bool,
+    /// Whether the element is a secure password input field.
+    pub is_password: bool,
+}
+
+/// Duration scope for a user/host approval decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalScope {
+    /// Approve only this single action.
+    #[default]
+    Once,
+    /// Approve matching actions for the remainder of the session.
+    Session,
+}
+
+/// Events sent from `skydive-client` to `skydive-server`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum ClientEvent {
+    /// Submits a new goal or mid-flight steering refinement.
+    #[serde(rename = "input.text.append")]
+    InputTextAppend {
+        /// Client-assigned idempotency event ID.
+        client_event_id: String,
+        /// Submission identifier.
+        submission_id: String,
+        /// User or host natural-language instruction.
+        text: String,
+        /// Act vs. visual guide mode.
+        mode: ExecutionMode,
+        /// If `true`, preempts unexecuted queued commands in `< 10 ms`.
+        steer: bool,
+    },
+    /// Reports execution outcomes and visual settlement duration for a batch.
+    #[serde(rename = "computer.command.results")]
+    ComputerCommandResults {
+        /// Batch sequence number being acknowledged.
+        batch_seq: u64,
+        /// Visual settlement wait duration in milliseconds.
+        settled_in_ms: u32,
+        /// Per-command outcomes.
+        results: Vec<CommandExecutionResult>,
+    },
+    /// Aborts remaining commands in a batch and triggers immediate re-observation.
+    #[serde(rename = "computer.input.nack")]
+    ComputerInputNack {
+        /// Batch sequence number that was aborted.
+        batch_seq: u64,
+        /// First command ID that was NOT executed.
+        aborted_from_command_id: String,
+        /// Cause of the local abort.
+        reason: NackReason,
+    },
+    /// Accessibility tree snapshot answering `computer.inspect.started`.
+    #[serde(rename = "computer.inspect.result")]
+    ComputerInspectResult {
+        /// Matching inspection request identifier.
+        id: String,
+        /// Frontmost application name or bundle/executable identifier.
+        frontmost_app: String,
+        /// Frontmost window bounds.
+        window_bounds: RectPx,
+        /// Currently focused UI element, if any.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        focused_element: Option<InteractiveNode>,
+        /// Bounded list of interactive elements in the active window.
+        interactive_nodes: Vec<InteractiveNode>,
+    },
+    /// User or Host approval response for a `confirm_required` safety check.
+    #[serde(rename = "computer.safety.decision")]
+    ComputerSafetyDecision {
+        /// Matching safety check identifier.
+        check_id: String,
+        /// Whether the action is approved.
+        approved: bool,
+        /// Approval persistence scope.
+        scope: ApprovalScope,
+    },
+    /// Clears all active screen annotations.
+    #[serde(rename = "annotations.clear")]
+    AnnotationsClear,
+    /// Pauses active session execution.
+    #[serde(rename = "session.pause")]
+    SessionPause,
+    /// Resumes a paused session.
+    #[serde(rename = "session.resume")]
+    SessionResume,
+    /// Unconditionally stops the active session and releases held keys.
+    #[serde(rename = "session.stop")]
+    SessionStop,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_and_client_events_roundtrip_with_expected_type_tags() {
+        let srv = ServerEvent::SessionCreated {
+            session_id: "sess-1".to_owned(),
+            server_mode: ServerMode::Sidecar,
+            model: "gpt-6.1-terra".to_owned(),
+            capabilities: SessionCapabilities::default(),
+        };
+        let json = serde_json::to_string(&srv).unwrap();
+        assert!(json.contains("\"type\":\"session.created\""));
+        assert_eq!(serde_json::from_str::<ServerEvent>(&json).unwrap(), srv);
+
+        let cli = ClientEvent::InputTextAppend {
+            client_event_id: "ev-1".to_owned(),
+            submission_id: "sub-1".to_owned(),
+            text: "Use the blue template instead".to_owned(),
+            mode: ExecutionMode::Act,
+            steer: true,
+        };
+        let cli_json = serde_json::to_string(&cli).unwrap();
+        assert!(cli_json.contains("\"type\":\"input.text.append\""));
+        assert_eq!(serde_json::from_str::<ClientEvent>(&cli_json).unwrap(), cli);
+    }
+}

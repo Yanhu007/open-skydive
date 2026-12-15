@@ -1,0 +1,374 @@
+//! Core `SessionActor` orchestrating capture observations, line-streamed DSL dispatch,
+//! mid-flight steering preemption, `nack` -> `inspect` escalation, and `Guardian` approvals.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use bytes::Bytes;
+use skydive_copilot::{
+    ConversationPrefix, DEFAULT_COPILOT_MODEL, StreamedTurnItem, TemporalVisionBundle,
+};
+use skydive_guardian::{ActionContext, GuardianEngine};
+use skydive_proto::{
+    ClientEvent, CommandBody, CommandUpdate, CommandUpdateOp, InspectScope, SafetyOutcome,
+    SafetyTier, ServerEvent, ServerMode, SessionCapabilities,
+};
+use skydive_transport::{ServerTransport, TransportError};
+use tokio::sync::mpsc;
+
+use crate::turn_runner::TurnRunner;
+
+/// Configuration for a [`SessionActor`].
+#[derive(Debug, Clone)]
+pub struct SessionConfig {
+    /// Unique session identifier.
+    pub session_id: String,
+    /// Sidecar vs. remote deployment mode.
+    pub server_mode: ServerMode,
+    /// Upstream model identifier (`gpt-6.1-terra`).
+    pub model: String,
+    /// Advertised session capabilities.
+    pub capabilities: SessionCapabilities,
+}
+
+impl SessionConfig {
+    /// Creates a default local Sidecar configuration for `gpt-6.1-terra`.
+    pub fn sidecar(session_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            server_mode: ServerMode::Sidecar,
+            model: DEFAULT_COPILOT_MODEL.to_owned(),
+            capabilities: SessionCapabilities {
+                supports_shm_frames: true,
+                ..SessionCapabilities::default()
+            },
+        }
+    }
+}
+
+/// Stateful per-session orchestrator actor.
+#[derive(Debug)]
+pub struct SessionActor {
+    config: SessionConfig,
+    transport: ServerTransport,
+    runner: Arc<dyn TurnRunner>,
+    guardian: GuardianEngine,
+    prefix: Option<ConversationPrefix>,
+    prev_keyframe_webp: Option<Bytes>,
+    latest_action_ctx: ActionContext,
+    pending_inspect_summary: Option<String>,
+    batch_seq: u64,
+    command_seq: u64,
+    frame_seq: u64,
+    submission_seq: u64,
+    paused: bool,
+}
+
+impl SessionActor {
+    /// Creates a new `SessionActor` wired to `transport` and `runner`.
+    pub fn new(
+        config: SessionConfig,
+        transport: ServerTransport,
+        runner: Arc<dyn TurnRunner>,
+    ) -> Self {
+        Self {
+            config,
+            transport,
+            runner,
+            guardian: GuardianEngine::new(),
+            prefix: None,
+            prev_keyframe_webp: None,
+            latest_action_ctx: ActionContext::default(),
+            pending_inspect_summary: None,
+            batch_seq: 0,
+            command_seq: 0,
+            frame_seq: 0,
+            submission_seq: 0,
+            paused: false,
+        }
+    }
+
+    /// Runs the session event loop until the client sends `session.stop` or disconnects.
+    #[allow(clippy::too_many_lines)]
+    pub async fn run(mut self) -> Result<(), TransportError> {
+        self.transport
+            .send_event(ServerEvent::SessionCreated {
+                session_id: self.config.session_id.clone(),
+                server_mode: self.config.server_mode,
+                model: self.config.model.clone(),
+                capabilities: self.config.capabilities.clone(),
+            })
+            .await?;
+
+        while let Some(event) = self.transport.recv_event().await {
+            match event {
+                ClientEvent::InputTextAppend {
+                    client_event_id,
+                    submission_id,
+                    text,
+                    mode,
+                    steer,
+                } => {
+                    self.submission_seq += 1;
+                    let sub_id = if submission_id.is_empty() {
+                        format!("sub-{}", self.submission_seq)
+                    } else {
+                        submission_id
+                    };
+                    self.transport
+                        .send_event(ServerEvent::InputAccepted {
+                            client_event_id,
+                            submission_id: sub_id,
+                        })
+                        .await?;
+
+                    if steer && let Some(prefix) = &mut self.prefix {
+                        prefix.append_steer(&text);
+                        if self.batch_seq > 0 {
+                            self.transport
+                                .send_event(ServerEvent::ComputerCommands {
+                                    batch_seq: self.batch_seq,
+                                    updates: vec![CommandUpdate {
+                                        op: CommandUpdateOp::Cancelled,
+                                        id: format!("cmd-{}", self.command_seq),
+                                        input_video_capture_ntp_ms: 0,
+                                        command: None,
+                                    }],
+                                })
+                                .await?;
+                        }
+                    } else {
+                        self.prefix = Some(ConversationPrefix::new(
+                            self.config.model.clone(),
+                            &text,
+                            mode,
+                        ));
+                    }
+
+                    if !self.paused {
+                        self.execute_streaming_turn().await?;
+                    }
+                }
+                ClientEvent::ComputerCommandResults {
+                    settled_in_ms,
+                    results,
+                    ..
+                } => {
+                    if let Some(prefix) = &mut self.prefix {
+                        let summary = format!("{} commands", results.len());
+                        let app = self
+                            .latest_action_ctx
+                            .target_app
+                            .as_deref()
+                            .unwrap_or("unknown");
+                        prefix.append_completed_step(app, &summary, settled_in_ms);
+                        prefix.reset_effort();
+                    }
+                }
+                ClientEvent::ComputerInputNack {
+                    aborted_from_command_id,
+                    reason,
+                    ..
+                } => {
+                    if let Some(prefix) = &mut self.prefix {
+                        prefix.append_nack(&format!("{reason:?}"), &aborted_from_command_id);
+                    }
+                    self.transport
+                        .send_event(ServerEvent::ComputerInspectStarted {
+                            id: format!("insp-{}", self.batch_seq),
+                            scope: InspectScope::FrontmostWindow,
+                        })
+                        .await?;
+                }
+                ClientEvent::ComputerInspectResult {
+                    frontmost_app,
+                    focused_element,
+                    interactive_nodes,
+                    ..
+                } => {
+                    self.latest_action_ctx.target_app = Some(frontmost_app.clone());
+                    self.latest_action_ctx.focused_element = focused_element;
+                    let summary = format!(
+                        "app={frontmost_app}, interactive_nodes={}",
+                        interactive_nodes.len()
+                    );
+                    self.pending_inspect_summary = Some(summary);
+                    if !self.paused {
+                        self.execute_streaming_turn().await?;
+                    }
+                }
+                ClientEvent::ComputerSafetyDecision {
+                    check_id,
+                    approved,
+                    scope,
+                } => {
+                    if let Some(pending) = self.guardian.resolve(&check_id, approved, scope)
+                        && approved
+                    {
+                        self.emit_ready_command(pending.command, 0).await?;
+                    }
+                }
+                ClientEvent::AnnotationsClear => {}
+                ClientEvent::SessionPause => {
+                    self.paused = true;
+                }
+                ClientEvent::SessionResume => {
+                    self.paused = false;
+                }
+                ClientEvent::SessionStop => {
+                    self.guardian.revoke_all();
+                    self.transport
+                        .send_event(ServerEvent::SessionClosed {
+                            code: "stopped".to_owned(),
+                            reason: "client_stop".to_owned(),
+                            message: "Session stopped by client.".to_owned(),
+                        })
+                        .await?;
+                    break;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn execute_streaming_turn(&mut self) -> Result<(), TransportError> {
+        let Some(prefix) = self.prefix.clone() else {
+            return Ok(());
+        };
+
+        let frame = self.transport.try_take_screen_frame();
+        let capture_ntp_ms = frame.as_ref().map_or(0, |f| f.capture_ntp_ms);
+        let curr_webp = frame
+            .as_ref()
+            .map_or_else(Bytes::new, |f| f.webp_bytes.clone());
+        let crop_webp = self.transport.try_take_cursor_crop().map(|c| c.webp_bytes);
+
+        let tail = TemporalVisionBundle {
+            prev_keyframe_webp: self.prev_keyframe_webp.clone(),
+            curr_screen_webp: curr_webp.clone(),
+            cursor_crop_2x_webp: crop_webp,
+            inspect_summary: self.pending_inspect_summary.take(),
+        };
+        if !curr_webp.is_empty() {
+            self.prev_keyframe_webp = Some(curr_webp);
+        }
+
+        self.batch_seq += 1;
+        self.frame_seq += 1;
+        let started = Instant::now();
+        let mut first_action_ms: Option<u64> = None;
+
+        let (tx, mut rx) = mpsc::channel(32);
+        let runner = Arc::clone(&self.runner);
+        let turn_handle = tokio::spawn(async move { runner.stream_turn(&prefix, &tail, tx).await });
+
+        while let Some(item) = rx.recv().await {
+            match item {
+                StreamedTurnItem::Command(cmd) => {
+                    if first_action_ms.is_none() {
+                        first_action_ms =
+                            Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+                    }
+                    let (decision, maybe_check_id) = self
+                        .guardian
+                        .evaluate_and_register(&cmd, &self.latest_action_ctx);
+                    match decision.outcome {
+                        SafetyOutcome::Allowed => {
+                            self.emit_ready_command(cmd, capture_ntp_ms).await?;
+                        }
+                        SafetyOutcome::Blocked => {
+                            self.transport
+                                .send_event(ServerEvent::ComputerSafetyFinished {
+                                    check_id: format!("blk-{}", self.command_seq),
+                                    tier: SafetyTier::Tier1,
+                                    outcome: SafetyOutcome::Blocked,
+                                    explanation: decision.explanation,
+                                })
+                                .await?;
+                        }
+                        SafetyOutcome::ConfirmRequired => {
+                            let check_id =
+                                maybe_check_id.unwrap_or_else(|| format!("chk-{}", self.batch_seq));
+                            self.transport
+                                .send_event(ServerEvent::ComputerSafetyStarted {
+                                    check_id: check_id.clone(),
+                                    tier: SafetyTier::Tier1,
+                                    target_point: self.latest_action_ctx.target_point,
+                                })
+                                .await?;
+                            self.transport
+                                .send_event(ServerEvent::ComputerSafetyFinished {
+                                    check_id,
+                                    tier: SafetyTier::Tier1,
+                                    outcome: SafetyOutcome::ConfirmRequired,
+                                    explanation: decision.explanation,
+                                })
+                                .await?;
+                        }
+                        SafetyOutcome::Cancelled => {}
+                    }
+                }
+                StreamedTurnItem::ParseError(err) => {
+                    tracing::warn!(error = %err, "skipping malformed DSL line from upstream stream");
+                }
+                StreamedTurnItem::Completed { ttft_ms, usage } => {
+                    self.transport
+                        .send_event(ServerEvent::TelemetryFrame {
+                            frame_id: self.frame_seq,
+                            capture_to_first_action_ms: first_action_ms.unwrap_or(ttft_ms),
+                            ttft_ms,
+                            cached_input_tokens: usage.cached_input_tokens,
+                            input_tokens: usage.input_tokens,
+                            output_tokens: usage.output_tokens,
+                        })
+                        .await?;
+                }
+            }
+        }
+
+        if let Ok(Err(err)) = turn_handle.await {
+            self.transport
+                .send_event(ServerEvent::Error {
+                    code: "upstream_error".to_owned(),
+                    reason: "copilot_stream_failed".to_owned(),
+                    message: err.to_string(),
+                })
+                .await?;
+        }
+
+        Ok(())
+    }
+
+    async fn emit_ready_command(
+        &mut self,
+        cmd: CommandBody,
+        capture_ntp_ms: u64,
+    ) -> Result<(), TransportError> {
+        self.command_seq += 1;
+        let cmd_id = format!("cmd-{}", self.command_seq);
+        if let CommandBody::Label {
+            ref title,
+            at: None,
+        } = cmd
+        {
+            self.transport
+                .send_event(ServerEvent::ComputerLabelUpdated {
+                    label_id: cmd_id.clone(),
+                    title: title.clone(),
+                })
+                .await?;
+        }
+        self.transport
+            .send_event(ServerEvent::ComputerCommands {
+                batch_seq: self.batch_seq,
+                updates: vec![CommandUpdate {
+                    op: CommandUpdateOp::Ready,
+                    id: cmd_id,
+                    input_video_capture_ntp_ms: capture_ntp_ms,
+                    command: Some(cmd),
+                }],
+            })
+            .await
+    }
+}

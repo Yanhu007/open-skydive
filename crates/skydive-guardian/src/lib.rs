@@ -1,1 +1,129 @@
-//! Two-tier realtime safety guardian: deterministic Tier-1 policy engine and Tier-2 approvals.
+//! Two-tier realtime safety guardian: `< 2 ms` deterministic Tier-1 policy engine
+//! and approval state machine for `ConfirmRequired` actions.
+
+pub mod approval;
+pub mod policy;
+
+pub use approval::{GuardianEngine, PendingApproval};
+pub use policy::{ActionContext, GuardianDecision, Tier1Policy};
+
+#[cfg(test)]
+mod tests {
+    use skydive_proto::{
+        ApprovalScope, CommandBody, InteractiveNode, MouseButton, Point, RectPx, SafetyOutcome,
+    };
+
+    use super::*;
+
+    fn sample_node(name: &str, role: &str, is_password: bool) -> InteractiveNode {
+        InteractiveNode {
+            role: role.to_owned(),
+            name: name.to_owned(),
+            bounds: RectPx {
+                x: 100,
+                y: 100,
+                width: 80,
+                height: 28,
+            },
+            enabled: true,
+            is_password,
+        }
+    }
+
+    #[test]
+    fn blocks_self_control_and_password_fields() {
+        let policy = Tier1Policy::new();
+
+        let self_ctx = ActionContext {
+            target_app: Some("skydive-desktop".to_owned()),
+            ..ActionContext::default()
+        };
+        let d1 = policy.evaluate(
+            &CommandBody::Click {
+                button: MouseButton::Left,
+                point: Some(Point::new(100.0, 100.0)),
+            },
+            &self_ctx,
+        );
+        assert_eq!(d1.outcome, SafetyOutcome::Blocked);
+        assert_eq!(d1.rule_id, "deny.protected_app");
+
+        let pw_ctx = ActionContext {
+            target_app: Some("Chrome".to_owned()),
+            focused_element: Some(sample_node("Password", "AXSecureTextField", true)),
+            ..ActionContext::default()
+        };
+        let d2 = policy.evaluate(
+            &CommandBody::Text {
+                content: "hunter2".to_owned(),
+            },
+            &pw_ctx,
+        );
+        assert_eq!(d2.outcome, SafetyOutcome::Blocked);
+        assert_eq!(d2.rule_id, "deny.password_field");
+    }
+
+    #[test]
+    fn blocks_destructive_shell_and_confirms_external_buttons_with_session_grant() {
+        let mut engine = GuardianEngine::new();
+        let term_ctx = ActionContext {
+            target_app: Some("WindowsTerminal".to_owned()),
+            ..ActionContext::default()
+        };
+        let (d_rm, chk_rm) = engine.evaluate_and_register(
+            &CommandBody::Text {
+                content: "sudo rm -rf /tmp/foo".to_owned(),
+            },
+            &term_ctx,
+        );
+        assert_eq!(d_rm.outcome, SafetyOutcome::Blocked);
+        assert!(chk_rm.is_none());
+
+        let mail_ctx = ActionContext {
+            target_app: Some("Outlook".to_owned()),
+            target_element: Some(sample_node("Send", "Button", false)),
+            ..ActionContext::default()
+        };
+        let click_send = CommandBody::Click {
+            button: MouseButton::Left,
+            point: Some(Point::new(820.0, 120.0)),
+        };
+
+        let (d_send, chk_send) = engine.evaluate_and_register(&click_send, &mail_ctx);
+        assert_eq!(d_send.outcome, SafetyOutcome::ConfirmRequired);
+        let check_id = chk_send.unwrap();
+        assert_eq!(engine.pending_count(), 1);
+
+        let resolved = engine
+            .resolve(&check_id, true, ApprovalScope::Session)
+            .unwrap();
+        assert_eq!(resolved.check_id, check_id);
+        assert_eq!(engine.pending_count(), 0);
+
+        let (d_again, chk_again) = engine.evaluate_and_register(&click_send, &mail_ctx);
+        assert_eq!(d_again.outcome, SafetyOutcome::Allowed);
+        assert!(chk_again.is_none());
+
+        engine.revoke_all();
+        let (d_after_revoke, _) = engine.evaluate_and_register(&click_send, &mail_ctx);
+        assert_eq!(d_after_revoke.outcome, SafetyOutcome::ConfirmRequired);
+    }
+
+    #[test]
+    fn overlay_commands_are_always_allowed_even_on_protected_app() {
+        let policy = Tier1Policy::new();
+        let ctx = ActionContext {
+            target_app: Some("1Password".to_owned()),
+            ..ActionContext::default()
+        };
+        let d = policy.evaluate(
+            &CommandBody::Circle {
+                center: Point::new(500.0, 500.0),
+                radius: 24.0,
+                color: None,
+            },
+            &ctx,
+        );
+        assert_eq!(d.outcome, SafetyOutcome::Allowed);
+    }
+}

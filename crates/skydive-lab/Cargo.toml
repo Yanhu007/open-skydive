@@ -7,6 +7,12 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+bytes.workspace = true
+skydive-platform.workspace = true
+skydive-proto.workspace = true
+skydive-server.workspace = true
+skydive-transport.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

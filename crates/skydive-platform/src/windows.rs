@@ -1,0 +1,296 @@
+//! Windows native backend: Per-Monitor DPI v2, `WDA_EXCLUDEFROMCAPTURE` self-exclusion,
+//! magic-tagged `SendInput`, and IME-immune `KEYEVENTF_UNICODE` surrogate-pair text injection.
+
+#![allow(unsafe_code)]
+
+use std::mem::size_of;
+
+use skydive_proto::MouseButton;
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VK_BACK, VK_CONTROL,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
+    VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+};
+
+use crate::magic_tag::SyntheticEventTag;
+use crate::traits::{InputInjector, PlatformError};
+
+/// Enables `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` for the current process.
+pub fn enable_per_monitor_dpi_v2() -> bool {
+    // SAFETY: Standard Win32 process-level DPI awareness call; returns 0 if already set.
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != 0 }
+}
+
+/// Excludes a native `HWND` (HUD pill or full-screen overlay) from OS screen capture
+/// via `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)`.
+pub fn exclude_hwnd_from_capture(hwnd: isize) -> Result<(), PlatformError> {
+    let raw_hwnd = hwnd as HWND;
+    // SAFETY: Caller supplies a valid top-level HWND owned by the current process.
+    let ok = unsafe { SetWindowDisplayAffinity(raw_hwnd, WDA_EXCLUDEFROMCAPTURE) };
+    if ok == 0 {
+        return Err(PlatformError::WindowExclusion(
+            std::io::Error::last_os_error().to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Encodes a UTF-8 string into UTF-16 `KEYEVENTF_UNICODE` key-down/key-up `INPUT` pairs,
+/// stamping every event with `tag` in `dwExtraInfo`.
+///
+/// Using `KEYEVENTF_UNICODE` bypasses active Windows CJK IMEs (Pinyin, Japanese, Korean)
+/// so 500+ multilingual/Emoji characters inject atomically in `< 15 ms`.
+pub fn build_unicode_inputs(text: &str, tag: SyntheticEventTag) -> Vec<INPUT> {
+    let extra = tag.as_usize();
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    let mut inputs = Vec::with_capacity(utf16.len() * 2);
+    for code_unit in utf16 {
+        inputs.push(make_unicode_input(code_unit, false, extra));
+        inputs.push(make_unicode_input(code_unit, true, extra));
+    }
+    inputs
+}
+
+/// Windows `SendInput`-backed [`InputInjector`] stamping `dwExtraInfo` with [`SyntheticEventTag`].
+#[derive(Debug, Clone)]
+pub struct Win32InputInjector {
+    tag: SyntheticEventTag,
+}
+
+impl Win32InputInjector {
+    /// Creates a new Win32 input injector using `tag`.
+    pub const fn new(tag: SyntheticEventTag) -> Self {
+        Self { tag }
+    }
+
+    fn dispatch(inputs: &[INPUT]) -> Result<(), PlatformError> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        let count = u32::try_from(inputs.len())
+            .map_err(|_| PlatformError::InputInjection("input batch too large".to_owned()))?;
+        let cb_size = i32::try_from(size_of::<INPUT>())
+            .map_err(|_| PlatformError::InputInjection("invalid INPUT struct size".to_owned()))?;
+        // SAFETY: `inputs` is a valid contiguous slice of `INPUT` structs with exact `cb_size`.
+        let sent = unsafe { SendInput(count, inputs.as_ptr(), cb_size) };
+        if sent != count {
+            return Err(PlatformError::InputInjection(format!(
+                "SendInput dispatched {sent}/{count} events: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl InputInjector for Win32InputInjector {
+    fn event_tag(&self) -> SyntheticEventTag {
+        self.tag
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    fn move_cursor(&self, x: f32, y: f32) -> Result<(), PlatformError> {
+        let (abs_x, abs_y) = logical_to_win32_virtual_desktop(x, y);
+        let input = make_mouse_input(
+            abs_x,
+            abs_y,
+            0,
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            self.tag.as_usize(),
+        );
+        Self::dispatch(&[input])
+    }
+
+    fn click(&self, button: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError> {
+        if let Some((x, y)) = at {
+            self.move_cursor(x, y)?;
+        }
+        let extra = self.tag.as_usize();
+        let inputs = match button {
+            MouseButton::Left => vec![
+                make_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTDOWN, extra),
+                make_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP, extra),
+            ],
+            MouseButton::Right => vec![
+                make_mouse_input(0, 0, 0, MOUSEEVENTF_RIGHTDOWN, extra),
+                make_mouse_input(0, 0, 0, MOUSEEVENTF_RIGHTUP, extra),
+            ],
+            MouseButton::Middle => vec![
+                make_mouse_input(0, 0, 0, MOUSEEVENTF_MIDDLEDOWN, extra),
+                make_mouse_input(0, 0, 0, MOUSEEVENTF_MIDDLEUP, extra),
+            ],
+            MouseButton::Double => vec![
+                make_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTDOWN, extra),
+                make_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP, extra),
+                make_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTDOWN, extra),
+                make_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP, extra),
+            ],
+        };
+        Self::dispatch(&inputs)
+    }
+
+    #[allow(clippy::cast_sign_loss)]
+    fn scroll(&self, dy: i32, _dx: i32) -> Result<(), PlatformError> {
+        let input = make_mouse_input(0, 0, dy as u32, MOUSEEVENTF_WHEEL, self.tag.as_usize());
+        Self::dispatch(&[input])
+    }
+
+    fn inject_unicode_text(&self, text: &str) -> Result<(), PlatformError> {
+        let inputs = build_unicode_inputs(text, self.tag);
+        Self::dispatch(&inputs)
+    }
+
+    fn press_key(&self, key: &str) -> Result<(), PlatformError> {
+        let vk = map_key_name_to_vk(key)
+            .ok_or_else(|| PlatformError::InputInjection(format!("unmapped key `{key}`")))?;
+        let extra = self.tag.as_usize();
+        Self::dispatch(&[
+            make_vk_input(vk, false, extra),
+            make_vk_input(vk, true, extra),
+        ])
+    }
+
+    fn hotkey(&self, keys: &[String]) -> Result<(), PlatformError> {
+        let mut vks = Vec::with_capacity(keys.len());
+        for k in keys {
+            let vk = map_key_name_to_vk(k)
+                .ok_or_else(|| PlatformError::InputInjection(format!("unmapped key `{k}`")))?;
+            vks.push(vk);
+        }
+        let extra = self.tag.as_usize();
+        let mut inputs = Vec::with_capacity(vks.len() * 2);
+        for &vk in &vks {
+            inputs.push(make_vk_input(vk, false, extra));
+        }
+        for &vk in vks.iter().rev() {
+            inputs.push(make_vk_input(vk, true, extra));
+        }
+        Self::dispatch(&inputs)
+    }
+
+    fn release_all(&self) -> Result<(), PlatformError> {
+        let extra = self.tag.as_usize();
+        let inputs = [
+            make_vk_input(VK_SHIFT, true, extra),
+            make_vk_input(VK_CONTROL, true, extra),
+            make_vk_input(VK_MENU, true, extra),
+            make_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP, extra),
+            make_mouse_input(0, 0, 0, MOUSEEVENTF_RIGHTUP, extra),
+            make_mouse_input(0, 0, 0, MOUSEEVENTF_MIDDLEUP, extra),
+        ];
+        Self::dispatch(&inputs)
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn logical_to_win32_virtual_desktop(x: f32, y: f32) -> (i32, i32) {
+    // SAFETY: `GetSystemMetrics` is a pure read-only Win32 query.
+    let (vx, vy, vw, vh) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2),
+        )
+    };
+    let abs_x = (((x - vx as f32) / (vw - 1) as f32) * 65_535.0)
+        .clamp(0.0, 65_535.0)
+        .round() as i32;
+    let abs_y = (((y - vy as f32) / (vh - 1) as f32) * 65_535.0)
+        .clamp(0.0, 65_535.0)
+        .round() as i32;
+    (abs_x, abs_y)
+}
+
+fn make_mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: u32, extra: usize) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: mouse_data,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: extra,
+            },
+        },
+    }
+}
+
+fn make_unicode_input(code_unit: u16, key_up: bool, extra: usize) -> INPUT {
+    let flags = if key_up {
+        KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+    } else {
+        KEYEVENTF_UNICODE
+    };
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: 0,
+                wScan: code_unit,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: extra,
+            },
+        },
+    }
+}
+
+fn make_vk_input(vk: u16, key_up: bool, extra: usize) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if key_up { KEYEVENTF_KEYUP } else { 0 },
+                time: 0,
+                dwExtraInfo: extra,
+            },
+        },
+    }
+}
+
+fn map_key_name_to_vk(key: &str) -> Option<u16> {
+    match key.to_ascii_lowercase().as_str() {
+        "return" | "enter" => Some(VK_RETURN),
+        "tab" => Some(VK_TAB),
+        "escape" | "esc" => Some(VK_ESCAPE),
+        "space" => Some(VK_SPACE),
+        "backspace" => Some(VK_BACK),
+        "delete" | "del" => Some(VK_DELETE),
+        "arrowup" | "up" => Some(VK_UP),
+        "arrowdown" | "down" => Some(VK_DOWN),
+        "arrowleft" | "left" => Some(VK_LEFT),
+        "arrowright" | "right" => Some(VK_RIGHT),
+        "home" => Some(VK_HOME),
+        "end" => Some(VK_END),
+        "pageup" => Some(VK_PRIOR),
+        "pagedown" => Some(VK_NEXT),
+        "shift" => Some(VK_SHIFT),
+        "ctrl" | "control" | "cmdorctrl" => Some(VK_CONTROL),
+        "alt" | "option" => Some(VK_MENU),
+        single if single.len() == 1 => {
+            let b = single.as_bytes()[0];
+            if b.is_ascii_alphanumeric() {
+                Some(u16::from(b.to_ascii_uppercase()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
