@@ -7,13 +7,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use skydive_copilot::{CopilotResponsesClient, StaticTokenProvider};
 use skydive_desktop::{DesktopCommandHandle, DesktopSessionController, DesktopUiEvent};
-use skydive_platform::{SyntheticEventTag, YieldAction};
+use skydive_platform::{
+    AccessibilityProvider, ClientExecutor, CoordinateMapper, ExecutorConfig, InputInjector,
+    ScreenCaptureProvider, SessionTraceLogger, SyntheticEventTag, YieldAction,
+};
 use skydive_proto::{ApprovalScope, CursorSpeed, ExecutionMode, HostAuthLease};
-use skydive_server::{CopilotTurnRunner, ScriptedTurnRunner, TurnRunner};
-use tauri::{Emitter as _, Manager as _, State};
+use skydive_server::{
+    CopilotTurnRunner, ScriptedTurnRunner, SessionActor, SessionConfig, TurnRunner,
+};
+use skydive_transport::{DEFAULT_CONTROL_CAPACITY, in_memory_pair};
+use tauri::{Emitter as _, Manager as _, PhysicalPosition, State};
 
 const UI_EVENT_NAME: &str = "skydive-ui-event";
 
@@ -100,20 +108,70 @@ fn build_runner() -> Arc<dyn TurnRunner> {
     Arc::new(ScriptedTurnRunner::default())
 }
 
+struct CliOptions {
+    goal: Option<String>,
+    exit_on_done: bool,
+    max_steps: u32,
+}
+
+fn parse_cli_options() -> CliOptions {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut goal = None;
+    let mut exit_on_done = false;
+    let mut max_steps = 12u32;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--goal" if i + 1 < args.len() => {
+                goal = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--exit-on-done" => {
+                exit_on_done = true;
+                i += 1;
+            }
+            "--max-steps" if i + 1 < args.len() => {
+                max_steps = args[i + 1].parse().unwrap_or(12);
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    CliOptions {
+        goal,
+        exit_on_done,
+        max_steps,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn main() {
+    let opts = parse_cli_options();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("failed to start Tokio runtime");
 
     let runner = build_runner();
-    let mut controller = rt.block_on(DesktopSessionController::spawn_sidecar(
-        "desktop-sidecar-1",
+    let (mut client_transport, server_transport) = in_memory_pair(DEFAULT_CONTROL_CAPACITY);
+    let actor = SessionActor::new(
+        SessionConfig::sidecar("desktop-sidecar-1"),
+        server_transport,
         runner,
+    );
+    rt.spawn(async move {
+        let _ = actor.run().await;
+    });
+    let _ = rt.block_on(client_transport.recv_event());
+
+    let ui_ctrl = rt.block_on(DesktopSessionController::spawn_sidecar(
+        "desktop-ui-cmd",
+        Arc::new(ScriptedTurnRunner::default()),
     ));
-    let cmd_handle = controller.command_handle();
-    let yield_handle = cmd_handle.clone();
+    let cmd_handle = ui_ctrl.command_handle();
     let tag = SyntheticEventTag::for_current_process();
+    let human_interrupted = Arc::new(AtomicBool::new(false));
+    let human_flag_hook = Arc::clone(&human_interrupted);
 
     tauri::Builder::default()
         .manage(cmd_handle)
@@ -129,10 +187,15 @@ fn main() {
         .setup(move |app| {
             #[cfg(target_os = "windows")]
             {
-                if let Some(hud) = app.get_webview_window("hud")
-                    && let Ok(hwnd) = hud.hwnd()
-                {
-                    let _ = skydive_desktop::configure_hud_window(hwnd.0 as isize);
+                if let Some(hud) = app.get_webview_window("hud") {
+                    if let Ok(Some(mon)) = hud.primary_monitor() {
+                        let sw = i32::try_from(mon.size().width).unwrap_or(1920);
+                        let x = ((sw - 620) / 2).max(16);
+                        let _ = hud.set_position(PhysicalPosition::new(x, 14));
+                    }
+                    if let Ok(hwnd) = hud.hwnd() {
+                        let _ = skydive_desktop::configure_hud_window(hwnd.0 as isize);
+                    }
                 }
                 if let Some(overlay) = app.get_webview_window("overlay") {
                     let _ = overlay.set_ignore_cursor_events(true);
@@ -140,46 +203,21 @@ fn main() {
                         let _ = skydive_desktop::configure_overlay_window(hwnd.0 as isize);
                     }
                 }
-            }
 
-            let app_handle_events = app.handle().clone();
-            rt.spawn(async move {
-                while let Some(batch) = controller.poll_ui_events().await {
-                    for ev in batch {
-                        let _ = app_handle_events.emit(UI_EVENT_NAME, &ev);
-                    }
-                }
-            });
-
-            #[cfg(target_os = "windows")]
-            {
                 let app_handle_yield = app.handle().clone();
-                let rt_handle = rt.handle().clone();
                 if let Ok(monitor) =
                     skydive_platform::windows_hook::Win32PhysicalInputMonitor::start(
                         tag,
                         move |action| {
-                            let h = yield_handle.clone();
-                            let ah = app_handle_yield.clone();
-                            rt_handle.spawn(async move {
-                                match action {
-                                    YieldAction::IgnoreSynthetic => {}
-                                    YieldAction::PauseForHuman => {
-                                        let _ = h.pause_session().await;
-                                        let _ = ah.emit(
-                                            UI_EVENT_NAME,
-                                            DesktopUiEvent::HumanYield { aborted: false },
-                                        );
-                                    }
-                                    YieldAction::AbortDoubleEsc => {
-                                        let _ = h.stop_session().await;
-                                        let _ = ah.emit(
-                                            UI_EVENT_NAME,
-                                            DesktopUiEvent::HumanYield { aborted: true },
-                                        );
-                                    }
-                                }
-                            });
+                            if action != YieldAction::IgnoreSynthetic {
+                                human_flag_hook.store(true, Ordering::Release);
+                                let _ = app_handle_yield.emit(
+                                    UI_EVENT_NAME,
+                                    DesktopUiEvent::HumanYield {
+                                        aborted: action == YieldAction::AbortDoubleEsc,
+                                    },
+                                );
+                            }
                         },
                     )
                 {
@@ -187,8 +225,113 @@ fn main() {
                 }
             }
 
+            if let Some(goal) = opts.goal {
+                let app_handle = app.handle().clone();
+                let max_steps = opts.max_steps;
+                let exit_on_done = opts.exit_on_done;
+                rt.spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let _ = app_handle.emit(
+                        UI_EVENT_NAME,
+                        DesktopUiEvent::StatusLabel {
+                            title: format!("Running: {goal}"),
+                        },
+                    );
+                    let _ = app_handle.emit(
+                        UI_EVENT_NAME,
+                        DesktopUiEvent::MoveCursor {
+                            point: skydive_proto::Point::new(500.0, 500.0),
+                            speed: CursorSpeed::Balanced,
+                        },
+                    );
+
+                    let started = Instant::now();
+                    if let Some((capture, a11y, injector, mapper)) =
+                        build_windows_executor_deps(tag)
+                    {
+                        let mut executor = ClientExecutor::new(
+                            ExecutorConfig::default(),
+                            mapper,
+                            injector,
+                            Some(a11y),
+                            Some(capture),
+                        )
+                        .with_human_interrupt_flag(human_interrupted);
+
+                        if let Ok(logger) = SessionTraceLogger::create_default("skydive-desktop") {
+                            executor = executor.with_trace_logger(Arc::new(logger));
+                        }
+
+                        let outcome = executor
+                            .run_goal(&mut client_transport, &goal, ExecutionMode::Act, max_steps)
+                            .await;
+
+                        let _ = app_handle.emit(
+                            UI_EVENT_NAME,
+                            DesktopUiEvent::StatusLabel {
+                                title: format!(
+                                    "{:?} ({}ms)",
+                                    outcome.status,
+                                    started.elapsed().as_millis()
+                                ),
+                            },
+                        );
+
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "status": format!("{:?}", outcome.status),
+                                "summary": outcome.summary,
+                                "steps_executed": outcome.steps_executed,
+                                "duration_ms": outcome.duration_ms,
+                                "trace_log_path": outcome.trace_log_path,
+                                "trace": outcome.trace,
+                            })
+                        );
+                    }
+
+                    if exit_on_done {
+                        let _ = client_transport
+                            .send_event(skydive_proto::ClientEvent::SessionStop)
+                            .await;
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        std::process::exit(0);
+                    }
+                });
+            }
+
+            // Keep the Tokio runtime alive for the full lifetime of the Tauri application.
+            app.manage(rt);
             Ok(())
         })
         .run(tauri::generate_context!())
         .expect("error while running open-skydive desktop shell");
+}
+
+type DesktopNativeDeps = (
+    Arc<dyn ScreenCaptureProvider>,
+    Arc<dyn AccessibilityProvider>,
+    Arc<dyn InputInjector>,
+    CoordinateMapper,
+);
+
+#[cfg(target_os = "windows")]
+fn build_windows_executor_deps(tag: SyntheticEventTag) -> Option<DesktopNativeDeps> {
+    use skydive_platform::DisplayTopologyProvider as _;
+
+    skydive_platform::windows::enable_per_monitor_dpi_v2();
+    let displays = skydive_platform::windows_capture::Win32DisplayTopology::new()
+        .displays()
+        .ok()?;
+    Some((
+        Arc::new(skydive_platform::windows_capture::Win32DesktopCapture::new()),
+        Arc::new(skydive_platform::windows_accessibility::Win32AccessibilityProvider::new()),
+        Arc::new(skydive_platform::windows::Win32InputInjector::new(tag)),
+        CoordinateMapper::new(displays),
+    ))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn build_windows_executor_deps(_tag: SyntheticEventTag) -> Option<DesktopNativeDeps> {
+    None
 }
