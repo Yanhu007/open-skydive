@@ -7,7 +7,9 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+axum.workspace = true
 bytes.workspace = true
+reqwest.workspace = true
 skydive-platform.workspace = true
 skydive-proto.workspace = true
 skydive-server.workspace = true

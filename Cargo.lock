@@ -1233,7 +1233,9 @@ dependencies = [
 name = "skydive-lab"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "bytes",
+ "reqwest",
  "skydive-platform",
  "skydive-proto",
  "skydive-server",

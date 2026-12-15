@@ -263,4 +263,46 @@ mod tests {
             "local sidecar TTFA overhead was {ttfa:?}"
         );
     }
+
+    #[tokio::test]
+    async fn acceptance_remote_server_healthz_smoke() {
+        let runner = Arc::new(ScriptedTurnRunner::default());
+        let app = skydive_server::build_router(runner);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let body = reqwest::get(format!("http://{addr}/healthz"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "ok");
+        srv.abort();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn acceptance_live_windows_capture_webp_and_settlement() {
+        use skydive_platform::{
+            DisplayTopologyProvider as _, ScreenCaptureProvider as _, build_screen_frame_payload,
+        };
+
+        let topo = skydive_platform::windows_capture::Win32DisplayTopology::new();
+        let displays = topo.displays().unwrap();
+        assert!(!displays.is_empty());
+
+        let cap = skydive_platform::windows_capture::Win32DesktopCapture::new();
+        // In interactive desktop sessions, live capture produces a valid WebP frame.
+        // In non-interactive Windows service sessions, BitBlt may be denied by Session 0 isolation.
+        if let Ok(frame) = cap.capture_display(0) {
+            let mut det = SettlementDetector::default();
+            let (payload, _diff) = build_screen_frame_payload(&frame, &mut det, 1440).unwrap();
+            assert_eq!(&payload.webp_bytes[..4], b"RIFF");
+            assert_eq!(&payload.webp_bytes[8..12], b"WEBP");
+        }
+    }
 }
