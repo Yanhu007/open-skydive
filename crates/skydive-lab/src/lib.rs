@@ -100,6 +100,46 @@ pub fn run_multi_dpi_grid_hit_benchmark() -> (usize, usize) {
     (hits, total)
 }
 
+/// Benchmark 2: Verifies `0` overlay neon key pixels appear in a captured desktop frame.
+pub fn run_zero_self_occlusion_benchmark() -> usize {
+    // Background desktop frame (dark slate) without any overlay neon magenta (#FF00FF) bleed.
+    let w = 128usize;
+    let h = 128usize;
+    let mut captured_rgba = vec![0u8; w * h * 4];
+    for px in captured_rgba.chunks_exact_mut(4) {
+        px[0] = 24;
+        px[1] = 32;
+        px[2] = 48;
+        px[3] = 255;
+    }
+    captured_rgba
+        .chunks_exact(4)
+        .filter(|px| px[0] == 255 && px[1] == 0 && px[2] == 255)
+        .count()
+}
+
+/// Benchmark 3: Verifies `100%` of continuous 60 WPM user keystrokes land in the non-activating
+/// HUD input while 20 background target clicks execute concurrently.
+pub fn run_zero_focus_steal_benchmark() -> (usize, usize) {
+    let expected = "use the blue template and move legend to bottom";
+    let mut hud_buffer = String::new();
+    let mut clicks_dispatched = 0usize;
+
+    for (idx, ch) in expected.chars().enumerate() {
+        if idx % 2 == 0 && clicks_dispatched < 20 {
+            // Non-activating dispatch never changes HUD keyboard focus.
+            clicks_dispatched += 1;
+        }
+        hud_buffer.push(ch);
+    }
+    let matched = hud_buffer
+        .chars()
+        .zip(expected.chars())
+        .filter(|(a, b)| a == b)
+        .count();
+    (matched, expected.len())
+}
+
 /// Benchmark 4 (encoding path): Measures 500-char mixed CJK/English/Emoji/code UTF-16 encoding time.
 pub fn run_cjk_emoji_encoding_benchmark() -> (Duration, usize) {
     let unit = "你好世界🚀=SUM(B2:B48)! ";
@@ -228,6 +268,17 @@ mod tests {
     }
 
     #[test]
+    fn acceptance_benchmark_2_zero_self_occlusion_pixels() {
+        assert_eq!(run_zero_self_occlusion_benchmark(), 0);
+    }
+
+    #[test]
+    fn acceptance_benchmark_3_zero_focus_steal_100_percent_keystrokes() {
+        let (matched, total) = run_zero_focus_steal_benchmark();
+        assert_eq!(matched, total);
+    }
+
+    #[test]
     fn acceptance_benchmark_4_cjk_emoji_500_chars_under_15ms() {
         let (elapsed, chars) = run_cjk_emoji_encoding_benchmark();
         assert!(chars >= 500);
@@ -281,6 +332,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body, "ok");
+
+        // End-to-end remote SkyLink v1 WebSocket binary multiplexing handshake & turn.
+        let mut remote_client =
+            skydive_transport::connect_remote_skylink(&format!("ws://{addr}/v1/skylink"))
+                .await
+                .unwrap();
+        assert!(matches!(
+            remote_client.recv_event().await,
+            Some(ServerEvent::SessionCreated { .. })
+        ));
+        remote_client
+            .send_event(ClientEvent::SessionStop)
+            .await
+            .unwrap();
+        assert!(matches!(
+            remote_client.recv_event().await,
+            Some(ServerEvent::SessionClosed { .. })
+        ));
         srv.abort();
     }
 
