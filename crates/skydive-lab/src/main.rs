@@ -135,7 +135,35 @@ async fn run_eval_waa(args: &[String]) {
                 )
                 .await
             };
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(target_os = "macos")]
+            let outcome = {
+                use skydive_platform::DisplayTopologyProvider as _;
+
+                let displays = skydive_platform::macos_capture::MacOsDisplayTopology::new()
+                    .displays()
+                    .unwrap_or_default();
+                let mapper = CoordinateMapper::new(displays);
+                let tag = SyntheticEventTag::for_current_process();
+                let injector: Arc<dyn InputInjector> =
+                    Arc::new(skydive_platform::macos::MacOsInputInjector::new(tag));
+                let a11y: Arc<dyn skydive_platform::AccessibilityProvider> = Arc::new(
+                    skydive_platform::macos_accessibility::MacOsAccessibilityProvider::new(),
+                );
+                let cap: Arc<dyn skydive_platform::ScreenCaptureProvider> =
+                    Arc::new(skydive_platform::macos_capture::MacOsDesktopCapture::new());
+                run_waa_task_with_options(
+                    spec,
+                    runner,
+                    mapper,
+                    injector,
+                    Some(a11y),
+                    Some(cap),
+                    record_video,
+                    record_on_failure,
+                )
+                .await
+            };
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             let outcome = run_waa_task_with_options(
                 spec,
                 runner,

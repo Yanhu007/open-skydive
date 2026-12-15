@@ -1,0 +1,407 @@
+//! macOS native accessibility hit-testing and frontmost window inspection backed by
+//! `ApplicationServices` (`AXUIElement`).
+
+#![allow(unsafe_code)]
+
+use std::collections::VecDeque;
+use std::ffi::{CStr, c_char, c_void};
+use std::ptr::null;
+
+use skydive_proto::{InteractiveNode, RectPx};
+
+use crate::macos_capture::{CGPoint, CGSize};
+use crate::traits::{AccessibilityProvider, AccessibilitySnapshot, PlatformError};
+
+type AXUIElementRef = *const c_void;
+type AXValueRef = *const c_void;
+type AXError = i32;
+type CFTypeRef = *const c_void;
+type CFStringRef = *const c_void;
+type CFArrayRef = *const c_void;
+type CFBooleanRef = *const c_void;
+type CFTypeID = usize;
+
+const K_AX_ERROR_SUCCESS: AXError = 0;
+const K_AX_VALUE_CGPOINT_TYPE: u32 = 1;
+const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+/// Maximum interactive nodes collected per `inspect_frontmost` call.
+const MAX_INSPECT_NODES: usize = 64;
+/// Maximum BFS traversal depth inside the frontmost window (covers Electron/WebView trees).
+const MAX_TRAVERSAL_DEPTH: usize = 8;
+/// Maximum AX nodes visited per `inspect_frontmost` call to keep latency bounded.
+const MAX_VISITED_NODES: usize = 512;
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXIsProcessTrusted() -> bool;
+    fn AXUIElementCreateSystemWide() -> AXUIElementRef;
+    fn AXUIElementCopyElementAtPosition(
+        application: AXUIElementRef,
+        x: f32,
+        y: f32,
+        element: *mut AXUIElementRef,
+    ) -> AXError;
+    fn AXUIElementCopyAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        value: *mut CFTypeRef,
+    ) -> AXError;
+    fn AXValueGetValue(value: AXValueRef, the_type: u32, value_ptr: *mut c_void) -> bool;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(cf: CFTypeRef);
+    fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
+    fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
+    fn CFStringGetTypeID() -> CFTypeID;
+    fn CFBooleanGetTypeID() -> CFTypeID;
+    fn CFArrayGetTypeID() -> CFTypeID;
+    fn CFBooleanGetValue(boolean: CFBooleanRef) -> bool;
+    fn CFArrayGetCount(the_array: CFArrayRef) -> isize;
+    fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: isize) -> *const c_void;
+    fn CFStringCreateWithCString(
+        alloc: *const c_void,
+        c_str: *const c_char,
+        encoding: u32,
+    ) -> CFStringRef;
+    fn CFStringGetCString(
+        the_string: CFStringRef,
+        buffer: *mut c_char,
+        buffer_size: isize,
+        encoding: u32,
+    ) -> bool;
+}
+
+/// RAII wrapper around an owned CoreFoundation / `AXUIElement` reference.
+struct OwnedCf(CFTypeRef);
+
+impl OwnedCf {
+    fn from_raw(ptr: CFTypeRef) -> Option<Self> {
+        if ptr.is_null() { None } else { Some(Self(ptr)) }
+    }
+
+    const fn as_ptr(&self) -> CFTypeRef {
+        self.0
+    }
+}
+
+impl Drop for OwnedCf {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `OwnedCf` holds a retained CoreFoundation reference.
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+fn cf_str(s: &CStr) -> Option<OwnedCf> {
+    // SAFETY: `s` is a valid NUL-terminated C string.
+    let ptr = unsafe { CFStringCreateWithCString(null(), s.as_ptr(), K_CF_STRING_ENCODING_UTF8) };
+    OwnedCf::from_raw(ptr)
+}
+
+fn copy_ax_attr(el: AXUIElementRef, attr: &CStr) -> Option<OwnedCf> {
+    let key = cf_str(attr)?;
+    let mut out: CFTypeRef = null();
+    // SAFETY: `el` and `key` are valid non-null CF/AX references.
+    let err = unsafe { AXUIElementCopyAttributeValue(el, key.as_ptr(), &raw mut out) };
+    if err != K_AX_ERROR_SUCCESS {
+        return None;
+    }
+    OwnedCf::from_raw(out)
+}
+
+fn cf_to_string(val: CFTypeRef) -> Option<String> {
+    if val.is_null() {
+        return None;
+    }
+    // SAFETY: Read-only CFTypeID comparison before calling `CFStringGetCString`.
+    let is_str = unsafe { CFGetTypeID(val) == CFStringGetTypeID() };
+    if !is_str {
+        return None;
+    }
+    let mut buf = [0i8; 512];
+    // SAFETY: `val` is verified to be a `CFStringRef`, `buf` is 512 bytes.
+    let ok = unsafe {
+        CFStringGetCString(
+            val,
+            buf.as_mut_ptr(),
+            isize::try_from(buf.len()).unwrap_or(512),
+            K_CF_STRING_ENCODING_UTF8,
+        )
+    };
+    if !ok {
+        return None;
+    }
+    // SAFETY: `CFStringGetCString` NUL-terminates `buf` on success.
+    let cstr = unsafe { CStr::from_ptr(buf.as_ptr()) };
+    Some(cstr.to_string_lossy().into_owned())
+}
+
+fn copy_ax_string(el: AXUIElementRef, attr: &CStr) -> Option<String> {
+    let val = copy_ax_attr(el, attr)?;
+    cf_to_string(val.as_ptr())
+}
+
+fn copy_ax_bool(el: AXUIElementRef, attr: &CStr) -> Option<bool> {
+    let val = copy_ax_attr(el, attr)?;
+    // SAFETY: Verify `CFBoolean` type ID before calling `CFBooleanGetValue`.
+    let is_bool = unsafe { CFGetTypeID(val.as_ptr()) == CFBooleanGetTypeID() };
+    if !is_bool {
+        return None;
+    }
+    // SAFETY: Verified `CFBooleanRef`.
+    Some(unsafe { CFBooleanGetValue(val.as_ptr()) })
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn copy_ax_bounds(el: AXUIElementRef) -> Option<RectPx> {
+    let pos_val = copy_ax_attr(el, c"AXPosition")?;
+    let size_val = copy_ax_attr(el, c"AXSize")?;
+    let mut pt = CGPoint::default();
+    let mut sz = CGSize::default();
+    // SAFETY: `AXValueGetValue` validates the wrapped type internally before writing.
+    let ok_pt = unsafe {
+        AXValueGetValue(
+            pos_val.as_ptr(),
+            K_AX_VALUE_CGPOINT_TYPE,
+            (&raw mut pt).cast::<c_void>(),
+        )
+    };
+    // SAFETY: Same as above for `CGSize`.
+    let ok_sz = unsafe {
+        AXValueGetValue(
+            size_val.as_ptr(),
+            K_AX_VALUE_CGSIZE_TYPE,
+            (&raw mut sz).cast::<c_void>(),
+        )
+    };
+    if !ok_pt || !ok_sz {
+        return None;
+    }
+    Some(RectPx {
+        x: pt.x.round() as i32,
+        y: pt.y.round() as i32,
+        width: sz.width.round().max(0.0) as u32,
+        height: sz.height.round().max(0.0) as u32,
+    })
+}
+
+fn is_password_element(role: &str, subrole: Option<&str>) -> bool {
+    role == "AXSecureTextField" || subrole == Some("AXSecureTextField")
+}
+
+fn is_interactive_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXButton"
+            | "AXCheckBox"
+            | "AXRadioButton"
+            | "AXPopUpButton"
+            | "AXComboBox"
+            | "AXTextField"
+            | "AXSecureTextField"
+            | "AXTextArea"
+            | "AXLink"
+            | "AXMenuItem"
+            | "AXMenuButton"
+            | "AXTabGroup"
+            | "AXSlider"
+            | "AXSwitch"
+            | "AXDisclosureTriangle"
+            | "AXRow"
+            | "AXCell"
+    )
+}
+
+fn ax_element_to_node(el: AXUIElementRef) -> InteractiveNode {
+    let role = copy_ax_string(el, c"AXRole").unwrap_or_else(|| "AXUnknown".to_owned());
+    let subrole = copy_ax_string(el, c"AXSubrole");
+    let is_password = is_password_element(&role, subrole.as_deref());
+    let name = copy_ax_string(el, c"AXTitle")
+        .filter(|s| !s.is_empty())
+        .or_else(|| copy_ax_string(el, c"AXDescription").filter(|s| !s.is_empty()))
+        .or_else(|| {
+            if is_password {
+                None
+            } else {
+                copy_ax_string(el, c"AXValue").filter(|s| !s.is_empty() && s.len() <= 80)
+            }
+        })
+        .unwrap_or_default();
+    let bounds = copy_ax_bounds(el).unwrap_or_default();
+    let enabled = copy_ax_bool(el, c"AXEnabled").unwrap_or(true);
+
+    InteractiveNode {
+        role,
+        name,
+        bounds,
+        enabled,
+        is_password,
+    }
+}
+
+/// Low-latency macOS accessibility provider backed by `AXUIElement`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MacOsAccessibilityProvider;
+
+impl MacOsAccessibilityProvider {
+    /// Creates a new macOS accessibility provider.
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Returns `true` if macOS Accessibility TCC permission is currently granted.
+    pub fn is_trusted() -> bool {
+        // SAFETY: Read-only ApplicationServices trust check.
+        unsafe { AXIsProcessTrusted() }
+    }
+}
+
+impl AccessibilityProvider for MacOsAccessibilityProvider {
+    fn element_at_point(&self, x: f32, y: f32) -> Result<Option<InteractiveNode>, PlatformError> {
+        if !Self::is_trusted() {
+            return Err(PlatformError::Accessibility(
+                "macOS Accessibility permission not granted (System Settings -> Privacy & Security -> Accessibility)".to_owned(),
+            ));
+        }
+
+        // SAFETY: `AXUIElementCreateSystemWide` returns an owned `AXUIElementRef`.
+        let sys = OwnedCf::from_raw(unsafe { AXUIElementCreateSystemWide() }).ok_or_else(|| {
+            PlatformError::Accessibility("AXUIElementCreateSystemWide returned null".to_owned())
+        })?;
+
+        let mut hit: AXUIElementRef = null();
+        // SAFETY: `sys` is valid and `hit` is a valid out-pointer.
+        let err = unsafe { AXUIElementCopyElementAtPosition(sys.as_ptr(), x, y, &raw mut hit) };
+        if err != K_AX_ERROR_SUCCESS {
+            return Ok(None);
+        }
+        let Some(el) = OwnedCf::from_raw(hit) else {
+            return Ok(None);
+        };
+        Ok(Some(ax_element_to_node(el.as_ptr())))
+    }
+
+    fn inspect_frontmost(&self) -> Result<AccessibilitySnapshot, PlatformError> {
+        if !Self::is_trusted() {
+            return Err(PlatformError::Accessibility(
+                "macOS Accessibility permission not granted".to_owned(),
+            ));
+        }
+
+        // SAFETY: `AXUIElementCreateSystemWide` returns an owned `AXUIElementRef`.
+        let sys = OwnedCf::from_raw(unsafe { AXUIElementCreateSystemWide() }).ok_or_else(|| {
+            PlatformError::Accessibility("AXUIElementCreateSystemWide returned null".to_owned())
+        })?;
+
+        let Some(app) = copy_ax_attr(sys.as_ptr(), c"AXFocusedApplication") else {
+            return Ok(AccessibilitySnapshot::default());
+        };
+        let frontmost_app = copy_ax_string(app.as_ptr(), c"AXTitle").unwrap_or_default();
+
+        let focused_element = copy_ax_attr(sys.as_ptr(), c"AXFocusedUIElement")
+            .map(|el| ax_element_to_node(el.as_ptr()));
+
+        let focused_window = copy_ax_attr(app.as_ptr(), c"AXFocusedWindow")
+            .or_else(|| copy_ax_attr(app.as_ptr(), c"AXMainWindow"));
+
+        let window_bounds = focused_window
+            .as_ref()
+            .and_then(|w| copy_ax_bounds(w.as_ptr()))
+            .unwrap_or_default();
+
+        let mut nodes = Vec::new();
+        if let Some(win) = focused_window {
+            collect_interactive_nodes(win.as_ptr(), &mut nodes);
+        }
+
+        Ok(AccessibilitySnapshot {
+            frontmost_app,
+            window_bounds,
+            focused_element,
+            interactive_nodes: nodes,
+        })
+    }
+
+    fn frontmost_app_name(&self) -> Option<String> {
+        if !Self::is_trusted() {
+            return None;
+        }
+        // SAFETY: Read-only AX query.
+        let sys = OwnedCf::from_raw(unsafe { AXUIElementCreateSystemWide() })?;
+        let app = copy_ax_attr(sys.as_ptr(), c"AXFocusedApplication")?;
+        copy_ax_string(app.as_ptr(), c"AXTitle").filter(|s| !s.is_empty())
+    }
+
+    fn is_focused_password(&self) -> bool {
+        if !Self::is_trusted() {
+            return false;
+        }
+        // SAFETY: Read-only AX query.
+        let Some(sys) = OwnedCf::from_raw(unsafe { AXUIElementCreateSystemWide() }) else {
+            return false;
+        };
+        let Some(el) = copy_ax_attr(sys.as_ptr(), c"AXFocusedUIElement") else {
+            return false;
+        };
+        let role = copy_ax_string(el.as_ptr(), c"AXRole").unwrap_or_default();
+        let subrole = copy_ax_string(el.as_ptr(), c"AXSubrole");
+        is_password_element(&role, subrole.as_deref())
+    }
+}
+
+fn collect_interactive_nodes(root: AXUIElementRef, out: &mut Vec<InteractiveNode>) {
+    let mut queue: VecDeque<(OwnedCf, usize)> = VecDeque::new();
+    // SAFETY: Retain `root` so the queue owns all entries uniformly.
+    let retained_root = unsafe { CFRetain(root) };
+    if let Some(owned) = OwnedCf::from_raw(retained_root) {
+        queue.push_back((owned, 0));
+    }
+
+    let mut visited = 0usize;
+    while let Some((el, depth)) = queue.pop_front() {
+        if out.len() >= MAX_INSPECT_NODES || visited >= MAX_VISITED_NODES {
+            break;
+        }
+        visited += 1;
+
+        if depth > 0 {
+            let node = ax_element_to_node(el.as_ptr());
+            if is_interactive_role(&node.role) && node.bounds.width > 0 && node.bounds.height > 0 {
+                out.push(node);
+                if out.len() >= MAX_INSPECT_NODES {
+                    break;
+                }
+            }
+        }
+
+        if depth >= MAX_TRAVERSAL_DEPTH {
+            continue;
+        }
+
+        if let Some(children) = copy_ax_attr(el.as_ptr(), c"AXChildren") {
+            // SAFETY: Verify `CFArray` type ID before accessing elements.
+            let is_arr = unsafe { CFGetTypeID(children.as_ptr()) == CFArrayGetTypeID() };
+            if !is_arr {
+                continue;
+            }
+            // SAFETY: Verified `CFArrayRef`.
+            let count = unsafe { CFArrayGetCount(children.as_ptr()) }.min(32);
+            for i in 0..count {
+                // SAFETY: `i` is in `0..count`.
+                let child = unsafe { CFArrayGetValueAtIndex(children.as_ptr(), i) };
+                if !child.is_null() {
+                    // SAFETY: Retain child for queue ownership.
+                    let retained = unsafe { CFRetain(child) };
+                    if let Some(owned_child) = OwnedCf::from_raw(retained) {
+                        queue.push_back((owned_child, depth + 1));
+                    }
+                }
+            }
+        }
+    }
+}

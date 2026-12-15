@@ -8,6 +8,12 @@ pub mod coordinates;
 pub mod executor;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(target_os = "macos")]
+pub mod macos_accessibility;
+#[cfg(target_os = "macos")]
+pub mod macos_capture;
+#[cfg(target_os = "macos")]
+pub mod macos_hook;
 pub mod magic_tag;
 pub mod recorder;
 pub mod settlement;
@@ -246,6 +252,67 @@ mod tests {
         let crop = build_cursor_crop_payload(&frame, 32, 32, 32).unwrap();
         assert_eq!(crop.crop_px, 32);
         assert_eq!(&crop.webp_bytes[..4], b"RIFF");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_utf16_chunking_preserves_cjk_and_emoji_surrogate_pairs() {
+        let text = "你好世界 🚀 =SUM(A1:A9) 测试超长文本分块与代理对完整性 🎉🔥";
+        let chunks = macos::chunk_utf16_for_cgevent(text);
+        assert!(chunks.len() >= 2);
+        let mut reconstructed = String::new();
+        for chunk in chunks {
+            assert!(chunk.len() <= 20);
+            reconstructed.push_str(&String::from_utf16(&chunk).expect("valid UTF-16 chunk"));
+        }
+        assert_eq!(reconstructed, text);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_keymap_and_window_exclusion_registry() {
+        assert_eq!(macos::map_key_to_macos_vk("Return"), Some(0x24));
+        assert_eq!(macos::map_key_to_macos_vk("Escape"), Some(0x35));
+        assert_eq!(macos::map_key_to_macos_vk("cmd"), Some(0x37));
+        assert_eq!(macos::map_key_to_macos_vk("a"), Some(0x00));
+
+        macos::register_excluded_window_id(999_991);
+        assert!(macos::excluded_window_ids().contains(&999_991));
+        macos::unregister_excluded_window_id(999_991);
+        assert!(!macos::excluded_window_ids().contains(&999_991));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_topology_capture_and_accessibility_smoke() {
+        let topo = macos_capture::MacOsDisplayTopology::new();
+        let displays = topo.displays().unwrap();
+        assert!(!displays.is_empty());
+        assert!(displays[0].is_primary);
+        assert!(displays[0].logical_width > 0);
+        assert!(displays[0].logical_height > 0);
+        assert!(displays[0].scale_factor >= 1.0);
+
+        let tcc = macos::check_tcc_permissions();
+        if tcc.screen_recording {
+            let cap = macos_capture::MacOsDesktopCapture::new();
+            let frame = cap.capture_display(0).unwrap();
+            assert!(frame.width > 0 && frame.height > 0);
+            let mut det = SettlementDetector::default();
+            let (payload, _diff) = build_screen_frame_payload(&frame, &mut det, 1440).unwrap();
+            assert_eq!(&payload.webp_bytes[..4], b"RIFF");
+            assert_eq!(&payload.webp_bytes[8..12], b"WEBP");
+
+            // Exercise the excluded-window capture path as well.
+            macos::register_excluded_window_id(999_992);
+            let excluded_frame = cap.capture_display(0).unwrap();
+            macos::unregister_excluded_window_id(999_992);
+            assert!(excluded_frame.width > 0 && excluded_frame.height > 0);
+        }
+        if tcc.accessibility {
+            let a11y = macos_accessibility::MacOsAccessibilityProvider::new();
+            let _snapshot = a11y.inspect_frontmost().unwrap();
+        }
     }
 
     #[cfg(target_os = "windows")]
