@@ -1,8 +1,21 @@
-//! Fast `< 1 ms` Windows accessibility hit-testing and frontmost window inspection.
+//! Windows accessibility hit-testing and frontmost window inspection backed by
+//! `IUIAutomation` COM (covering UWP, Chromium, Electron, Office, and Win32) with
+//! automatic Win32 fallback.
 
 #![allow(unsafe_code)]
 
 use skydive_proto::{InteractiveNode, RectPx};
+use windows::Win32::Foundation::{HWND as WinHwnd, POINT as WinPoint};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationElement, TreeScope_Descendants,
+    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
+    UIA_EditControlTypeId, UIA_HyperlinkControlTypeId, UIA_ListItemControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TextControlTypeId, UIA_TreeItemControlTypeId,
+};
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -22,7 +35,7 @@ const ES_PASSWORD_STYLE: i32 = 0x0020;
 /// Maximum interactive child nodes collected per `inspect_frontmost` call.
 const MAX_INSPECT_NODES: usize = 64;
 
-/// Low-latency Windows accessibility provider backed by Win32 window hierarchy & control queries.
+/// Low-latency Windows accessibility provider backed by `IUIAutomation` COM with Win32 fallback.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Win32AccessibilityProvider;
 
@@ -36,10 +49,13 @@ impl Win32AccessibilityProvider {
 impl AccessibilityProvider for Win32AccessibilityProvider {
     #[allow(clippy::cast_possible_truncation)]
     fn element_at_point(&self, x: f32, y: f32) -> Result<Option<InteractiveNode>, PlatformError> {
-        let pt = POINT {
-            x: x.round() as i32,
-            y: y.round() as i32,
-        };
+        let px = x.round() as i32;
+        let py = y.round() as i32;
+        if let Some(node) = uia_element_at_point(px, py) {
+            return Ok(Some(node));
+        }
+
+        let pt = POINT { x: px, y: py };
         // SAFETY: `WindowFromPoint` is a read-only Win32 hit-test returning a window handle or null.
         let hwnd = unsafe { WindowFromPoint(pt) };
         if hwnd.is_null() {
@@ -58,20 +74,144 @@ impl AccessibilityProvider for Win32AccessibilityProvider {
         let frontmost_app = query_process_exe_name(fg).unwrap_or_else(|| read_window_text(fg));
         let window_bounds = read_window_rect(fg).unwrap_or_default();
 
-        let mut nodes: Vec<InteractiveNode> = Vec::new();
-        let lparam = (&raw mut nodes) as LPARAM;
-        // SAFETY: `EnumChildWindows` synchronously invokes `enum_child_proc` with `lparam`.
-        unsafe {
-            EnumChildWindows(fg, Some(enum_child_proc), lparam);
+        // Prefer `IUIAutomation` so UWP (Calculator), Chromium, Electron, and Office expose real nodes.
+        let (focused_uia, mut nodes) = uia_inspect_window(fg);
+
+        if nodes.is_empty() {
+            let lparam = (&raw mut nodes) as LPARAM;
+            // SAFETY: `EnumChildWindows` synchronously invokes `enum_child_proc` with `lparam`.
+            unsafe {
+                EnumChildWindows(fg, Some(enum_child_proc), lparam);
+            }
         }
 
-        let focused_element = hwnd_to_node(fg);
+        let focused_element = focused_uia.or_else(|| hwnd_to_node(fg));
         Ok(AccessibilitySnapshot {
             frontmost_app,
             window_bounds,
             focused_element,
             interactive_nodes: nodes,
         })
+    }
+}
+
+fn create_uia() -> Option<IUIAutomation> {
+    // SAFETY: Standard COM initialization on current thread (S_OK, S_FALSE, or RPC_E_CHANGED_MODE
+    // all indicate COM is usable on this thread) followed by `CUIAutomation` instantiation.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
+    }
+}
+
+fn uia_element_at_point(x: i32, y: i32) -> Option<InteractiveNode> {
+    let uia = create_uia()?;
+    // SAFETY: `ElementFromPoint` is a read-only UIA COM call.
+    let elem = unsafe { uia.ElementFromPoint(WinPoint { x, y }).ok()? };
+    uia_elem_to_node(&elem)
+}
+
+fn uia_inspect_window(fg: HWND) -> (Option<InteractiveNode>, Vec<InteractiveNode>) {
+    let Some(uia) = create_uia() else {
+        return (None, Vec::new());
+    };
+    // SAFETY: Read-only UIA COM queries on the foreground HWND.
+    unsafe {
+        let focused = uia
+            .GetFocusedElement()
+            .ok()
+            .and_then(|el| uia_elem_to_node(&el));
+
+        let Ok(root) = uia.ElementFromHandle(WinHwnd(fg)) else {
+            return (focused, Vec::new());
+        };
+        let Ok(true_cond) = uia.CreateTrueCondition() else {
+            return (focused, Vec::new());
+        };
+        let Ok(arr) = root.FindAll(TreeScope_Descendants, &true_cond) else {
+            return (focused, Vec::new());
+        };
+        let len = arr.Length().unwrap_or(0).clamp(0, 512);
+        let mut nodes = Vec::new();
+        for i in 0..len {
+            if nodes.len() >= MAX_INSPECT_NODES {
+                break;
+            }
+            if let Ok(el) = arr.GetElement(i)
+                && let Some(node) = uia_elem_to_node(&el)
+                && (!node.name.is_empty() || node.is_password)
+            {
+                nodes.push(node);
+            }
+        }
+        (focused, nodes)
+    }
+}
+
+fn uia_elem_to_node(el: &IUIAutomationElement) -> Option<InteractiveNode> {
+    // SAFETY: All calls are standard read-only `IUIAutomationElement` property getters.
+    unsafe {
+        let rect = el.CurrentBoundingRectangle().ok()?;
+        let width = u32::try_from(rect.right.saturating_sub(rect.left)).unwrap_or(0);
+        let height = u32::try_from(rect.bottom.saturating_sub(rect.top)).unwrap_or(0);
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let ctrl_type = el.CurrentControlType().ok()?;
+        let role = control_type_name(ctrl_type.0).to_owned();
+        let name = el
+            .CurrentName()
+            .map(|b| b.to_string())
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let enabled = el
+            .CurrentIsEnabled()
+            .map_or(true, windows::core::BOOL::as_bool);
+        let is_password = el
+            .CurrentIsPassword()
+            .is_ok_and(windows::core::BOOL::as_bool);
+
+        Some(InteractiveNode {
+            role,
+            name,
+            bounds: RectPx {
+                x: rect.left,
+                y: rect.top,
+                width,
+                height,
+            },
+            enabled,
+            is_password,
+        })
+    }
+}
+
+fn control_type_name(id: i32) -> &'static str {
+    if id == UIA_ButtonControlTypeId.0 {
+        "Button"
+    } else if id == UIA_EditControlTypeId.0 {
+        "Edit"
+    } else if id == UIA_TextControlTypeId.0 {
+        "Text"
+    } else if id == UIA_MenuItemControlTypeId.0 {
+        "MenuItem"
+    } else if id == UIA_CheckBoxControlTypeId.0 {
+        "CheckBox"
+    } else if id == UIA_ComboBoxControlTypeId.0 {
+        "ComboBox"
+    } else if id == UIA_TabItemControlTypeId.0 {
+        "TabItem"
+    } else if id == UIA_ListItemControlTypeId.0 {
+        "ListItem"
+    } else if id == UIA_TreeItemControlTypeId.0 {
+        "TreeItem"
+    } else if id == UIA_HyperlinkControlTypeId.0 {
+        "Hyperlink"
+    } else if id == UIA_RadioButtonControlTypeId.0 {
+        "RadioButton"
+    } else {
+        "Control"
     }
 }
 

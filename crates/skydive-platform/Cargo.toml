@@ -18,6 +18,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true
 windows-sys.workspace = true
 
 [lints]

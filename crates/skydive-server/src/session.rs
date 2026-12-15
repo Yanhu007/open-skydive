@@ -63,6 +63,8 @@ pub struct SessionActor {
     submission_seq: u64,
     paused: bool,
     goal_completed: bool,
+    awaiting_nack_inspect: bool,
+    consecutive_inspect_turns: u8,
 }
 
 impl SessionActor {
@@ -87,6 +89,8 @@ impl SessionActor {
             submission_seq: 0,
             paused: false,
             goal_completed: false,
+            awaiting_nack_inspect: false,
+            consecutive_inspect_turns: 0,
         }
     }
 
@@ -198,6 +202,7 @@ impl SessionActor {
                     if let Some(prefix) = &mut self.prefix {
                         prefix.append_nack(&format!("{reason:?}"), &aborted_from_command_id);
                     }
+                    self.awaiting_nack_inspect = true;
                     self.transport
                         .send_event(ServerEvent::ComputerInspectStarted {
                             id: format!("insp-{}", self.batch_seq),
@@ -213,13 +218,16 @@ impl SessionActor {
                 } => {
                     self.latest_action_ctx.target_app = Some(frontmost_app.clone());
                     self.latest_action_ctx.focused_element = focused_element;
-                    let summary = format!(
-                        "app={frontmost_app}, interactive_nodes={}",
-                        interactive_nodes.len()
-                    );
-                    self.pending_inspect_summary = Some(summary);
-                    if !self.paused {
-                        self.execute_streaming_turn().await?;
+                    self.pending_inspect_summary = Some(format_inspect_summary(
+                        &frontmost_app,
+                        &interactive_nodes,
+                        self.consecutive_inspect_turns,
+                    ));
+                    if self.awaiting_nack_inspect {
+                        self.awaiting_nack_inspect = false;
+                        if !self.paused && !self.goal_completed {
+                            self.execute_streaming_turn().await?;
+                        }
                     }
                 }
                 ClientEvent::ComputerSafetyDecision {
@@ -257,6 +265,7 @@ impl SessionActor {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn execute_streaming_turn(&mut self) -> Result<(), TransportError> {
         let Some(prefix) = self.prefix.clone() else {
             return Ok(());
@@ -287,6 +296,8 @@ impl SessionActor {
         let (tx, mut rx) = mpsc::channel(32);
         let runner = Arc::clone(&self.runner);
         let turn_handle = tokio::spawn(async move { runner.stream_turn(&prefix, &tail, tx).await });
+        let mut saw_inspect = false;
+        let mut saw_non_inspect = false;
 
         while let Some(item) = rx.recv().await {
             match item {
@@ -294,6 +305,19 @@ impl SessionActor {
                     if first_action_ms.is_none() {
                         first_action_ms =
                             Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+                    }
+                    if matches!(cmd, CommandBody::Inspect) {
+                        saw_inspect = true;
+                        // Hard guard: suppress consecutive inspect-only loops after 2 turns.
+                        if self.consecutive_inspect_turns >= 2 {
+                            self.pending_inspect_summary = Some(
+                                "Guard: consecutive inspect limit reached. Rely on the current desktop screenshot and previously returned UIA nodes; perform the next action or emit `done` now."
+                                    .to_owned(),
+                            );
+                            continue;
+                        }
+                    } else {
+                        saw_non_inspect = true;
                     }
                     let (decision, maybe_check_id) = self
                         .guardian
@@ -352,6 +376,12 @@ impl SessionActor {
             }
         }
 
+        if saw_inspect && !saw_non_inspect {
+            self.consecutive_inspect_turns = self.consecutive_inspect_turns.saturating_add(1);
+        } else if saw_non_inspect {
+            self.consecutive_inspect_turns = 0;
+        }
+
         if let Ok(Err(err)) = turn_handle.await {
             self.transport
                 .send_event(ServerEvent::Error {
@@ -399,4 +429,28 @@ impl SessionActor {
             })
             .await
     }
+}
+
+fn format_inspect_summary(
+    frontmost_app: &str,
+    nodes: &[skydive_proto::InteractiveNode],
+    consecutive_inspects: u8,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = format!("app={frontmost_app}, nodes={}", nodes.len());
+    for node in nodes.iter().take(40) {
+        let name = node.name.replace('\n', " ");
+        let _ = write!(
+            out,
+            "\n- {} {:?} @({},{},{}x{})",
+            node.role, name, node.bounds.x, node.bounds.y, node.bounds.width, node.bounds.height
+        );
+    }
+    if consecutive_inspects >= 1 {
+        out.push_str(
+            "\n[Note: UIA snapshot already provided; rely on the screenshot and nodes above rather than repeating inspect.]",
+        );
+    }
+    out
 }

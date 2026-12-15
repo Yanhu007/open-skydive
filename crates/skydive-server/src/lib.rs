@@ -176,4 +176,88 @@ mod tests {
         ));
         handle.await.unwrap().unwrap();
     }
+
+    #[tokio::test]
+    async fn session_actor_suppresses_consecutive_inspect_loops() {
+        use skydive_proto::{CommandExecutionResult, CommandTiming};
+
+        let runner = Arc::new(ScriptedTurnRunner::new(vec![
+            vec![CommandBody::Inspect],
+            vec![CommandBody::Inspect],
+            vec![CommandBody::Inspect],
+        ]));
+        let (mut client, server) = in_memory_pair(32);
+        let actor = SessionActor::new(SessionConfig::sidecar("sess-insp"), server, runner);
+        let handle = tokio::spawn(actor.run());
+
+        let _ = client.recv_event().await; // SessionCreated
+        client
+            .send_event(ClientEvent::InputTextAppend {
+                client_event_id: "i1".to_owned(),
+                submission_id: "i1".to_owned(),
+                text: "Verify Calculator".to_owned(),
+                mode: ExecutionMode::Act,
+                steer: false,
+            })
+            .await
+            .unwrap();
+        let _ = client.recv_event().await; // InputAccepted
+
+        // Turn 1: Inspect is allowed.
+        assert!(matches!(
+            client.recv_event().await,
+            Some(ServerEvent::ComputerCommands { .. })
+        ));
+        assert!(matches!(
+            client.recv_event().await,
+            Some(ServerEvent::TelemetryFrame { .. })
+        ));
+
+        // Send result -> Turn 2: Inspect is still allowed (2nd consecutive).
+        client
+            .send_event(ClientEvent::ComputerCommandResults {
+                batch_seq: 1,
+                settled_in_ms: 10,
+                results: vec![CommandExecutionResult {
+                    command_id: "cmd-1".to_owned(),
+                    ok: true,
+                    snapped_point: None,
+                    error: None,
+                    timing: CommandTiming::default(),
+                }],
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_event().await,
+            Some(ServerEvent::ComputerCommands { .. })
+        ));
+        assert!(matches!(
+            client.recv_event().await,
+            Some(ServerEvent::TelemetryFrame { .. })
+        ));
+
+        // Send result -> Turn 3: 3rd consecutive Inspect must be suppressed (goes straight to TelemetryFrame).
+        client
+            .send_event(ClientEvent::ComputerCommandResults {
+                batch_seq: 2,
+                settled_in_ms: 10,
+                results: vec![CommandExecutionResult {
+                    command_id: "cmd-2".to_owned(),
+                    ok: true,
+                    snapped_point: None,
+                    error: None,
+                    timing: CommandTiming::default(),
+                }],
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_event().await,
+            Some(ServerEvent::TelemetryFrame { .. })
+        ));
+
+        client.send_event(ClientEvent::SessionStop).await.unwrap();
+        let _ = handle.await;
+    }
 }
