@@ -63,6 +63,36 @@ pub struct CoordinateMapper {
     virtual_bounds: VirtualDesktopBounds,
 }
 
+/// Thread-safe dynamically refreshable [`CoordinateMapper`] for live display topology changes
+/// (`WM_DISPLAYCHANGE` on Windows; `CGDisplayRegisterReconfigurationCallback` on macOS).
+#[derive(Debug)]
+pub struct LiveCoordinateMapper {
+    inner: std::sync::RwLock<CoordinateMapper>,
+}
+
+impl LiveCoordinateMapper {
+    /// Creates a live mapper seeded with `displays`.
+    pub fn new(displays: Vec<DisplayInfo>) -> Self {
+        Self {
+            inner: std::sync::RwLock::new(CoordinateMapper::new(displays)),
+        }
+    }
+
+    /// Replaces the active display topology atomically after a display/DPI reconfiguration event.
+    pub fn update_displays(&self, displays: Vec<DisplayInfo>) {
+        if let Ok(mut guard) = self.inner.write() {
+            *guard = CoordinateMapper::new(displays);
+        }
+    }
+
+    /// Returns a cloned snapshot of the current [`CoordinateMapper`].
+    pub fn snapshot(&self) -> CoordinateMapper {
+        self.inner
+            .read()
+            .map_or_else(|_| CoordinateMapper::new(Vec::new()), |g| g.clone())
+    }
+}
+
 impl CoordinateMapper {
     /// Builds a coordinate mapper from the current OS display topology.
     pub fn new(displays: Vec<DisplayInfo>) -> Self {

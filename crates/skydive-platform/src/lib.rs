@@ -3,6 +3,7 @@
 //! and accessibility inspection.
 
 pub mod capture;
+pub mod capture_ring;
 pub mod coordinates;
 pub mod executor;
 #[cfg(target_os = "macos")]
@@ -17,13 +18,19 @@ pub mod windows_accessibility;
 #[cfg(target_os = "windows")]
 pub mod windows_capture;
 #[cfg(target_os = "windows")]
+pub mod windows_clipboard;
+#[cfg(target_os = "windows")]
 pub mod windows_hook;
 
 pub use capture::{
     CapturedRgbaFrame, build_cursor_crop_payload, build_screen_frame_payload, current_unix_ms,
     downscale_rgba_if_needed, encode_rgba_to_webp,
 };
-pub use coordinates::{CoordinateMapper, DisplayInfo, VirtualDesktopBounds, magnetic_snap_logical};
+pub use capture_ring::PersistentCaptureRing;
+pub use coordinates::{
+    CoordinateMapper, DisplayInfo, LiveCoordinateMapper, VirtualDesktopBounds,
+    magnetic_snap_logical,
+};
 pub use executor::{ClientExecutor, ExecutorConfig, ExecutorOutcome, ExecutorStatus};
 pub use magic_tag::{
     BASE_MAGIC_TAG, DOUBLE_ESC_WINDOW, RawInputEvent, SyntheticEventTag, YieldAction, YieldDetector,
@@ -227,5 +234,65 @@ mod tests {
 
         let a11y = windows_accessibility::Win32AccessibilityProvider::new();
         let _snapshot = a11y.inspect_frontmost().unwrap();
+    }
+
+    #[test]
+    fn persistent_capture_ring_serves_zero_cold_start_frames_under_4ms() {
+        use std::sync::Arc;
+
+        struct FastMockCapture;
+        impl ScreenCaptureProvider for FastMockCapture {
+            fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+                Ok(CapturedRgbaFrame {
+                    capture_ntp_ms: current_unix_ms(),
+                    display_id,
+                    width: 32,
+                    height: 32,
+                    rgba: vec![200u8; 32 * 32 * 4],
+                })
+            }
+        }
+
+        let ring = PersistentCaptureRing::start(Arc::new(FastMockCapture), 0, 30).unwrap();
+        let t0 = Instant::now();
+        let frame = ring.capture_display(0).unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(4));
+        assert_eq!(frame.width, 32);
+        assert!(ring.frames_captured() >= 1);
+    }
+
+    #[test]
+    fn live_coordinate_mapper_refreshes_on_display_reconfiguration() {
+        let live = LiveCoordinateMapper::new(vec![DisplayInfo {
+            id: 0,
+            origin_x: 0,
+            origin_y: 0,
+            logical_width: 1920,
+            logical_height: 1080,
+            scale_factor: 1.0,
+            is_primary: true,
+        }]);
+        assert_eq!(live.snapshot().virtual_bounds().width, 1920);
+        live.update_displays(vec![
+            DisplayInfo {
+                id: 0,
+                origin_x: 0,
+                origin_y: 0,
+                logical_width: 1920,
+                logical_height: 1080,
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+            DisplayInfo {
+                id: 1,
+                origin_x: 1920,
+                origin_y: 0,
+                logical_width: 1440,
+                logical_height: 900,
+                scale_factor: 2.0,
+                is_primary: false,
+            },
+        ]);
+        assert_eq!(live.snapshot().virtual_bounds().width, 3360);
     }
 }

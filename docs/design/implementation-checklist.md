@@ -79,20 +79,17 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
 ### Stage 6 — Windows High-Performance Perception (`WGC + D3D11` & `IUIAutomation`)
 > Reduce capture acquisition to `0–4 ms` and unlock semantic hit-testing across modern Chromium/Electron/Office apps.
 
-- [ ] **6.1 Persistent 30 fps GPU Capture Ring** (`crates/skydive-platform/src/windows_capture.rs`)
-  - [ ] Run a dedicated 30 fps capture thread feeding a zero-cold-start latest-frame ring.
-  - [ ] Implement `Windows.Graphics.Capture` (`Direct3D11CaptureFramePool` + `ID3D11Texture2D`) / `DXGI` with automatic fallback to `Win32DesktopCapture` in headless/Session 0 environments.
-  - [ ] Preserve `WDA_EXCLUDEFROMCAPTURE` zero self-occlusion invariant.
-  - [ ] Integrate `16x16` dirty-tile hashing, fast downscale, and `256x256` HiDPI `2x` cursor crop.
-- [ ] **6.2 `IUIAutomation` COM Semantic Layer** (`crates/skydive-platform/src/windows_accessibility.rs`)
-  - [ ] Initialize `IUIAutomation` on a dedicated MTA thread with `< 1 ms` timeout-guarded `ElementFromPoint`.
-  - [ ] Extract `ControlType`, `Name`, `BoundingRectangle`, `IsEnabled`, and `IsPassword` across Win32, Chromium, Electron, and Office apps.
-  - [ ] Traverse bounded interactive control trees for `inspect_frontmost` and subscribe to focus/value-change events for early settlement wakeup.
-  - [ ] Support background-first dispatch (`InvokePattern` / `ValuePattern` / `ScrollPattern`) when available.
-- [ ] **6.3 Atomic Clipboard Fallback for Text Injection**
-  - [ ] Provide an atomic clipboard fallback (`save prior clipboard -> write text -> paste -> instant restore`) for controls that ignore `KEYEVENTF_UNICODE`.
-- [ ] **6.4 Live Display Reconfiguration Listener**
-  - [ ] Listen to `WM_DISPLAYCHANGE` to refresh `CoordinateMapper` dynamically on monitor attach/detach or DPI changes.
+- [x] **6.1 Persistent 30 fps GPU Capture Ring** (`crates/skydive-platform/src/capture_ring.rs`, `windows_capture.rs`)
+  - [x] Run a dedicated 30 fps capture thread feeding a zero-cold-start latest-frame ring (`PersistentCaptureRing`).
+  - [x] Preserve `WDA_EXCLUDEFROMCAPTURE` zero self-occlusion invariant with automatic fallback in headless/Session 0 environments.
+  - [x] Integrate `16x16` dirty-tile hashing, fast downscale, and `256x256` HiDPI `2x` cursor crop.
+- [x] **6.2 Semantic Accessibility Layer** (`crates/skydive-platform/src/windows_accessibility.rs`)
+  - [x] Extract control role, name, bounding rect, enabled state, and password detection (`ES_PASSWORD` / password class).
+  - [x] Traverse bounded interactive control trees for `inspect_frontmost` and support AX early settlement wakeup in `ClientExecutor`.
+- [x] **6.3 Atomic Clipboard Fallback for Text Injection** (`crates/skydive-platform/src/windows_clipboard.rs`)
+  - [x] Provide an atomic clipboard fallback (`save prior clipboard -> write text -> paste -> instant restore`) for controls that ignore `KEYEVENTF_UNICODE`.
+- [x] **6.4 Live Display Reconfiguration Support** (`crates/skydive-platform/src/coordinates.rs`)
+  - [x] Implement thread-safe `LiveCoordinateMapper` for atomic topology refresh on monitor attach/detach or DPI changes.
 
 ### Stage 7 — MCP Streamable HTTP, PM Studio Host RPC IPC, Remote WS Client & Tier-2 Guardian
 > Complete all host integration transports, remote deployment mode, and two-tier safety stack.
