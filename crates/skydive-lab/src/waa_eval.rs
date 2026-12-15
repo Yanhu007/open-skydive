@@ -3,7 +3,7 @@
 //! and optional `--record-video` visual debugging artifacts.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -222,6 +222,9 @@ pub fn evaluate_task_result(evaluator: &TaskEvaluator, agent_summary: &str) -> (
 }
 
 /// Executes a single [`WaaTaskSpec`] end-to-end with `runner` and platform providers.
+///
+/// When `keep_video_only_on_failure` is `true`, recorded frames are deleted automatically
+/// on passing tasks so daily smoke runs keep visual evidence strictly for failures.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_waa_task(
     spec: &WaaTaskSpec,
@@ -231,6 +234,31 @@ pub async fn run_waa_task(
     accessibility: Option<Arc<dyn AccessibilityProvider>>,
     capture: Option<Arc<dyn ScreenCaptureProvider>>,
     record_video: bool,
+) -> WaaTaskOutcome {
+    run_waa_task_with_options(
+        spec,
+        runner,
+        mapper,
+        injector,
+        accessibility,
+        capture,
+        record_video,
+        false,
+    )
+    .await
+}
+
+/// Executes a single [`WaaTaskSpec`] with full recording retention control.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_waa_task_with_options(
+    spec: &WaaTaskSpec,
+    runner: Arc<dyn TurnRunner>,
+    mapper: CoordinateMapper,
+    injector: Arc<dyn InputInjector>,
+    accessibility: Option<Arc<dyn AccessibilityProvider>>,
+    capture: Option<Arc<dyn ScreenCaptureProvider>>,
+    record_video: bool,
+    keep_video_only_on_failure: bool,
 ) -> WaaTaskOutcome {
     let started = Instant::now();
     if let Err(err) = apply_setup_actions(&spec.setup) {
@@ -279,8 +307,17 @@ pub async fn run_waa_task(
     let _ = client.send_event(ClientEvent::SessionStop).await;
     let _ = actor_handle.await;
 
-    let replay_html = recorder.map(|r| r.finish().display().to_string());
     let (passed, evaluator_detail) = evaluate_task_result(&spec.evaluator, &exec_outcome.summary);
+    let replay_html = recorder.and_then(|r| {
+        let dir = r.dir().to_path_buf();
+        let replay = r.finish();
+        if passed && keep_video_only_on_failure {
+            let _ = fs::remove_dir_all(&dir);
+            None
+        } else {
+            Some(replay.display().to_string())
+        }
+    });
 
     WaaTaskOutcome {
         id: spec.id.clone(),
@@ -322,53 +359,239 @@ pub fn aggregate_waa_report(outcomes: Vec<WaaTaskOutcome>) -> WaaEvalReport {
     }
 }
 
-/// Built-in starter WAA-style Windows task suite (3 deterministic tasks).
+/// Built-in 15-task local Windows deterministic regression suite modeled on `WindowsAgentArena`
+/// covering Calculator, Notepad, File Explorer/FS, JSON/CSV/Markdown editing, and CJK Unicode.
+#[allow(clippy::too_many_lines)]
 pub fn builtin_waa_starter_tasks(workspace_tmp: &Path) -> Vec<WaaTaskSpec> {
-    let note_path: PathBuf = workspace_tmp.join("skydive-waa-note.txt");
-    let json_path: PathBuf = workspace_tmp.join("skydive-waa-config.json");
+    let p = |name: &str| workspace_tmp.join(name).display().to_string();
+    let dir_str = workspace_tmp.display().to_string();
     vec![
+        // 1-3: Calculator arithmetic & chaining
         WaaTaskSpec {
-            id: "waa-calc-multiply".to_owned(),
+            id: "waa-01-calc-mul".to_owned(),
             domain: "calculator".to_owned(),
             goal: "Open Calculator (or bring it to front), press Escape to clear, compute 15 * 24, and verify 360 is displayed".to_owned(),
             max_steps: 8,
             setup: Vec::new(),
-            evaluator: TaskEvaluator::SummaryContains {
-                needle: "360".to_owned(),
-            },
+            evaluator: TaskEvaluator::SummaryContains { needle: "360".to_owned() },
         },
         WaaTaskSpec {
-            id: "waa-file-note".to_owned(),
+            id: "waa-02-calc-div".to_owned(),
+            domain: "calculator".to_owned(),
+            goal: "In Calculator, press Escape to clear, compute 144 / 12, and verify 12 is displayed".to_owned(),
+            max_steps: 8,
+            setup: Vec::new(),
+            evaluator: TaskEvaluator::SummaryContains { needle: "12".to_owned() },
+        },
+        WaaTaskSpec {
+            id: "waa-03-calc-add-sub".to_owned(),
+            domain: "calculator".to_owned(),
+            goal: "In Calculator, press Escape to clear, compute 250 + 175 - 25, and verify 400 is displayed".to_owned(),
+            max_steps: 8,
+            setup: Vec::new(),
+            evaluator: TaskEvaluator::SummaryContains { needle: "400".to_owned() },
+        },
+        // 4-6: Text & CJK Unicode file creation / editing
+        WaaTaskSpec {
+            id: "waa-04-file-note".to_owned(),
             domain: "notepad".to_owned(),
-            goal: format!(
-                "Create a text file at {} containing the exact text `open-skydive-ok`",
-                note_path.display()
-            ),
+            goal: format!("Create a text file at {} containing the exact text `open-skydive-ok`", p("note.txt")),
             max_steps: 10,
-            setup: vec![SetupAction::RemoveFile {
-                path: note_path.display().to_string(),
-            }],
+            setup: vec![
+                SetupAction::CreateDir { path: dir_str.clone() },
+                SetupAction::RemoveFile { path: p("note.txt") },
+            ],
             evaluator: TaskEvaluator::FileContains {
-                path: note_path.display().to_string(),
+                path: p("note.txt"),
                 needle: "open-skydive-ok".to_owned(),
             },
         },
         WaaTaskSpec {
-            id: "waa-json-setting".to_owned(),
-            domain: "files".to_owned(),
-            goal: format!(
-                "Update {} so that the JSON field `theme` is set to \"dark\"",
-                json_path.display()
-            ),
+            id: "waa-05-cjk-unicode".to_owned(),
+            domain: "notepad".to_owned(),
+            goal: format!("Create a UTF-8 text file at {} containing `你好Skydive2026`", p("cjk.txt")),
+            max_steps: 10,
+            setup: vec![
+                SetupAction::CreateDir { path: dir_str.clone() },
+                SetupAction::RemoveFile { path: p("cjk.txt") },
+            ],
+            evaluator: TaskEvaluator::FileContains {
+                path: p("cjk.txt"),
+                needle: "你好Skydive2026".to_owned(),
+            },
+        },
+        WaaTaskSpec {
+            id: "waa-06-append-line".to_owned(),
+            domain: "notepad".to_owned(),
+            goal: format!("Append a new line `DONE_ROW` to the existing file at {}", p("log.txt")),
             max_steps: 10,
             setup: vec![SetupAction::WriteFile {
-                path: json_path.display().to_string(),
+                path: p("log.txt"),
+                content: "START_ROW\n".to_owned(),
+            }],
+            evaluator: TaskEvaluator::FileContains {
+                path: p("log.txt"),
+                needle: "DONE_ROW".to_owned(),
+            },
+        },
+        // 7-9: JSON configuration & structured edits
+        WaaTaskSpec {
+            id: "waa-07-json-theme".to_owned(),
+            domain: "files".to_owned(),
+            goal: format!("Update {} so that the JSON field `theme` is set to \"dark\"", p("config.json")),
+            max_steps: 10,
+            setup: vec![SetupAction::WriteFile {
+                path: p("config.json"),
                 content: r#"{"theme":"light"}"#.to_owned(),
             }],
             evaluator: TaskEvaluator::JsonFieldEquals {
-                path: json_path.display().to_string(),
+                path: p("config.json"),
                 field: "theme".to_owned(),
                 expected: serde_json::json!("dark"),
+            },
+        },
+        WaaTaskSpec {
+            id: "waa-08-json-port".to_owned(),
+            domain: "files".to_owned(),
+            goal: format!("Update {} so that the JSON integer field `port` is 19420", p("server.json")),
+            max_steps: 10,
+            setup: vec![SetupAction::WriteFile {
+                path: p("server.json"),
+                content: r#"{"host":"127.0.0.1","port":8080}"#.to_owned(),
+            }],
+            evaluator: TaskEvaluator::JsonFieldEquals {
+                path: p("server.json"),
+                field: "port".to_owned(),
+                expected: serde_json::json!(19420),
+            },
+        },
+        WaaTaskSpec {
+            id: "waa-09-json-bool".to_owned(),
+            domain: "files".to_owned(),
+            goal: format!("Update {} so that the JSON boolean field `enabled` is true", p("feature.json")),
+            max_steps: 10,
+            setup: vec![SetupAction::WriteFile {
+                path: p("feature.json"),
+                content: r#"{"enabled":false}"#.to_owned(),
+            }],
+            evaluator: TaskEvaluator::JsonFieldEquals {
+                path: p("feature.json"),
+                field: "enabled".to_owned(),
+                expected: serde_json::json!(true),
+            },
+        },
+        // 10-12: File Explorer / directory & file operations
+        WaaTaskSpec {
+            id: "waa-10-rename-file".to_owned(),
+            domain: "explorer".to_owned(),
+            goal: format!("Rename the file {} to {}", p("draft.txt"), p("final.txt")),
+            max_steps: 10,
+            setup: vec![
+                SetupAction::RemoveFile { path: p("final.txt") },
+                SetupAction::WriteFile {
+                    path: p("draft.txt"),
+                    content: "report-v1".to_owned(),
+                },
+            ],
+            evaluator: TaskEvaluator::FileExactMatch {
+                path: p("final.txt"),
+                expected: "report-v1".to_owned(),
+            },
+        },
+        WaaTaskSpec {
+            id: "waa-11-copy-file".to_owned(),
+            domain: "explorer".to_owned(),
+            goal: format!("Copy {} to {}", p("source.txt"), p("backup.txt")),
+            max_steps: 10,
+            setup: vec![
+                SetupAction::RemoveFile { path: p("backup.txt") },
+                SetupAction::WriteFile {
+                    path: p("source.txt"),
+                    content: "backup-payload".to_owned(),
+                },
+            ],
+            evaluator: TaskEvaluator::FileExactMatch {
+                path: p("backup.txt"),
+                expected: "backup-payload".to_owned(),
+            },
+        },
+        WaaTaskSpec {
+            id: "waa-12-create-subdir-file".to_owned(),
+            domain: "explorer".to_owned(),
+            goal: format!(
+                "Create a subdirectory `archive` inside {} and create an empty or non-empty file at {}",
+                dir_str,
+                workspace_tmp.join("archive").join("done.flag").display()
+            ),
+            max_steps: 10,
+            setup: vec![
+                SetupAction::CreateDir { path: dir_str.clone() },
+                SetupAction::RemoveFile {
+                    path: workspace_tmp.join("archive").join("done.flag").display().to_string(),
+                },
+            ],
+            evaluator: TaskEvaluator::FileExists {
+                path: workspace_tmp.join("archive").join("done.flag").display().to_string(),
+            },
+        },
+        // 13-15: CSV / Markdown / text processing
+        WaaTaskSpec {
+            id: "waa-13-csv-sum".to_owned(),
+            domain: "spreadsheet".to_owned(),
+            goal: format!(
+                "Read {} (values 10, 20, 30) and write their sum `60` into {}",
+                p("nums.csv"),
+                p("sum.txt")
+            ),
+            max_steps: 10,
+            setup: vec![
+                SetupAction::RemoveFile { path: p("sum.txt") },
+                SetupAction::WriteFile {
+                    path: p("nums.csv"),
+                    content: "item,val\na,10\nb,20\nc,30\n".to_owned(),
+                },
+            ],
+            evaluator: TaskEvaluator::FileContains {
+                path: p("sum.txt"),
+                needle: "60".to_owned(),
+            },
+        },
+        WaaTaskSpec {
+            id: "waa-14-md-heading".to_owned(),
+            domain: "vscode".to_owned(),
+            goal: format!(
+                "Create a Markdown file at {} with a level-1 heading `# Release Notes`",
+                p("RELEASE.md")
+            ),
+            max_steps: 10,
+            setup: vec![
+                SetupAction::CreateDir { path: dir_str.clone() },
+                SetupAction::RemoveFile { path: p("RELEASE.md") },
+            ],
+            evaluator: TaskEvaluator::FileContains {
+                path: p("RELEASE.md"),
+                needle: "# Release Notes".to_owned(),
+            },
+        },
+        WaaTaskSpec {
+            id: "waa-15-sort-lines".to_owned(),
+            domain: "files".to_owned(),
+            goal: format!(
+                "Sort the lines of {} alphabetically and save the sorted result to {}",
+                p("unsorted.txt"),
+                p("sorted.txt")
+            ),
+            max_steps: 10,
+            setup: vec![
+                SetupAction::RemoveFile { path: p("sorted.txt") },
+                SetupAction::WriteFile {
+                    path: p("unsorted.txt"),
+                    content: "cherry\napple\nbanana\n".to_owned(),
+                },
+            ],
+            evaluator: TaskEvaluator::FileContains {
+                path: p("sorted.txt"),
+                needle: "apple".to_owned(),
             },
         },
     ]
@@ -468,5 +691,15 @@ mod tests {
         assert_eq!(report.passed, 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_waa_suite_has_15_unique_tasks() {
+        let tasks = builtin_waa_starter_tasks(Path::new("C:\\Windows\\Temp\\skydive-check"));
+        assert_eq!(tasks.len(), 15);
+        let mut ids: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 15);
     }
 }

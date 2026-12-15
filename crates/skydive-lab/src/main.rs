@@ -14,7 +14,7 @@ use skydive_lab::grounding::{
 };
 use skydive_lab::safety_eval::{builtin_safety_corpus, evaluate_safety_corpus, load_safety_corpus};
 use skydive_lab::waa_eval::{
-    aggregate_waa_report, builtin_waa_starter_tasks, load_waa_tasks, run_waa_task,
+    aggregate_waa_report, builtin_waa_starter_tasks, load_waa_tasks, run_waa_task_with_options,
 };
 use skydive_lab::{
     run_cjk_emoji_encoding_benchmark, run_human_yield_benchmark, run_local_sidecar_ttfa_benchmark,
@@ -43,6 +43,7 @@ async fn run_eval_waa(args: &[String]) {
     let mut tasks_path: Option<PathBuf> = None;
     let mut live = false;
     let mut record_video = false;
+    let mut record_on_failure = false;
     let mut limit: Option<usize> = None;
 
     let mut i = 0;
@@ -62,6 +63,11 @@ async fn run_eval_waa(args: &[String]) {
             }
             "--record-video" => {
                 record_video = true;
+                i += 1;
+            }
+            "--record-on-failure" => {
+                record_video = true;
+                record_on_failure = true;
                 i += 1;
             }
             _ => i += 1,
@@ -117,7 +123,7 @@ async fn run_eval_waa(args: &[String]) {
                 );
                 let cap: Arc<dyn skydive_platform::ScreenCaptureProvider> =
                     Arc::new(skydive_platform::windows_capture::Win32DesktopCapture::new());
-                run_waa_task(
+                run_waa_task_with_options(
                     spec,
                     runner,
                     mapper,
@@ -125,17 +131,19 @@ async fn run_eval_waa(args: &[String]) {
                     Some(a11y),
                     Some(cap),
                     record_video,
+                    record_on_failure,
                 )
                 .await
             };
             #[cfg(not(target_os = "windows"))]
-            let outcome = run_waa_task(
+            let outcome = run_waa_task_with_options(
                 spec,
                 runner,
                 CoordinateMapper::new(Vec::new()),
                 Arc::new(DryRunInjector),
                 None,
                 None,
+                false,
                 false,
             )
             .await;
@@ -156,13 +164,14 @@ async fn run_eval_waa(args: &[String]) {
                 is_primary: true,
             }]);
             outcomes.push(
-                run_waa_task(
+                run_waa_task_with_options(
                     spec,
                     runner,
                     mapper,
                     Arc::new(DryRunInjector),
                     None,
                     None,
+                    false,
                     false,
                 )
                 .await,
