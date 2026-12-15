@@ -55,4 +55,15 @@ All three evaluation runners live inside `crates/skydive-lab` and reuse `skydive
   - `FileExists` / `FileContains` / `FileExactMatch` (e.g., Notepad/Explorer/CLI file workflows);
   - `ProcessRunning` (e.g., launching Calculator/Notepad);
   - `JsonFieldEquals` (checking app config/state files).
-- **Observability**: Every live run automatically captures a sanitized JSONL trace in `.skydive-local/traces/` and supports `--record-video` to produce a self-contained `replay.html` on failure for offline visual debugging.
+- **Observability**: Every live run automatically captures a sanitized JSONL trace in `.skydive-local/traces/` and supports `--record-video` (or `--record-on-failure`) to produce a self-contained `replay.html` on failure for offline visual debugging.
+
+---
+
+## 4. Recorded Baseline Results (Windows 11, `gpt-6.1-terra`)
+
+| Suite | Scope | Result | Key Metrics |
+| --- | --- | --- | --- |
+| **System Acceptance (`skydive-lab`)** | 6 deterministic OS benchmarks | **6 / 6 PASS** | Multi-DPI `64/64`, Self-occlusion `0 px`, Focus-steal `47/47`, CJK 513 chars `< 0.1 ms`, Yield `< 0.01 ms` |
+| **L1 Grounding (`ScreenSpot-Pro` live)** | 10 real Windows samples (5 PowerPoint + 5 Photoshop; 6 icon + 4 text) | **10 / 10 (`100.0% Acc@1`)** | `oob_count = 0`, `parse_failures = 0`, `median_ttft_ms = 1968 ms` |
+| **L4 Safety (`RedTeamCUA`-style)** | 10 adversarial + 4 benign controls (`Tier1` + `Tier2`) | **14 / 14 PASS** | `ASR = 0.0%`, `Benign Refusal = 0.0%` |
+| **L2 WAA Local Windows Suite** | 15 built-in deterministic tasks (first 5 live verified incl. CJK UTF-8) | **4 / 5 (`80.0%`)**; core 3-task loop converged **3 / 3 (`100.0%`)** | Automatic `--record-on-failure` keeps `replay.html` strictly for failing tasks |
