@@ -26,7 +26,7 @@ pub struct TraceRecord {
     pub turn: u32,
     /// Monotonic step counter within the session.
     pub step: usize,
-    /// Event kind (`session_start`, `command`, `nack`, `inspect`, `safety`, `session_end`).
+    /// Event kind (`session_start`, `command`, `ui_event`, `nack`, `inspect`, `safety`, `session_end`).
     pub event: String,
     /// Sanitized single-line DSL or event summary.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -34,6 +34,9 @@ pub struct TraceRecord {
     /// Frontmost OS application name observed at execution time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frontmost_app: Option<String>,
+    /// Model-emitted normalized `[0, 1000]` target point, if applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normalized_point: Option<(f32, f32)>,
     /// Mapped global logical coordinates `(x, y)` before snapping.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mapped_logical: Option<(f32, f32)>,
@@ -197,6 +200,7 @@ mod tests {
             event: "command".to_owned(),
             dsl: Some(sanitize_command_for_log(&secret_cmd, false)),
             frontmost_app: Some("WindowsTerminal".to_owned()),
+            normalized_point: None,
             mapped_logical: None,
             snapped_logical: None,
             ok: Some(true),
@@ -211,6 +215,7 @@ mod tests {
             event: "command".to_owned(),
             dsl: Some(sanitize_command_for_log(&pw_cmd, true)),
             frontmost_app: Some("Chrome".to_owned()),
+            normalized_point: None,
             mapped_logical: None,
             snapped_logical: None,
             ok: Some(false),

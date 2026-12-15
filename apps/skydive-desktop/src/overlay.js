@@ -96,6 +96,12 @@
   }
 
   function frame(now) {
+    const dpr = window.devicePixelRatio || 1;
+    const expectedW = Math.floor(window.innerWidth * dpr);
+    const expectedH = Math.floor(window.innerHeight * dpr);
+    if (expectedW > 0 && expectedH > 0 && (canvas.width !== expectedW || canvas.height !== expectedH)) {
+      resize();
+    }
     ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
 
     for (const item of state.annotations) {

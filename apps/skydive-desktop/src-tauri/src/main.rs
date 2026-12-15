@@ -14,7 +14,8 @@ use skydive_copilot::{CopilotResponsesClient, StaticTokenProvider};
 use skydive_desktop::{DesktopCommandHandle, DesktopSessionController, DesktopUiEvent};
 use skydive_platform::{
     AccessibilityProvider, ClientExecutor, CoordinateMapper, ExecutorConfig, InputInjector,
-    ScreenCaptureProvider, SessionTraceLogger, SyntheticEventTag, YieldAction,
+    ScreenCaptureProvider, SessionRecorder, SessionTraceLogger, SyntheticEventTag, TraceRecord,
+    YieldAction, current_unix_ms, sanitize_command_for_log,
 };
 use skydive_proto::{ApprovalScope, CursorSpeed, ExecutionMode, HostAuthLease};
 use skydive_server::{
@@ -111,6 +112,7 @@ fn build_runner() -> Arc<dyn TurnRunner> {
 struct CliOptions {
     goal: Option<String>,
     exit_on_done: bool,
+    record_video: bool,
     max_steps: u32,
 }
 
@@ -118,6 +120,7 @@ fn parse_cli_options() -> CliOptions {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut goal = None;
     let mut exit_on_done = false;
+    let mut record_video = false;
     let mut max_steps = 12u32;
     let mut i = 0;
     while i < args.len() {
@@ -130,6 +133,10 @@ fn parse_cli_options() -> CliOptions {
                 exit_on_done = true;
                 i += 1;
             }
+            "--record-video" => {
+                record_video = true;
+                i += 1;
+            }
             "--max-steps" if i + 1 < args.len() => {
                 max_steps = args[i + 1].parse().unwrap_or(12);
                 i += 2;
@@ -140,6 +147,7 @@ fn parse_cli_options() -> CliOptions {
     CliOptions {
         goal,
         exit_on_done,
+        record_video,
         max_steps,
     }
 }
@@ -229,6 +237,7 @@ fn main() {
                 let app_handle = app.handle().clone();
                 let max_steps = opts.max_steps;
                 let exit_on_done = opts.exit_on_done;
+                let record_video = opts.record_video;
                 rt.spawn(async move {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     let _ = app_handle.emit(
@@ -249,7 +258,28 @@ fn main() {
                     if let Some((capture, a11y, injector, mapper)) =
                         build_windows_executor_deps(tag)
                     {
+                        let trace_logger = SessionTraceLogger::create_default("skydive-desktop")
+                            .ok()
+                            .map(Arc::new);
+                        let recorder = if record_video {
+                            SessionRecorder::start_default(
+                                "skydive-desktop",
+                                Arc::clone(&capture),
+                                0,
+                                5,
+                            )
+                            .ok()
+                        } else {
+                            None
+                        };
+                        let rec_overlay = recorder.as_ref().map(SessionRecorder::overlay_handle);
+                        if let Some(ov) = &rec_overlay {
+                            ov.set_cursor(skydive_proto::Point::new(500.0, 500.0));
+                            ov.set_action(format!("Goal: {goal}"));
+                        }
+
                         let overlay_app = app_handle.clone();
+                        let ui_logger = trace_logger.clone();
                         let mut executor = ClientExecutor::new(
                             ExecutorConfig::default(),
                             mapper,
@@ -260,8 +290,35 @@ fn main() {
                         .with_human_interrupt_flag(human_interrupted)
                         .with_command_observer(Arc::new(move |cmd| {
                             use skydive_proto::CommandBody;
+                            let sanitized = sanitize_command_for_log(cmd, false);
+                            if let Some(ov) = &rec_overlay {
+                                ov.set_action(sanitized);
+                            }
                             match cmd {
                                 CommandBody::Move { point } => {
+                                    if let Some(ov) = &rec_overlay {
+                                        ov.set_cursor(*point);
+                                    }
+                                    if let Some(log) = &ui_logger {
+                                        log.write_record(TraceRecord {
+                                            ts_unix_ms: current_unix_ms(),
+                                            session_id: String::new(),
+                                            turn: 0,
+                                            step: 0,
+                                            event: "ui_event".to_owned(),
+                                            dsl: Some(format!(
+                                                "overlay.move_cursor({},{})",
+                                                point.x, point.y
+                                            )),
+                                            frontmost_app: None,
+                                            normalized_point: Some((point.x, point.y)),
+                                            mapped_logical: None,
+                                            snapped_logical: None,
+                                            ok: Some(true),
+                                            error: None,
+                                            exec_ms: None,
+                                        });
+                                    }
                                     let _ = overlay_app.emit(
                                         UI_EVENT_NAME,
                                         DesktopUiEvent::MoveCursor {
@@ -273,6 +330,29 @@ fn main() {
                                 CommandBody::Click {
                                     point: Some(point), ..
                                 } => {
+                                    if let Some(ov) = &rec_overlay {
+                                        ov.record_click(*point);
+                                    }
+                                    if let Some(log) = &ui_logger {
+                                        log.write_record(TraceRecord {
+                                            ts_unix_ms: current_unix_ms(),
+                                            session_id: String::new(),
+                                            turn: 0,
+                                            step: 0,
+                                            event: "ui_event".to_owned(),
+                                            dsl: Some(format!(
+                                                "overlay.click_cursor({},{})",
+                                                point.x, point.y
+                                            )),
+                                            frontmost_app: None,
+                                            normalized_point: Some((point.x, point.y)),
+                                            mapped_logical: None,
+                                            snapped_logical: None,
+                                            ok: Some(true),
+                                            error: None,
+                                            exec_ms: None,
+                                        });
+                                    }
                                     let _ = overlay_app.emit(
                                         UI_EVENT_NAME,
                                         DesktopUiEvent::MoveCursor {
@@ -321,13 +401,15 @@ fn main() {
                             }
                         }));
 
-                        if let Ok(logger) = SessionTraceLogger::create_default("skydive-desktop") {
-                            executor = executor.with_trace_logger(Arc::new(logger));
+                        if let Some(logger) = trace_logger {
+                            executor = executor.with_trace_logger(logger);
                         }
 
                         let outcome = executor
                             .run_goal(&mut client_transport, &goal, ExecutionMode::Act, max_steps)
                             .await;
+
+                        let replay_html = recorder.map(|r| r.finish().display().to_string());
 
                         let _ = app_handle.emit(
                             UI_EVENT_NAME,
@@ -348,6 +430,7 @@ fn main() {
                                 "steps_executed": outcome.steps_executed,
                                 "duration_ms": outcome.duration_ms,
                                 "trace_log_path": outcome.trace_log_path,
+                                "replay_html": replay_html,
                                 "trace": outcome.trace,
                             })
                         );

@@ -200,6 +200,7 @@ impl ClientExecutor {
                 event: "session_start".to_owned(),
                 dsl: Some(format!("goal={goal:?} mode={mode:?} max_steps={max_steps}")),
                 frontmost_app: self.observe_frontmost_app(),
+                normalized_point: None,
                 mapped_logical: None,
                 snapped_logical: None,
                 ok: Some(true),
@@ -300,6 +301,14 @@ impl ClientExecutor {
                         let exec_ms =
                             u32::try_from(exec_start.elapsed().as_millis()).unwrap_or(u32::MAX);
                         total_steps += 1;
+                        let norm_pt = match &cmd {
+                            CommandBody::Move { point }
+                            | CommandBody::Click {
+                                point: Some(point), ..
+                            } => Some((point.x, point.y)),
+                            CommandBody::Drag { to, .. } => Some((to.x, to.y)),
+                            _ => None,
+                        };
                         match res {
                             Ok(snapped_point) => {
                                 trace.push(format!("{dsl_line} -> ok ({exec_ms}ms)"));
@@ -312,6 +321,7 @@ impl ClientExecutor {
                                         event: "command".to_owned(),
                                         dsl: Some(dsl_line),
                                         frontmost_app,
+                                        normalized_point: norm_pt,
                                         mapped_logical: Some(self.last_cursor_logical),
                                         snapped_logical: snapped_point.map(|p| (p.x, p.y)),
                                         ok: Some(true),
@@ -342,6 +352,7 @@ impl ClientExecutor {
                                         event: "command".to_owned(),
                                         dsl: Some(dsl_line),
                                         frontmost_app,
+                                        normalized_point: norm_pt,
                                         mapped_logical: Some(self.last_cursor_logical),
                                         snapped_logical: None,
                                         ok: Some(false),
@@ -739,6 +750,7 @@ impl ClientExecutor {
                 event: "session_end".to_owned(),
                 dsl: Some(format!("status={status:?} summary={summary:?}")),
                 frontmost_app: self.observe_frontmost_app(),
+                normalized_point: None,
                 mapped_logical: None,
                 snapped_logical: None,
                 ok: Some(status == ExecutorStatus::Completed),

@@ -9,6 +9,7 @@ pub mod executor;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod magic_tag;
+pub mod recorder;
 pub mod settlement;
 pub mod trace_log;
 pub mod traits;
@@ -37,6 +38,9 @@ pub use executor::{
 };
 pub use magic_tag::{
     BASE_MAGIC_TAG, DOUBLE_ESC_WINDOW, RawInputEvent, SyntheticEventTag, YieldAction, YieldDetector,
+};
+pub use recorder::{
+    DEFAULT_RECORDINGS_DIR, RecordedFrameMeta, RecorderOverlayHandle, SessionRecorder,
 };
 pub use settlement::{
     FrameDiffReport, SettlementConfig, SettlementDetector, TILE_GRID_DIM, TOTAL_TILES,
