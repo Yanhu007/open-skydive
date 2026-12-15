@@ -158,14 +158,33 @@ impl SessionActor {
                     ..
                 } => {
                     if let Some(prefix) = &mut self.prefix {
-                        let summary = format!("{} commands", results.len());
+                        let ok_count = results.iter().filter(|r| r.ok).count();
+                        let errors: Vec<String> = results
+                            .iter()
+                            .filter_map(|r| {
+                                r.error.as_ref().map(|e| format!("{}:{e}", r.command_id))
+                            })
+                            .collect();
+                        let summary = if errors.is_empty() {
+                            format!("{ok_count}/{} ok", results.len())
+                        } else {
+                            format!(
+                                "{ok_count}/{} ok, errors=[{}]",
+                                results.len(),
+                                errors.join("; ")
+                            )
+                        };
                         let app = self
                             .latest_action_ctx
                             .target_app
                             .as_deref()
                             .unwrap_or("unknown");
                         prefix.append_completed_step(app, &summary, settled_in_ms);
-                        prefix.reset_effort();
+                        if errors.is_empty() {
+                            prefix.reset_effort();
+                        } else {
+                            prefix.escalate_effort();
+                        }
                     }
                     if !self.paused && !self.goal_completed {
                         self.execute_streaming_turn().await?;

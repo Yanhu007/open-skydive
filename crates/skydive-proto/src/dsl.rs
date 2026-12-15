@@ -548,6 +548,13 @@ fn parse_text(rest: &str) -> Result<CommandBody, DslParseError> {
     Ok(CommandBody::Text { content })
 }
 
+fn strip_angle_brackets(token: &str) -> &str {
+    token
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(token)
+}
+
 fn parse_press(rest: &str) -> Result<CommandBody, DslParseError> {
     let tokens: Vec<&str> = rest.split_whitespace().collect();
     if tokens.len() != 1 {
@@ -557,7 +564,7 @@ fn parse_press(rest: &str) -> Result<CommandBody, DslParseError> {
         });
     }
     Ok(CommandBody::Press {
-        key: tokens[0].to_owned(),
+        key: strip_angle_brackets(tokens[0]).to_owned(),
     })
 }
 
@@ -569,8 +576,10 @@ fn parse_hotkey(rest: &str) -> Result<CommandBody, DslParseError> {
             detail: "expected `<Mod+Key>`".to_owned(),
         });
     }
-    let keys: Vec<String> = tokens[0]
+    let chord = strip_angle_brackets(tokens[0]);
+    let keys: Vec<String> = chord
         .split('+')
+        .map(|part| strip_angle_brackets(part.trim()))
         .filter(|part| !part.is_empty())
         .map(ToOwned::to_owned)
         .collect();
@@ -592,7 +601,7 @@ fn parse_hold(rest: &str) -> Result<CommandBody, DslParseError> {
         });
     }
     Ok(CommandBody::Hold {
-        target: tokens[0].to_owned(),
+        target: strip_angle_brackets(tokens[0]).to_owned(),
     })
 }
 

@@ -23,11 +23,12 @@ Emit ONE atomic command per line using normalized [0, 1000] display coordinates:
 - drag <x1>,<y1> <x2>,<y2>\n\
 - scroll <dy>[,<dx>]\n\
 - text \"<string>\"\n\
-- press <Key> | hotkey <Mod+Key> | hold <Target> | release | sleep <ms>\n\
+- press Return | hotkey win+r | hold Shift | release | sleep 300\n\
 - inspect | confirm \"<reason>\" | done \"<summary>\"\n\
 - label \"<title>\" [@<x>,<y>] | box <x1>,<y1> <x2>,<y2> [color=#hex] | circle <cx>,<cy> <r> [color=#hex]\n\
 - line <x1>,<y1> <x2>,<y2> | arrow <x1>,<y1> <x2>,<y2> | platter <x>,<y> \"<md>\" | clear\n\
-Do not wrap output in markdown fences or prose. Emit `label` first when helpful, then minimal atomic steps.";
+Do not wrap output in markdown fences or prose. Emit `label` first when helpful, then minimal atomic steps.\n\
+CRITICAL: NEVER emit `done` in the same turn as actions that launch an app or mutate state. Wait for the next desktop screenshot observation to visually verify the result before emitting `done`.";
 
 /// Three-image temporal vision bundle attached ONLY to the active tail observation turn.
 #[derive(Debug, Clone)]

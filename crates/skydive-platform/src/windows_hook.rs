@@ -139,6 +139,12 @@ fn run_hook_loop(ready_tx: &std::sync::mpsc::Sender<Result<u32, String>>) {
     }
 }
 
+/// Win32 `LLMHF_INJECTED` flag on `MSLLHOOKSTRUCT.flags` indicating a software-injected pointer event.
+const LLMHF_INJECTED: u32 = 0x0000_0001;
+
+/// Win32 `LLKHF_INJECTED` flag on `KBDLLHOOKSTRUCT.flags` indicating a software-injected key event.
+const LLKHF_INJECTED: u32 = 0x0000_0010;
+
 unsafe extern "system" fn low_level_mouse_proc(
     code: i32,
     wparam: WPARAM,
@@ -147,9 +153,11 @@ unsafe extern "system" fn low_level_mouse_proc(
     if code >= 0 && lparam != 0 {
         // SAFETY: Win32 guarantees `lparam` points to `MSLLHOOKSTRUCT` when `code >= 0`.
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
-        dispatch_raw_event(RawInputEvent::Pointer {
-            source_tag: info.dwExtraInfo as u64,
-        });
+        if (info.flags & LLMHF_INJECTED) == 0 {
+            dispatch_raw_event(RawInputEvent::Pointer {
+                source_tag: info.dwExtraInfo as u64,
+            });
+        }
     }
     // SAFETY: Always chain to the next hook in the OS hook chain.
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
@@ -165,11 +173,13 @@ unsafe extern "system" fn low_level_keyboard_proc(
         if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
             // SAFETY: Win32 guarantees `lparam` points to `KBDLLHOOKSTRUCT` when `code >= 0`.
             let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-            let is_escape = info.vkCode == u32::from(VK_ESCAPE);
-            dispatch_raw_event(RawInputEvent::KeyDown {
-                source_tag: info.dwExtraInfo as u64,
-                is_escape,
-            });
+            if (info.flags & LLKHF_INJECTED) == 0 {
+                let is_escape = info.vkCode == u32::from(VK_ESCAPE);
+                dispatch_raw_event(RawInputEvent::KeyDown {
+                    source_tag: info.dwExtraInfo as u64,
+                    is_escape,
+                });
+            }
         }
     }
     // SAFETY: Always chain to the next hook in the OS hook chain.

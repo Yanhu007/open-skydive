@@ -51,6 +51,8 @@ pub struct ExecutorOutcome {
     pub final_frame_webp: Option<Bytes>,
     /// Overlay annotation commands emitted during the run.
     pub overlay_commands: Vec<CommandBody>,
+    /// Chronological execution trace (`"<dsl> -> ok"` or `"<dsl> -> ERR: ..."`).
+    pub trace: Vec<String>,
 }
 
 /// Runtime tuning parameters for [`ClientExecutor`].
@@ -183,6 +185,7 @@ impl ClientExecutor {
                 started,
                 latest_webp,
                 Vec::new(),
+                Vec::new(),
             );
         }
 
@@ -192,6 +195,7 @@ impl ClientExecutor {
         let mut current_batch_seq: u64 = 0;
         let mut nacked_current_batch = false;
         let mut overlay_commands = Vec::new();
+        let mut trace = Vec::new();
 
         while let Some(event) = transport.recv_event().await {
             match event {
@@ -214,6 +218,7 @@ impl ClientExecutor {
                                 started,
                                 latest_webp,
                                 overlay_commands,
+                                trace,
                             );
                         }
 
@@ -235,12 +240,14 @@ impl ClientExecutor {
                                     started,
                                     latest_webp,
                                     overlay_commands,
+                                    trace,
                                 );
                             }
                             break;
                         }
 
                         let exec_start = Instant::now();
+                        let dsl_line = skydive_proto::format_dsl_line(&cmd);
                         let res = self
                             .execute_single_command(&upd.id, &cmd, transport, &mut overlay_commands)
                             .await;
@@ -248,26 +255,32 @@ impl ClientExecutor {
                             u32::try_from(exec_start.elapsed().as_millis()).unwrap_or(u32::MAX);
                         total_steps += 1;
                         match res {
-                            Ok(snapped_point) => batch_results.push(CommandExecutionResult {
-                                command_id: upd.id,
-                                ok: true,
-                                snapped_point,
-                                error: None,
-                                timing: CommandTiming {
-                                    queued_ms: 0,
-                                    exec_ms,
-                                },
-                            }),
-                            Err(err) => batch_results.push(CommandExecutionResult {
-                                command_id: upd.id,
-                                ok: false,
-                                snapped_point: None,
-                                error: Some(err.to_string()),
-                                timing: CommandTiming {
-                                    queued_ms: 0,
-                                    exec_ms,
-                                },
-                            }),
+                            Ok(snapped_point) => {
+                                trace.push(format!("{dsl_line} -> ok ({exec_ms}ms)"));
+                                batch_results.push(CommandExecutionResult {
+                                    command_id: upd.id,
+                                    ok: true,
+                                    snapped_point,
+                                    error: None,
+                                    timing: CommandTiming {
+                                        queued_ms: 0,
+                                        exec_ms,
+                                    },
+                                });
+                            }
+                            Err(err) => {
+                                trace.push(format!("{dsl_line} -> ERR: {err}"));
+                                batch_results.push(CommandExecutionResult {
+                                    command_id: upd.id,
+                                    ok: false,
+                                    snapped_point: None,
+                                    error: Some(err.to_string()),
+                                    timing: CommandTiming {
+                                        queued_ms: 0,
+                                        exec_ms,
+                                    },
+                                });
+                            }
                         }
                     }
                 }
@@ -287,6 +300,7 @@ impl ClientExecutor {
                             started,
                             latest_webp,
                             overlay_commands,
+                            trace,
                         );
                     }
                     SafetyOutcome::Blocked => {
@@ -297,6 +311,7 @@ impl ClientExecutor {
                             started,
                             latest_webp,
                             overlay_commands,
+                            trace,
                         );
                     }
                     SafetyOutcome::Allowed | SafetyOutcome::Cancelled => {}
@@ -312,6 +327,7 @@ impl ClientExecutor {
                             started,
                             latest_webp,
                             overlay_commands,
+                            trace,
                         );
                     }
                     if nacked_current_batch {
@@ -328,6 +344,7 @@ impl ClientExecutor {
                             started,
                             latest_webp,
                             overlay_commands,
+                            trace,
                         );
                     }
                     let (settled_ms, webp) = self.wait_for_settlement(transport).await;
@@ -367,6 +384,7 @@ impl ClientExecutor {
                         started,
                         latest_webp,
                         overlay_commands,
+                        trace,
                     );
                 }
                 ServerEvent::SessionClosed { message, .. } => {
@@ -378,6 +396,7 @@ impl ClientExecutor {
                         started,
                         latest_webp,
                         overlay_commands,
+                        trace,
                     );
                 }
                 _ => {}
@@ -392,6 +411,7 @@ impl ClientExecutor {
             started,
             latest_webp,
             overlay_commands,
+            trace,
         )
     }
 
@@ -596,7 +616,7 @@ impl ClientExecutor {
         (elapsed_ms, latest_webp)
     }
 
-    #[allow(clippy::unused_self)]
+    #[allow(clippy::unused_self, clippy::too_many_arguments)]
     fn finish_outcome(
         &self,
         status: ExecutorStatus,
@@ -605,6 +625,7 @@ impl ClientExecutor {
         started: Instant,
         final_frame_webp: Option<Bytes>,
         overlay_commands: Vec<CommandBody>,
+        trace: Vec<String>,
     ) -> ExecutorOutcome {
         ExecutorOutcome {
             status,
@@ -613,6 +634,7 @@ impl ClientExecutor {
             duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             final_frame_webp,
             overlay_commands,
+            trace,
         }
     }
 }

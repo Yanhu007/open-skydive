@@ -14,9 +14,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VK_BACK, VK_CONTROL,
-    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
-    VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VK_ADD, VK_BACK, VK_CONTROL,
+    VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4,
+    VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_F12, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU,
+    VK_MULTIPLY, VK_NEXT, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetSystemMetrics, GetWindowLongPtrW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
@@ -183,13 +185,20 @@ impl InputInjector for Win32InputInjector {
     }
 
     fn press_key(&self, key: &str) -> Result<(), PlatformError> {
-        let vk = map_key_name_to_vk(key)
-            .ok_or_else(|| PlatformError::InputInjection(format!("unmapped key `{key}`")))?;
-        let extra = self.tag.as_usize();
-        Self::dispatch(&[
-            make_vk_input(vk, false, extra),
-            make_vk_input(vk, true, extra),
-        ])
+        if let Some(vk) = map_key_name_to_vk(key) {
+            let extra = self.tag.as_usize();
+            return Self::dispatch(&[
+                make_vk_input(vk, false, extra),
+                make_vk_input(vk, true, extra),
+            ]);
+        }
+        // Fallback: single printable Unicode character (e.g. `*`, `+`, `=`) via KEYEVENTF_UNICODE.
+        if key.chars().count() == 1 {
+            return self.inject_unicode_text(key);
+        }
+        Err(PlatformError::InputInjection(format!(
+            "unmapped key `{key}`"
+        )))
     }
 
     fn hotkey(&self, keys: &[String]) -> Result<(), PlatformError> {
@@ -314,6 +323,29 @@ fn map_key_name_to_vk(key: &str) -> Option<u16> {
         "shift" => Some(VK_SHIFT),
         "ctrl" | "control" | "cmdorctrl" => Some(VK_CONTROL),
         "alt" | "option" => Some(VK_MENU),
+        "win" | "lwin" | "windows" | "super" | "meta" | "cmd" | "command" => Some(VK_LWIN),
+        "rwin" => Some(VK_RWIN),
+        "f1" => Some(VK_F1),
+        "f2" => Some(VK_F2),
+        "f3" => Some(VK_F3),
+        "f4" => Some(VK_F4),
+        "f5" => Some(VK_F5),
+        "f6" => Some(VK_F6),
+        "f7" => Some(VK_F7),
+        "f8" => Some(VK_F8),
+        "f9" => Some(VK_F9),
+        "f10" => Some(VK_F10),
+        "f11" => Some(VK_F11),
+        "f12" => Some(VK_F12),
+        "*" | "multiply" => Some(VK_MULTIPLY),
+        "+" | "add" => Some(VK_ADD),
+        "-" | "subtract" => Some(VK_SUBTRACT),
+        "/" | "divide" => Some(VK_DIVIDE),
+        "=" | "equal" => Some(VK_OEM_PLUS),
+        "." | "period" => Some(VK_OEM_PERIOD),
+        "," | "comma" => Some(VK_OEM_COMMA),
+        "minus" => Some(VK_OEM_MINUS),
+        "decimal" => Some(VK_DECIMAL),
         single if single.len() == 1 => {
             let b = single.as_bytes()[0];
             if b.is_ascii_alphanumeric() {

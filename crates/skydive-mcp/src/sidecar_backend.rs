@@ -245,6 +245,7 @@ impl McpBackend for SidecarMcpBackend {
                 "summary": outcome.summary,
                 "steps_executed": outcome.steps_executed,
                 "duration_ms": outcome.duration_ms,
+                "trace": outcome.trace,
                 "verification_webp_base64": outcome
                     .final_frame_webp
                     .map(|b| BASE64_STANDARD.encode(&b)),
