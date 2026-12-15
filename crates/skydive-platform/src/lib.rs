@@ -4,6 +4,7 @@
 
 pub mod capture;
 pub mod coordinates;
+pub mod executor;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod magic_tag;
@@ -23,6 +24,7 @@ pub use capture::{
     downscale_rgba_if_needed, encode_rgba_to_webp,
 };
 pub use coordinates::{CoordinateMapper, DisplayInfo, VirtualDesktopBounds, magnetic_snap_logical};
+pub use executor::{ClientExecutor, ExecutorConfig, ExecutorOutcome, ExecutorStatus};
 pub use magic_tag::{
     BASE_MAGIC_TAG, DOUBLE_ESC_WINDOW, RawInputEvent, SyntheticEventTag, YieldAction, YieldDetector,
 };

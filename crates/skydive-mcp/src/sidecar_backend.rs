@@ -165,8 +165,20 @@ impl SidecarMcpBackend {
                 "steps_executed": commands_emitted,
                 "ttfa_ms": ttfa_ms,
                 "summary": summary,
+                "verification_webp_base64": self.capture_verification_webp_base64(),
             })
         })
+    }
+
+    fn capture_verification_webp_base64(&self) -> Option<String> {
+        let cap = self.capture.as_ref()?;
+        let raw = cap.capture_display(0).ok()?;
+        let mut det = self
+            .settlement
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (payload, _) = build_screen_frame_payload(&raw, &mut det, 1440).ok()?;
+        Some(BASE64_STANDARD.encode(&payload.webp_bytes))
     }
 }
 

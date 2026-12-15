@@ -62,6 +62,7 @@ pub struct SessionActor {
     frame_seq: u64,
     submission_seq: u64,
     paused: bool,
+    goal_completed: bool,
 }
 
 impl SessionActor {
@@ -85,6 +86,7 @@ impl SessionActor {
             frame_seq: 0,
             submission_seq: 0,
             paused: false,
+            goal_completed: false,
         }
     }
 
@@ -138,6 +140,7 @@ impl SessionActor {
                                 .await?;
                         }
                     } else {
+                        self.goal_completed = false;
                         self.prefix = Some(ConversationPrefix::new(
                             self.config.model.clone(),
                             &text,
@@ -163,6 +166,9 @@ impl SessionActor {
                             .unwrap_or("unknown");
                         prefix.append_completed_step(app, &summary, settled_in_ms);
                         prefix.reset_effort();
+                    }
+                    if !self.paused && !self.goal_completed {
+                        self.execute_streaming_turn().await?;
                     }
                 }
                 ClientEvent::ComputerInputNack {
@@ -347,6 +353,9 @@ impl SessionActor {
     ) -> Result<(), TransportError> {
         self.command_seq += 1;
         let cmd_id = format!("cmd-{}", self.command_seq);
+        if matches!(cmd, CommandBody::Done { .. }) {
+            self.goal_completed = true;
+        }
         if let CommandBody::Label {
             ref title,
             at: None,

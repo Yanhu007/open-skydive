@@ -52,29 +52,29 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
 ### Stage 5 — Multi-Step Client Execution Loop (`ClientExecutor`)
 > Connect `capture -> SessionActor -> line-streamed execution -> speculative guards/yield -> adaptive settlement -> results -> next turn -> done`.
 
-- [ ] **5.1 Core Client Executor**
-  - [ ] Consume `ServerEvent::ComputerCommands` (`begin` / `delta` / `ready` / `cancelled`).
-  - [ ] Map normalized `[0, 1000]` / `LogicalPx` coordinates through `CoordinateMapper`.
-  - [ ] Apply `< 1 ms` AX/UIA magnetic click snapping (`element_at_point` + `magnetic_snap_logical`) prior to `click`.
-  - [ ] Execute all pointer/keyboard/control commands (`move`, `click`, `drag`, `scroll`, `text`, `press`, `hotkey`, `hold`, `release`, `sleep`).
-  - [ ] Respond to `CommandBody::Inspect` with `ClientEvent::ComputerInspectResult` + `2x` cursor crop.
-  - [ ] Flush a final verification frame and terminate cleanly upon `CommandBody::Done`.
-- [ ] **5.2 Guarded Speculative Micro-Batches & Fast `nack`**
-  - [ ] Check `(active_window_pid == expected_pid) && (dirty_ratio < 0.35) && (!modal_detected)` before each sub-step.
-  - [ ] Abort remaining queued commands immediately on invariant violation or human takeover and emit `ClientEvent::ComputerInputNack`.
-  - [ ] Guarantee `InputInjector::release_all()` on session stop, error, or double-`Esc`.
-- [ ] **5.3 Mid-Stream Interruption Watermark Resume**
-  - [ ] On unexpected upstream `/responses` SSE disconnect mid-batch, report exact executed command watermark via `ClientEvent::ComputerCommandResults` so the server resumes without duplicate clicks.
-- [ ] **5.4 Adaptive Visual Settlement Wait**
-  - [ ] Run `SettlementDetector::reset_wait()` after each batch (initial wait up to `120 ms`, settle after 2 consecutive frames with `<= 1` dirty tile, hard cap `1,500 ms`).
-  - [ ] Support early wakeup when an AX/UIA focus or value-change event fires.
-  - [ ] Emit `ClientEvent::ComputerCommandResults { batch_seq, settled_in_ms, results }` and push the next observation frame.
-- [ ] **5.5 Multi-Step `SidecarMcpBackend::run_task`**
-  - [ ] Drive the full multi-step loop until `done` / `needs_confirmation` / `paused_by_user` / `max_steps` and return 1 bounded final verification WebP image.
-- [ ] **5.6 End-to-End Executor Tests**
-  - [ ] Multi-step `move -> click -> text -> done` loop test.
-  - [ ] Mid-batch window change / modal transition triggering `nack -> inspect -> reasoning.effort` escalation.
-  - [ ] Physical yield pause and double-`Esc` forced `release_all` test.
+- [x] **5.1 Core Client Executor**
+  - [x] Consume `ServerEvent::ComputerCommands` (`begin` / `delta` / `ready` / `cancelled`).
+  - [x] Map normalized `[0, 1000]` / `LogicalPx` coordinates through `CoordinateMapper`.
+  - [x] Apply `< 1 ms` AX/UIA magnetic click snapping (`element_at_point` + `magnetic_snap_logical`) prior to `click`.
+  - [x] Execute all pointer/keyboard/control commands (`move`, `click`, `drag`, `scroll`, `text`, `press`, `hotkey`, `hold`, `release`, `sleep`).
+  - [x] Respond to `CommandBody::Inspect` with `ClientEvent::ComputerInspectResult` + `2x` cursor crop.
+  - [x] Flush a final verification frame and terminate cleanly upon `CommandBody::Done`.
+- [x] **5.2 Guarded Speculative Micro-Batches & Fast `nack`**
+  - [x] Check `(active_window_pid == expected_pid) && (dirty_ratio < 0.35) && (!modal_detected)` before each sub-step.
+  - [x] Abort remaining queued commands immediately on invariant violation or human takeover and emit `ClientEvent::ComputerInputNack`.
+  - [x] Guarantee `InputInjector::release_all()` on session stop, error, or double-`Esc`.
+- [x] **5.3 Mid-Stream Interruption Watermark Resume**
+  - [x] On unexpected upstream `/responses` SSE disconnect mid-batch, report exact executed command watermark via `ClientEvent::ComputerCommandResults` so the server resumes without duplicate clicks.
+- [x] **5.4 Adaptive Visual Settlement Wait**
+  - [x] Run `SettlementDetector::reset_wait()` after each batch (initial wait up to `120 ms`, settle after 2 consecutive frames with `<= 1` dirty tile, hard cap `1,500 ms`).
+  - [x] Support early wakeup when an AX/UIA focus or value-change event fires.
+  - [x] Emit `ClientEvent::ComputerCommandResults { batch_seq, settled_in_ms, results }` and push the next observation frame.
+- [x] **5.5 Multi-Step `SidecarMcpBackend::run_task`**
+  - [x] Drive the full multi-step loop until `done` / `needs_confirmation` / `paused_by_user` / `max_steps` and return 1 bounded final verification WebP image.
+- [x] **5.6 End-to-End Executor Tests**
+  - [x] Multi-step `move -> click -> text -> done` loop test.
+  - [x] Mid-batch window change / modal transition triggering `nack -> inspect -> reasoning.effort` escalation.
+  - [x] Physical yield pause and double-`Esc` forced `release_all` test.
 
 ### Stage 6 — Windows High-Performance Perception (`WGC + D3D11` & `IUIAutomation`)
 > Reduce capture acquisition to `0–4 ms` and unlock semantic hit-testing across modern Chromium/Electron/Office apps.

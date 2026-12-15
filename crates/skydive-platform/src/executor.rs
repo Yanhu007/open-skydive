@@ -1,0 +1,610 @@
+//! Multi-step client execution loop connecting `SkyLink v1` streamed commands to
+//! `CoordinateMapper`, `< 1 ms` magnetic click snap, `InputInjector`, speculative `nack` guards,
+//! mid-stream watermark resume, and adaptive `16x16` visual settlement.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use skydive_proto::{
+    ClientEvent, CommandBody, CommandExecutionResult, CommandTiming, CommandUpdateOp, CoordMode,
+    ExecutionMode, NackReason, Point, SafetyOutcome, ServerEvent,
+};
+use skydive_transport::ClientTransport;
+use tokio::sync::Notify;
+
+use crate::capture::{build_cursor_crop_payload, build_screen_frame_payload};
+use crate::coordinates::{CoordinateMapper, magnetic_snap_logical};
+use crate::settlement::SettlementDetector;
+use crate::traits::{AccessibilityProvider, InputInjector, PlatformError, ScreenCaptureProvider};
+
+/// Terminal status returned by [`ClientExecutor::run_goal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutorStatus {
+    /// Model emitted `done "<summary>"` and final verification frame was captured.
+    Completed,
+    /// Guardian paused execution pending user/host confirmation.
+    NeedsConfirmation,
+    /// Action was hard-blocked by Guardian policy.
+    Blocked,
+    /// Untagged physical input or double-`Esc` paused/aborted the session.
+    PausedByUser,
+    /// Reached `max_steps` without receiving `done`.
+    MaxStepsReached,
+    /// Transport closed or upstream error terminated the session.
+    Failed,
+}
+
+/// Summary returned after [`ClientExecutor::run_goal`] finishes.
+#[derive(Debug, Clone)]
+pub struct ExecutorOutcome {
+    /// Terminal status.
+    pub status: ExecutorStatus,
+    /// Human-readable completion summary or failure/confirmation explanation.
+    pub summary: String,
+    /// Total atomic commands executed across all turns.
+    pub steps_executed: usize,
+    /// Total wall-clock duration in milliseconds.
+    pub duration_ms: u64,
+    /// Latest captured verification frame (WebP bytes), if a capture provider is attached.
+    pub final_frame_webp: Option<Bytes>,
+    /// Overlay annotation commands emitted during the run.
+    pub overlay_commands: Vec<CommandBody>,
+}
+
+/// Runtime tuning parameters for [`ClientExecutor`].
+#[derive(Debug, Clone)]
+pub struct ExecutorConfig {
+    /// Active display ID for coordinate mapping and screen capture.
+    pub display_id: u16,
+    /// Coordinate space emitted by the model.
+    pub coord_mode: CoordMode,
+    /// Magnetic snap radius in logical pixels (default `4.0`).
+    pub snap_radius_px: f32,
+    /// Maximum initial settlement wait before polling frames (default `120 ms`).
+    pub initial_settle_wait_ms: u64,
+    /// Polling interval during adaptive settlement (default `33 ms` = 30 fps).
+    pub settle_poll_interval_ms: u64,
+    /// Hard settlement wait cap (default `1500 ms`).
+    pub max_settle_wait_ms: u64,
+    /// Optional expected frontmost application name for speculative batch guard.
+    pub expected_app: Option<String>,
+    /// Maximum frame width sent to upstream model.
+    pub max_frame_width: u32,
+}
+
+impl Default for ExecutorConfig {
+    fn default() -> Self {
+        Self {
+            display_id: 0,
+            coord_mode: CoordMode::Normalized1000,
+            snap_radius_px: 4.0,
+            initial_settle_wait_ms: 120,
+            settle_poll_interval_ms: 33,
+            max_settle_wait_ms: 1_500,
+            expected_app: None,
+            max_frame_width: 1440,
+        }
+    }
+}
+
+/// Multi-step client execution engine for `open-skydive`.
+pub struct ClientExecutor {
+    config: ExecutorConfig,
+    mapper: CoordinateMapper,
+    injector: Arc<dyn InputInjector>,
+    accessibility: Option<Arc<dyn AccessibilityProvider>>,
+    capture: Option<Arc<dyn ScreenCaptureProvider>>,
+    settlement: SettlementDetector,
+    human_interrupted: Arc<AtomicBool>,
+    ax_wakeup: Arc<Notify>,
+    last_cursor_logical: (f32, f32),
+}
+
+impl std::fmt::Debug for ClientExecutor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientExecutor")
+            .field("config", &self.config)
+            .field("has_accessibility", &self.accessibility.is_some())
+            .field("has_capture", &self.capture.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ClientExecutor {
+    /// Creates a new [`ClientExecutor`].
+    pub fn new(
+        config: ExecutorConfig,
+        mapper: CoordinateMapper,
+        injector: Arc<dyn InputInjector>,
+        accessibility: Option<Arc<dyn AccessibilityProvider>>,
+        capture: Option<Arc<dyn ScreenCaptureProvider>>,
+    ) -> Self {
+        Self {
+            config,
+            mapper,
+            injector,
+            accessibility,
+            capture,
+            settlement: SettlementDetector::default(),
+            human_interrupted: Arc::new(AtomicBool::new(false)),
+            ax_wakeup: Arc::new(Notify::new()),
+            last_cursor_logical: (0.0, 0.0),
+        }
+    }
+
+    /// Returns a shared flag that `PhysicalInputMonitor` sets on `< 5 ms` human yield / double-`Esc`.
+    pub fn human_interrupt_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.human_interrupted)
+    }
+
+    /// Returns a notifier that AX/UIA focus or value-change listeners can signal to wake
+    /// adaptive visual settlement early.
+    pub fn ax_wakeup_handle(&self) -> Arc<Notify> {
+        Arc::clone(&self.ax_wakeup)
+    }
+
+    /// Runs a multi-step goal loop over `transport` until `done`, safety gate, human yield,
+    /// or `max_steps` is reached.
+    #[allow(clippy::too_many_lines)]
+    pub async fn run_goal(
+        &mut self,
+        transport: &mut ClientTransport,
+        goal: &str,
+        mode: ExecutionMode,
+        max_steps: u32,
+    ) -> ExecutorOutcome {
+        let started = Instant::now();
+
+        let mut latest_webp = self.capture_and_push_frame(transport);
+        if let Err(err) = transport
+            .send_event(ClientEvent::InputTextAppend {
+                client_event_id: "exec-ev-1".to_owned(),
+                submission_id: "exec-sub-1".to_owned(),
+                text: goal.to_owned(),
+                mode,
+                steer: false,
+            })
+            .await
+        {
+            return self.finish_outcome(
+                ExecutorStatus::Failed,
+                err.to_string(),
+                0,
+                started,
+                latest_webp,
+                Vec::new(),
+            );
+        }
+
+        let mut total_steps = 0usize;
+        let mut turns = 0u32;
+        let mut batch_results: Vec<CommandExecutionResult> = Vec::new();
+        let mut current_batch_seq: u64 = 0;
+        let mut nacked_current_batch = false;
+        let mut overlay_commands = Vec::new();
+
+        while let Some(event) = transport.recv_event().await {
+            match event {
+                ServerEvent::ComputerCommands { batch_seq, updates } => {
+                    current_batch_seq = batch_seq;
+                    for upd in updates {
+                        if upd.op != CommandUpdateOp::Ready {
+                            continue;
+                        }
+                        let Some(cmd) = upd.command else {
+                            continue;
+                        };
+                        if let CommandBody::Done { summary } = cmd {
+                            latest_webp = self.capture_and_push_frame(transport);
+                            let _ = self.injector.release_all();
+                            return self.finish_outcome(
+                                ExecutorStatus::Completed,
+                                summary,
+                                total_steps,
+                                started,
+                                latest_webp,
+                                overlay_commands,
+                            );
+                        }
+
+                        if let Some(nack_reason) = self.check_speculative_guards() {
+                            nacked_current_batch = true;
+                            let _ = self.injector.release_all();
+                            let _ = transport
+                                .send_event(ClientEvent::ComputerInputNack {
+                                    batch_seq,
+                                    aborted_from_command_id: upd.id.clone(),
+                                    reason: nack_reason,
+                                })
+                                .await;
+                            if nack_reason == NackReason::HumanTakeover {
+                                return self.finish_outcome(
+                                    ExecutorStatus::PausedByUser,
+                                    "Paused due to physical human input.".to_owned(),
+                                    total_steps,
+                                    started,
+                                    latest_webp,
+                                    overlay_commands,
+                                );
+                            }
+                            break;
+                        }
+
+                        let exec_start = Instant::now();
+                        let res = self
+                            .execute_single_command(&upd.id, &cmd, transport, &mut overlay_commands)
+                            .await;
+                        let exec_ms =
+                            u32::try_from(exec_start.elapsed().as_millis()).unwrap_or(u32::MAX);
+                        total_steps += 1;
+                        match res {
+                            Ok(snapped_point) => batch_results.push(CommandExecutionResult {
+                                command_id: upd.id,
+                                ok: true,
+                                snapped_point,
+                                error: None,
+                                timing: CommandTiming {
+                                    queued_ms: 0,
+                                    exec_ms,
+                                },
+                            }),
+                            Err(err) => batch_results.push(CommandExecutionResult {
+                                command_id: upd.id,
+                                ok: false,
+                                snapped_point: None,
+                                error: Some(err.to_string()),
+                                timing: CommandTiming {
+                                    queued_ms: 0,
+                                    exec_ms,
+                                },
+                            }),
+                        }
+                    }
+                }
+                ServerEvent::ComputerInspectStarted { id, .. } => {
+                    self.send_inspect_result(&id, transport).await;
+                }
+                ServerEvent::ComputerSafetyFinished {
+                    outcome,
+                    explanation,
+                    ..
+                } => match outcome {
+                    SafetyOutcome::ConfirmRequired => {
+                        return self.finish_outcome(
+                            ExecutorStatus::NeedsConfirmation,
+                            explanation,
+                            total_steps,
+                            started,
+                            latest_webp,
+                            overlay_commands,
+                        );
+                    }
+                    SafetyOutcome::Blocked => {
+                        return self.finish_outcome(
+                            ExecutorStatus::Blocked,
+                            explanation,
+                            total_steps,
+                            started,
+                            latest_webp,
+                            overlay_commands,
+                        );
+                    }
+                    SafetyOutcome::Allowed | SafetyOutcome::Cancelled => {}
+                },
+                ServerEvent::TelemetryFrame { .. } => {
+                    turns += 1;
+                    if turns >= max_steps {
+                        let _ = self.injector.release_all();
+                        return self.finish_outcome(
+                            ExecutorStatus::MaxStepsReached,
+                            format!("Reached max_steps ({max_steps}) without done."),
+                            total_steps,
+                            started,
+                            latest_webp,
+                            overlay_commands,
+                        );
+                    }
+                    if nacked_current_batch {
+                        batch_results.clear();
+                        nacked_current_batch = false;
+                        continue;
+                    }
+                    if batch_results.is_empty() {
+                        let _ = self.injector.release_all();
+                        return self.finish_outcome(
+                            ExecutorStatus::Completed,
+                            "No further actions emitted by model.".to_owned(),
+                            total_steps,
+                            started,
+                            latest_webp,
+                            overlay_commands,
+                        );
+                    }
+                    let (settled_ms, webp) = self.wait_for_settlement(transport).await;
+                    if webp.is_some() {
+                        latest_webp = webp;
+                    }
+                    let results = std::mem::take(&mut batch_results);
+                    if transport
+                        .send_event(ClientEvent::ComputerCommandResults {
+                            batch_seq: current_batch_seq,
+                            settled_in_ms: settled_ms,
+                            results,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                ServerEvent::Error { message, .. } => {
+                    // Mid-stream interruption watermark resume: report any executed commands before failing.
+                    if !batch_results.is_empty() {
+                        let results = std::mem::take(&mut batch_results);
+                        let _ = transport
+                            .send_event(ClientEvent::ComputerCommandResults {
+                                batch_seq: current_batch_seq,
+                                settled_in_ms: 0,
+                                results,
+                            })
+                            .await;
+                    }
+                    let _ = self.injector.release_all();
+                    return self.finish_outcome(
+                        ExecutorStatus::Failed,
+                        message,
+                        total_steps,
+                        started,
+                        latest_webp,
+                        overlay_commands,
+                    );
+                }
+                ServerEvent::SessionClosed { message, .. } => {
+                    let _ = self.injector.release_all();
+                    return self.finish_outcome(
+                        ExecutorStatus::PausedByUser,
+                        message,
+                        total_steps,
+                        started,
+                        latest_webp,
+                        overlay_commands,
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        let _ = self.injector.release_all();
+        self.finish_outcome(
+            ExecutorStatus::Failed,
+            "transport closed before completion".to_owned(),
+            total_steps,
+            started,
+            latest_webp,
+            overlay_commands,
+        )
+    }
+
+    fn check_speculative_guards(&self) -> Option<NackReason> {
+        if self.human_interrupted.load(Ordering::Acquire) {
+            return Some(NackReason::HumanTakeover);
+        }
+        if let (Some(expected), Some(a11y)) = (&self.config.expected_app, &self.accessibility)
+            && let Ok(snap) = a11y.inspect_frontmost()
+            && !snap.frontmost_app.is_empty()
+            && !snap.frontmost_app.eq_ignore_ascii_case(expected)
+        {
+            return Some(NackReason::WindowChanged);
+        }
+        None
+    }
+
+    async fn execute_single_command(
+        &mut self,
+        cmd_id: &str,
+        cmd: &CommandBody,
+        transport: &ClientTransport,
+        overlay_commands: &mut Vec<CommandBody>,
+    ) -> Result<Option<Point>, PlatformError> {
+        match cmd {
+            CommandBody::Move { point } => {
+                let (gx, gy) = self.map_point(*point)?;
+                self.last_cursor_logical = (gx, gy);
+                self.injector.move_cursor(gx, gy)?;
+                Ok(None)
+            }
+            CommandBody::Click { button, point } => {
+                let target_logical = match point {
+                    Some(pt) => {
+                        let (gx, gy) = self.map_point(*pt)?;
+                        self.last_cursor_logical = (gx, gy);
+                        Some((gx, gy))
+                    }
+                    None => None,
+                };
+
+                let mut snapped_out = None;
+                let final_logical = if let Some((gx, gy)) = target_logical {
+                    if let Some(a11y) = &self.accessibility
+                        && let Ok(Some(node)) = a11y.element_at_point(gx, gy)
+                        && let Some((sx, sy)) =
+                            magnetic_snap_logical(gx, gy, &node, self.config.snap_radius_px)
+                    {
+                        snapped_out =
+                            self.mapper
+                                .from_global_logical(self.config.display_id, sx, sy);
+                        self.last_cursor_logical = (sx, sy);
+                        Some((sx, sy))
+                    } else {
+                        Some((gx, gy))
+                    }
+                } else {
+                    None
+                };
+
+                self.injector.click(*button, final_logical)?;
+                Ok(snapped_out)
+            }
+            CommandBody::Drag { from, to } => {
+                let (fx, fy) = self.map_point(*from)?;
+                let (tx, ty) = self.map_point(*to)?;
+                self.injector.move_cursor(fx, fy)?;
+                self.injector.move_cursor(tx, ty)?;
+                self.last_cursor_logical = (tx, ty);
+                Ok(None)
+            }
+            CommandBody::Scroll { dy, dx } => {
+                self.injector.scroll(*dy, *dx)?;
+                Ok(None)
+            }
+            CommandBody::Text { content } => {
+                self.injector.inject_unicode_text(content)?;
+                Ok(None)
+            }
+            CommandBody::Press { key } => {
+                self.injector.press_key(key)?;
+                Ok(None)
+            }
+            CommandBody::Hotkey { keys } => {
+                self.injector.hotkey(keys)?;
+                Ok(None)
+            }
+            CommandBody::Hold { .. } | CommandBody::Confirm { .. } | CommandBody::Done { .. } => {
+                Ok(None)
+            }
+            CommandBody::Release => {
+                self.injector.release_all()?;
+                Ok(None)
+            }
+            CommandBody::Sleep { ms } => {
+                tokio::time::sleep(Duration::from_millis(u64::from(*ms))).await;
+                Ok(None)
+            }
+            CommandBody::Inspect => {
+                self.send_inspect_result(cmd_id, transport).await;
+                Ok(None)
+            }
+            CommandBody::Label { .. }
+            | CommandBody::Box { .. }
+            | CommandBody::Circle { .. }
+            | CommandBody::Line { .. }
+            | CommandBody::Arrow { .. }
+            | CommandBody::Platter { .. }
+            | CommandBody::Ink { .. }
+            | CommandBody::Clear => {
+                overlay_commands.push(cmd.clone());
+                Ok(None)
+            }
+        }
+    }
+
+    fn map_point(&self, point: Point) -> Result<(f32, f32), PlatformError> {
+        self.mapper
+            .to_global_logical(self.config.display_id, point, self.config.coord_mode)
+            .ok_or_else(|| {
+                PlatformError::InputInjection("no display in CoordinateMapper".to_owned())
+            })
+    }
+
+    fn capture_and_push_frame(&mut self, transport: &ClientTransport) -> Option<Bytes> {
+        let cap = self.capture.as_ref()?;
+        let raw = cap.capture_display(self.config.display_id).ok()?;
+        let (payload, _) =
+            build_screen_frame_payload(&raw, &mut self.settlement, self.config.max_frame_width)
+                .ok()?;
+        let webp = payload.webp_bytes.clone();
+        transport.push_screen_frame(payload);
+        Some(webp)
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    async fn send_inspect_result(&self, id: &str, transport: &ClientTransport) {
+        if let Some(cap) = &self.capture
+            && let Ok(raw) = cap.capture_display(self.config.display_id)
+        {
+            let cx = self.last_cursor_logical.0.max(0.0) as u32;
+            let cy = self.last_cursor_logical.1.max(0.0) as u32;
+            if let Ok(crop) = build_cursor_crop_payload(&raw, cx, cy, 256) {
+                transport.push_cursor_crop(crop);
+            }
+        }
+        let snap = self
+            .accessibility
+            .as_ref()
+            .and_then(|a11y| a11y.inspect_frontmost().ok())
+            .unwrap_or_default();
+        let _ = transport
+            .send_event(ClientEvent::ComputerInspectResult {
+                id: id.to_owned(),
+                frontmost_app: snap.frontmost_app,
+                window_bounds: snap.window_bounds,
+                focused_element: snap.focused_element,
+                interactive_nodes: snap.interactive_nodes,
+            })
+            .await;
+    }
+
+    async fn wait_for_settlement(&mut self, transport: &ClientTransport) -> (u32, Option<Bytes>) {
+        if self.capture.is_none() {
+            return (0, None);
+        }
+        self.settlement.reset_wait();
+        let started = Instant::now();
+
+        // Wait up to `initial_settle_wait_ms` unless an AX/UIA change event wakes us early.
+        if self.config.initial_settle_wait_ms > 0 {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(self.config.initial_settle_wait_ms),
+                self.ax_wakeup.notified(),
+            )
+            .await;
+        }
+
+        let mut latest_webp = None;
+        let max_dur = Duration::from_millis(self.config.max_settle_wait_ms);
+        let poll_dur = Duration::from_millis(self.config.settle_poll_interval_ms.max(1));
+
+        while started.elapsed() < max_dur {
+            if let Some(cap) = &self.capture
+                && let Ok(raw) = cap.capture_display(self.config.display_id)
+                && let Ok((payload, diff)) = build_screen_frame_payload(
+                    &raw,
+                    &mut self.settlement,
+                    self.config.max_frame_width,
+                )
+            {
+                latest_webp = Some(payload.webp_bytes.clone());
+                transport.push_screen_frame(payload);
+                if diff.settled {
+                    break;
+                }
+            }
+            tokio::time::sleep(poll_dur).await;
+        }
+
+        let elapsed_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+        (elapsed_ms, latest_webp)
+    }
+
+    #[allow(clippy::unused_self)]
+    fn finish_outcome(
+        &self,
+        status: ExecutorStatus,
+        summary: String,
+        steps_executed: usize,
+        started: Instant,
+        final_frame_webp: Option<Bytes>,
+        overlay_commands: Vec<CommandBody>,
+    ) -> ExecutorOutcome {
+        ExecutorOutcome {
+            status,
+            summary,
+            steps_executed,
+            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            final_frame_webp,
+            overlay_commands,
+        }
+    }
+}

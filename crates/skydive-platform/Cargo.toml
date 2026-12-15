@@ -10,7 +10,9 @@ publish.workspace = true
 bytes.workspace = true
 image.workspace = true
 skydive-proto.workspace = true
+skydive-transport.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]

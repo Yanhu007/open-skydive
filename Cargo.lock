@@ -1268,7 +1268,9 @@ dependencies = [
  "bytes",
  "image",
  "skydive-proto",
+ "skydive-transport",
  "thiserror",
+ "tokio",
  "tracing",
  "windows-sys 0.61.2",
 ]

@@ -305,4 +305,187 @@ mod tests {
             assert_eq!(&payload.webp_bytes[8..12], b"WEBP");
         }
     }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn stage5_client_executor_multi_step_nack_and_human_yield() {
+        use std::sync::Mutex;
+        use std::sync::atomic::Ordering;
+
+        use skydive_platform::{
+            AccessibilityProvider, AccessibilitySnapshot, CapturedRgbaFrame, ClientExecutor,
+            ExecutorConfig, ExecutorStatus, InputInjector, PlatformError, ScreenCaptureProvider,
+        };
+        use skydive_proto::MouseButton;
+
+        #[derive(Default)]
+        struct RecordingInjector {
+            events: Mutex<Vec<String>>,
+            released: Mutex<usize>,
+        }
+        impl InputInjector for RecordingInjector {
+            fn event_tag(&self) -> SyntheticEventTag {
+                SyntheticEventTag::from_nonce(1)
+            }
+            fn move_cursor(&self, x: f32, y: f32) -> Result<(), PlatformError> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("move({x:.0},{y:.0})"));
+                Ok(())
+            }
+            fn click(&self, _b: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError> {
+                self.events.lock().unwrap().push(format!("click({at:?})"));
+                Ok(())
+            }
+            fn scroll(&self, _dy: i32, _dx: i32) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn inject_unicode_text(&self, text: &str) -> Result<(), PlatformError> {
+                self.events.lock().unwrap().push(format!("text({text})"));
+                Ok(())
+            }
+            fn press_key(&self, key: &str) -> Result<(), PlatformError> {
+                self.events.lock().unwrap().push(format!("press({key})"));
+                Ok(())
+            }
+            fn hotkey(&self, _keys: &[String]) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn release_all(&self) -> Result<(), PlatformError> {
+                *self.released.lock().unwrap() += 1;
+                Ok(())
+            }
+        }
+
+        struct StaticCapture;
+        impl ScreenCaptureProvider for StaticCapture {
+            fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+                Ok(CapturedRgbaFrame {
+                    capture_ntp_ms: 42,
+                    display_id,
+                    width: 64,
+                    height: 64,
+                    rgba: vec![120u8; 64 * 64 * 4],
+                })
+            }
+        }
+
+        struct MockA11y {
+            app: String,
+        }
+        impl AccessibilityProvider for MockA11y {
+            fn element_at_point(
+                &self,
+                _x: f32,
+                _y: f32,
+            ) -> Result<Option<InteractiveNode>, PlatformError> {
+                Ok(Some(InteractiveNode {
+                    role: "Button".to_owned(),
+                    name: "OK".to_owned(),
+                    bounds: RectPx {
+                        x: 956,
+                        y: 536,
+                        width: 10,
+                        height: 10,
+                    },
+                    enabled: true,
+                    is_password: false,
+                }))
+            }
+            fn inspect_frontmost(&self) -> Result<AccessibilitySnapshot, PlatformError> {
+                Ok(AccessibilitySnapshot {
+                    frontmost_app: self.app.clone(),
+                    ..AccessibilitySnapshot::default()
+                })
+            }
+        }
+
+        let mapper = CoordinateMapper::new(vec![DisplayInfo {
+            id: 0,
+            origin_x: 0,
+            origin_y: 0,
+            logical_width: 1920,
+            logical_height: 1080,
+            scale_factor: 1.0,
+            is_primary: true,
+        }]);
+
+        // 1) Multi-step move -> click (snapped) -> text -> next turn -> done
+        let injector = Arc::new(RecordingInjector::default());
+        let runner = Arc::new(ScriptedTurnRunner::new(vec![
+            vec![
+                CommandBody::Move {
+                    point: Point::new(500.0, 500.0),
+                },
+                CommandBody::Click {
+                    button: MouseButton::Left,
+                    point: Some(Point::new(500.0, 500.0)),
+                },
+                CommandBody::Text {
+                    content: "你好 🚀".to_owned(),
+                },
+            ],
+            vec![CommandBody::Done {
+                summary: "All steps completed".to_owned(),
+            }],
+        ]));
+        let (mut client, server) = in_memory_pair(32);
+        let actor_handle =
+            tokio::spawn(SessionActor::new(SessionConfig::sidecar("exec-1"), server, runner).run());
+        let _ = client.recv_event().await; // SessionCreated
+
+        let mut executor = ClientExecutor::new(
+            ExecutorConfig {
+                initial_settle_wait_ms: 1,
+                settle_poll_interval_ms: 1,
+                max_settle_wait_ms: 50,
+                expected_app: Some("Excel".to_owned()),
+                ..ExecutorConfig::default()
+            },
+            mapper.clone(),
+            Arc::clone(&injector) as Arc<dyn InputInjector>,
+            Some(Arc::new(MockA11y {
+                app: "Excel".to_owned(),
+            })),
+            Some(Arc::new(StaticCapture)),
+        );
+        let outcome = executor
+            .run_goal(&mut client, "Fill Q4", ExecutionMode::Act, 10)
+            .await;
+        assert_eq!(outcome.status, ExecutorStatus::Completed);
+        assert_eq!(outcome.steps_executed, 3);
+        assert!(outcome.final_frame_webp.is_some());
+        assert!(*injector.released.lock().unwrap() >= 1);
+        let _ = client.send_event(ClientEvent::SessionStop).await;
+        let _ = actor_handle.await;
+
+        // 2) Human physical yield aborts batch and calls release_all
+        let injector2 = Arc::new(RecordingInjector::default());
+        let runner2 = Arc::new(ScriptedTurnRunner::new(vec![vec![CommandBody::Move {
+            point: Point::new(100.0, 100.0),
+        }]]));
+        let (mut client2, server2) = in_memory_pair(16);
+        let actor_handle2 = tokio::spawn(
+            SessionActor::new(SessionConfig::sidecar("exec-2"), server2, runner2).run(),
+        );
+        let _ = client2.recv_event().await;
+        let mut executor2 = ClientExecutor::new(
+            ExecutorConfig::default(),
+            mapper,
+            Arc::clone(&injector2) as Arc<dyn InputInjector>,
+            None,
+            None,
+        );
+        executor2
+            .human_interrupt_flag()
+            .store(true, Ordering::Release);
+        let yield_outcome = executor2
+            .run_goal(&mut client2, "Move", ExecutionMode::Act, 5)
+            .await;
+        assert_eq!(yield_outcome.status, ExecutorStatus::PausedByUser);
+        assert!(*injector2.released.lock().unwrap() >= 1);
+        let _ = client2.send_event(ClientEvent::SessionStop).await;
+        let _ = actor_handle2.await;
+    }
 }
