@@ -51,4 +51,35 @@
     statusLabel.textContent = "Stopped";
     invoke("stop_session", {});
   });
+
+  const authBanner = document.getElementById("device-auth-banner");
+  const authCodeEl = document.getElementById("device-user-code");
+  const openAuthBtn = document.getElementById("open-auth-url-btn");
+  let currentAuthUri = "";
+
+  openAuthBtn.addEventListener("click", () => {
+    if (currentAuthUri) {
+      window.open(currentAuthUri, "_blank", "noopener,noreferrer");
+    }
+  });
+
+  window.__SKYDIVE_HUD__ = {
+    applyUiEvent(ev) {
+      if (!ev || !ev.kind) return;
+      if (ev.kind === "status_label") {
+        statusLabel.textContent = ev.title;
+      } else if (ev.kind === "human_yield") {
+        paused = !ev.aborted;
+        statusDot.classList.toggle("paused", true);
+        pauseBtn.textContent = ev.aborted ? "Pause" : "Resume";
+        statusLabel.textContent = ev.aborted
+          ? "Stopped (double-Esc)"
+          : "Paused — move finished to resume";
+      } else if (ev.kind === "device_code_prompt") {
+        currentAuthUri = ev.verification_uri || "";
+        authCodeEl.textContent = ev.user_code || "";
+        authBanner.classList.remove("hidden");
+      }
+    },
+  };
 })();

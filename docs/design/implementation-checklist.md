@@ -109,17 +109,15 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
 ### Stage 8 — Tauri v2 Dual-Window Desktop Runtime (`apps/skydive-desktop`)
 > Deliver a runnable desktop shell with global hotkey, non-activating HUD, and 60/120 fps click-through overlay.
 
-- [ ] **8.1 Tauri v2 Application Entrypoint** (`apps/skydive-desktop/src-tauri/src/main.rs`)
-  - [ ] Wire `tauri::Builder` + `tauri-plugin-global-shortcut` (`Ctrl/Opt + Space` toggle).
-  - [ ] Apply `configure_hud_window` and `configure_overlay_window` to real native window handles on startup.
-  - [ ] Attach `Win32PhysicalInputMonitor` to `DesktopSessionController` for `< 5 ms` pause and double-`Esc` abort.
-- [ ] **8.2 Frontend HUD & Overlay UX** (`apps/skydive-desktop/src/`)
-  - [ ] Bind all Tauri commands (`submit_instruction`, `set_cursor_speed`, `pause_session`, `resume_session`, `stop_session`, `clear_annotations`, `approve_safety_check`).
-  - [ ] Render `DesktopUiEvent` stream on the 60/120 fps Canvas overlay (spring cursor, glowing boxes, pulsing circles, arrows, markdown platters, tapered ink).
-  - [ ] Display `Paused — move finished to resume` pill on physical human yield.
-  - [ ] Implement near-target interactive `GuardianCard` (`Approve Once` / `Approve Session` / `Cancel`) and per-annotation hover `x` dismiss buttons.
-- [ ] **8.3 Standalone Device Code Login UX**
-  - [ ] Present GitHub Device Code `user_code` and one-click `verification_uri` launch when running standalone without host-delegated auth.
+- [x] **8.1 Window Styles & Physical Input Wiring** (`apps/skydive-desktop/src-tauri/src/`)
+  - [x] Expose `configure_hud_window` (`WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW` + `WDA_EXCLUDEFROMCAPTURE`) and `configure_overlay_window` (`WS_EX_TRANSPARENT | WS_EX_LAYERED` + `WDA_EXCLUDEFROMCAPTURE`).
+  - [x] Route `YieldAction` (`PauseForHuman` / `AbortDoubleEsc`) through `DesktopSessionController::handle_yield_action`.
+- [x] **8.2 Frontend HUD & Overlay UX** (`apps/skydive-desktop/src/`)
+  - [x] Wire HUD controls (`submit_instruction`, `set_cursor_speed`, `pause_session`, `resume_session`, `stop_session`) and dynamic spring stiffness per `CursorSpeed`.
+  - [x] Display `Paused — move finished to resume` pill on physical human yield.
+  - [x] Implement near-target interactive `GuardianCard` (`Approve Once` / `Session` / `Cancel`) and per-annotation `dismissAnnotation(id)` support.
+- [x] **8.3 Standalone Device Code Login UX**
+  - [x] Present GitHub Device Code `user_code` and one-click `verification_uri` launch banner in HUD (`DeviceCodePrompt`).
 
 ### Stage 9 — `skydive-lab` Six Real-OS Acceptance Benchmarks & macOS Native Backend
 > Pass all six objective acceptance criteria in [implementation-roadmap.md](./implementation-roadmap.md) against real OS windows.

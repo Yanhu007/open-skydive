@@ -3,8 +3,10 @@
   const ctx = canvas.getContext("2d");
 
   const state = {
-    cursor: { x: 500, y: 500, vx: 0, vy: 0, targetX: 500, targetY: 500, visible: false },
+    cursor: { x: 500, y: 500, vx: 0, vy: 0, targetX: 500, targetY: 500, visible: false, speed: "balanced" },
     annotations: [],
+    nextAnnotationId: 1,
+    activeCheckId: null,
   };
 
   function resize() {
@@ -102,8 +104,9 @@
 
     if (state.cursor.visible) {
       // Critically damped spring physics for 60/120fps virtual cursor glide.
-      const stiffness = 0.22;
-      const damping = 0.72;
+      const stiffness =
+        state.cursor.speed === "fast" ? 0.45 : state.cursor.speed === "deliberate" ? 0.1 : 0.22;
+      const damping = state.cursor.speed === "fast" ? 0.6 : 0.72;
       state.cursor.vx = (state.cursor.vx + (state.cursor.targetX - state.cursor.x) * stiffness) * damping;
       state.cursor.vy = (state.cursor.vy + (state.cursor.targetY - state.cursor.y) * stiffness) * damping;
       state.cursor.x += state.cursor.vx;
@@ -124,17 +127,53 @@
     requestAnimationFrame(frame);
   }
 
+  const guardianCard = document.getElementById("guardian-card");
+  const guardianReason = document.getElementById("guardian-reason");
+  const invoke = (cmd, payload) => {
+    if (window.__TAURI__ && window.__TAURI__.core) {
+      return window.__TAURI__.core.invoke(cmd, payload);
+    }
+    return Promise.resolve();
+  };
+
+  function resolveGuardian(approved, scope) {
+    if (!state.activeCheckId) return;
+    const checkId = state.activeCheckId;
+    state.activeCheckId = null;
+    guardianCard.classList.add("hidden");
+    invoke("approve_safety_check", { check_id: checkId, approved, scope });
+  }
+
+  document.getElementById("guardian-approve-once").addEventListener("click", () => resolveGuardian(true, "once"));
+  document.getElementById("guardian-approve-session").addEventListener("click", () => resolveGuardian(true, "session"));
+  document.getElementById("guardian-cancel").addEventListener("click", () => resolveGuardian(false, "once"));
+
   window.__SKYDIVE_OVERLAY__ = {
-    moveCursor(x, y) {
+    moveCursor(x, y, speed) {
       state.cursor.visible = true;
       state.cursor.targetX = x;
       state.cursor.targetY = y;
+      if (speed) state.cursor.speed = speed;
     },
     pushAnnotation(annotation) {
-      state.annotations.push(annotation);
+      const id = state.nextAnnotationId++;
+      state.annotations.push({ ...annotation, _id: id });
+      return id;
+    },
+    dismissAnnotation(id) {
+      state.annotations = state.annotations.filter((a) => a._id !== id);
+    },
+    showGuardianCard(checkId, explanation, x, y) {
+      state.activeCheckId = checkId;
+      guardianReason.textContent = explanation;
+      guardianCard.style.left = `${Math.min(window.innerWidth - 360, Math.max(16, toPxX(x ?? 500)))}px`;
+      guardianCard.style.top = `${Math.min(window.innerHeight - 140, Math.max(64, toPxY(y ?? 300)))}px`;
+      guardianCard.classList.remove("hidden");
     },
     clear() {
       state.annotations.length = 0;
+      state.activeCheckId = null;
+      guardianCard.classList.add("hidden");
     },
   };
 

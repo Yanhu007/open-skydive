@@ -50,6 +50,13 @@ pub enum DesktopUiEvent {
         /// `true` if hard-aborted via double-`Esc`; `false` if paused.
         aborted: bool,
     },
+    /// Displays GitHub OAuth Device Code login instructions in standalone mode.
+    DeviceCodePrompt {
+        /// Short human-readable code to enter on GitHub.
+        user_code: String,
+        /// Verification URL.
+        verification_uri: String,
+    },
 }
 
 /// Controller owned by the Tauri v2 desktop shell managing the embedded Sidecar session.
