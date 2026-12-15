@@ -3,7 +3,7 @@
   const ctx = canvas.getContext("2d");
 
   const state = {
-    cursor: { x: 500, y: 500, vx: 0, vy: 0, targetX: 500, targetY: 500, visible: false, speed: "balanced" },
+    cursor: { x: 500, y: 500, vx: 0, vy: 0, targetX: 500, targetY: 500, visible: true, speed: "balanced" },
     annotations: [],
     nextAnnotationId: 1,
     activeCheckId: null,
@@ -121,12 +121,23 @@
       const px = toPxX(state.cursor.x);
       const py = toPxY(state.cursor.y);
       ctx.save();
-      ctx.fillStyle = "#22D3EE";
       ctx.shadowColor = "#22D3EE";
-      ctx.shadowBlur = 12;
+      ctx.shadowBlur = 16;
+      // Draw crisp glowing virtual pointer + cyan core so it is unmistakably visible on any backdrop.
       ctx.beginPath();
-      ctx.arc(px, py, 7, 0, Math.PI * 2);
+      ctx.moveTo(px, py);
+      ctx.lineTo(px + 14, py + 11);
+      ctx.lineTo(px + 7, py + 12);
+      ctx.lineTo(px + 10, py + 20);
+      ctx.lineTo(px + 6, py + 21);
+      ctx.lineTo(px + 3, py + 13);
+      ctx.lineTo(px, py + 17);
+      ctx.closePath();
+      ctx.fillStyle = "#22D3EE";
       ctx.fill();
+      ctx.lineWidth = 1.75;
+      ctx.strokeStyle = "#F8FAFC";
+      ctx.stroke();
       ctx.restore();
     }
 

@@ -22,7 +22,11 @@ use skydive_server::{
     CopilotTurnRunner, ScriptedTurnRunner, SessionActor, SessionConfig, TurnRunner,
 };
 use skydive_transport::{DEFAULT_CONTROL_CAPACITY, in_memory_pair};
-use tauri::{Emitter as _, Manager as _, PhysicalPosition, State};
+use tauri::{Emitter as _, Manager as _, State};
+#[cfg(target_os = "macos")]
+use tauri::{LogicalPosition, LogicalSize};
+#[cfg(target_os = "windows")]
+use tauri::{PhysicalPosition, PhysicalSize};
 
 const UI_EVENT_NAME: &str = "skydive-ui-event";
 
@@ -209,6 +213,11 @@ fn main() {
                     }
                 }
                 if let Some(overlay) = app.get_webview_window("overlay") {
+                    if let Ok(Some(mon)) = overlay.primary_monitor() {
+                        let _ = overlay.set_position(PhysicalPosition::new(0, 0));
+                        let _ = overlay
+                            .set_size(PhysicalSize::new(mon.size().width, mon.size().height));
+                    }
                     let _ = overlay.set_ignore_cursor_events(true);
                     if let Ok(hwnd) = overlay.hwnd() {
                         let _ = skydive_desktop::configure_overlay_window(hwnd.0 as isize);
@@ -241,16 +250,27 @@ fn main() {
             {
                 if let Some(hud) = app.get_webview_window("hud") {
                     if let Ok(Some(mon)) = hud.primary_monitor() {
-                        let sw = i32::try_from(mon.size().width).unwrap_or(1920);
-                        let x = ((sw - 620) / 2).max(16);
-                        let _ = hud.set_position(PhysicalPosition::new(x, 14));
+                        let scale = mon.scale_factor().max(1.0);
+                        let sw = f64::from(mon.size().width) / scale;
+                        let x = ((sw - 620.0) / 2.0).max(16.0);
+                        // Place cleanly below the macOS menu bar / notch (~38 pt).
+                        let _ = hud.set_position(LogicalPosition::new(x, 44.0));
                     }
+                    let _ = hud.show();
                     if let Ok(ns_win) = hud.ns_window() {
                         let _ = skydive_desktop::configure_hud_window(ns_win as isize);
                     }
                 }
                 if let Some(overlay) = app.get_webview_window("overlay") {
+                    if let Ok(Some(mon)) = overlay.primary_monitor() {
+                        let scale = mon.scale_factor().max(1.0);
+                        let sw = f64::from(mon.size().width) / scale;
+                        let sh = f64::from(mon.size().height) / scale;
+                        let _ = overlay.set_position(LogicalPosition::new(0.0, 0.0));
+                        let _ = overlay.set_size(LogicalSize::new(sw, sh));
+                    }
                     let _ = overlay.set_ignore_cursor_events(true);
+                    let _ = overlay.show();
                     if let Ok(ns_win) = overlay.ns_window() {
                         let _ = skydive_desktop::configure_overlay_window(ns_win as isize);
                     }
