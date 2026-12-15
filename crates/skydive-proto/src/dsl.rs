@@ -537,8 +537,9 @@ fn parse_text(rest: &str) -> Result<CommandBody, DslParseError> {
         match parse_leading_json_string(rest) {
             Ok((parsed, trailing)) if trailing.trim().is_empty() => parsed,
             _ if rest.len() >= 2 && rest.ends_with('"') => {
-                // Graceful fallback when model emits unescaped inner quotes (e.g. shell commands).
-                rest[1..rest.len() - 1].to_owned()
+                // Graceful fallback when model mixes Windows single-backslash paths (`C:\Windows\...`)
+                // with escaped or unescaped inner quotes: unescape `\"` without breaking `\W`/`\T`.
+                rest[1..rest.len() - 1].replace("\\\"", "\"")
             }
             Err(err) => return Err(err),
             Ok((_, trailing)) => {
@@ -1194,6 +1195,20 @@ mod tests {
             parsed,
             CommandBody::Text {
                 content: "powershell -Command \"Set-Content a.txt ok\"".to_owned()
+            }
+        );
+
+        let win_ps = parse_dsl_line(
+            r#"text "powershell -Command \"$p='C:\Windows\TEMP\note.txt'; Set-Content $p 'ok'\"""#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            win_ps,
+            CommandBody::Text {
+                content:
+                    r#"powershell -Command "$p='C:\Windows\TEMP\note.txt'; Set-Content $p 'ok'""#
+                        .to_owned()
             }
         );
     }
