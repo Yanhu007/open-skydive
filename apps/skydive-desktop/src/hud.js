@@ -82,4 +82,10 @@
       }
     },
   };
+
+  if (window.__TAURI__ && window.__TAURI__.event) {
+    window.__TAURI__.event.listen("skydive-ui-event", (event) => {
+      window.__SKYDIVE_HUD__.applyUiEvent(event.payload);
+    });
+  }
 })();

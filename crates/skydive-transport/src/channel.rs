@@ -60,6 +60,12 @@ pub fn in_memory_pair(control_capacity: usize) -> (ClientTransport, ServerTransp
 }
 
 impl ClientTransport {
+    /// Returns a cloneable sender for dispatching ordered lossless `ClientEvent`s concurrently
+    /// while another task polls `recv_event`.
+    pub fn control_sender(&self) -> mpsc::Sender<ClientEvent> {
+        self.control_tx.clone()
+    }
+
     /// Sends an ordered, lossless `ClientEvent` to the server.
     pub async fn send_event(&self, event: ClientEvent) -> Result<(), TransportError> {
         self.control_tx

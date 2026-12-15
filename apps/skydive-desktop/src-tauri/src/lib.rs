@@ -3,7 +3,7 @@
 
 pub mod controller;
 
-pub use controller::{DesktopSessionController, DesktopUiEvent};
+pub use controller::{DesktopCommandHandle, DesktopSessionController, DesktopUiEvent};
 
 /// Applies OS-level screen-capture exclusion to a native window handle so `gpt-6.1-terra`
 /// never ingests its own HUD pill, bounding boxes, labels, or ink strokes.

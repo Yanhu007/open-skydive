@@ -14,6 +14,7 @@ use skydive_server::{SessionActor, SessionConfig, TurnRunner};
 use skydive_transport::{
     ClientTransport, DEFAULT_CONTROL_CAPACITY, TransportError, in_memory_pair,
 };
+use tokio::sync::mpsc;
 
 /// Events forwarded from the Rust desktop controller to `hud.js` and `overlay.js`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -59,12 +60,108 @@ pub enum DesktopUiEvent {
     },
 }
 
+/// Cloneable command handle for sending HUD / Guardian / yield commands without blocking event polling.
+#[derive(Debug, Clone)]
+pub struct DesktopCommandHandle {
+    control_tx: mpsc::Sender<ClientEvent>,
+    speed: Arc<Mutex<CursorSpeed>>,
+    event_seq: Arc<AtomicU64>,
+}
+
+impl DesktopCommandHandle {
+    /// Updates the decoupled virtual cursor animation speed.
+    pub fn set_cursor_speed(&self, speed: CursorSpeed) {
+        let mut guard = self
+            .speed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = speed;
+    }
+
+    /// Returns the currently selected cursor speed.
+    pub fn cursor_speed(&self) -> CursorSpeed {
+        *self
+            .speed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Submits a new goal or mid-flight steering refinement.
+    pub async fn submit_instruction(
+        &self,
+        text: String,
+        mode: ExecutionMode,
+        steer: bool,
+    ) -> Result<(), TransportError> {
+        let seq = self.event_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        self.control_tx
+            .send(ClientEvent::InputTextAppend {
+                client_event_id: format!("hud-ev-{seq}"),
+                submission_id: format!("hud-sub-{seq}"),
+                text,
+                mode,
+                steer,
+            })
+            .await
+            .map_err(|_| TransportError::Closed)
+    }
+
+    /// Pauses the active session.
+    pub async fn pause_session(&self) -> Result<(), TransportError> {
+        self.control_tx
+            .send(ClientEvent::SessionPause)
+            .await
+            .map_err(|_| TransportError::Closed)
+    }
+
+    /// Resumes a paused session.
+    pub async fn resume_session(&self) -> Result<(), TransportError> {
+        self.control_tx
+            .send(ClientEvent::SessionResume)
+            .await
+            .map_err(|_| TransportError::Closed)
+    }
+
+    /// Stops the active session unconditionally.
+    pub async fn stop_session(&self) -> Result<(), TransportError> {
+        self.control_tx
+            .send(ClientEvent::SessionStop)
+            .await
+            .map_err(|_| TransportError::Closed)
+    }
+
+    /// Clears all screen annotations.
+    pub async fn clear_annotations(&self) -> Result<(), TransportError> {
+        self.control_tx
+            .send(ClientEvent::AnnotationsClear)
+            .await
+            .map_err(|_| TransportError::Closed)
+    }
+
+    /// Forwards a `GuardianCard` approval decision back to `SessionActor`.
+    pub async fn approve_safety_check(
+        &self,
+        check_id: String,
+        approved: bool,
+        scope: ApprovalScope,
+    ) -> Result<(), TransportError> {
+        self.control_tx
+            .send(ClientEvent::ComputerSafetyDecision {
+                check_id,
+                approved,
+                scope,
+            })
+            .await
+            .map_err(|_| TransportError::Closed)
+    }
+}
+
 /// Controller owned by the Tauri v2 desktop shell managing the embedded Sidecar session.
 #[derive(Debug)]
 pub struct DesktopSessionController {
     transport: ClientTransport,
-    speed: Mutex<CursorSpeed>,
-    event_seq: AtomicU64,
+    speed: Arc<Mutex<CursorSpeed>>,
+    event_seq: Arc<AtomicU64>,
 }
 
 impl DesktopSessionController {
@@ -78,8 +175,17 @@ impl DesktopSessionController {
         let _ = client.recv_event().await;
         Self {
             transport: client,
-            speed: Mutex::new(CursorSpeed::Balanced),
-            event_seq: AtomicU64::new(0),
+            speed: Arc::new(Mutex::new(CursorSpeed::Balanced)),
+            event_seq: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Returns a cloneable [`DesktopCommandHandle`] for concurrent Tauri command dispatch.
+    pub fn command_handle(&self) -> DesktopCommandHandle {
+        DesktopCommandHandle {
+            control_tx: self.transport.control_sender(),
+            speed: Arc::clone(&self.speed),
+            event_seq: Arc::clone(&self.event_seq),
         }
     }
 

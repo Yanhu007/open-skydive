@@ -177,5 +177,21 @@
     },
   };
 
+  if (window.__TAURI__ && window.__TAURI__.event) {
+    window.__TAURI__.event.listen("skydive-ui-event", (event) => {
+      const ev = event.payload;
+      if (!ev || !ev.kind) return;
+      if (ev.kind === "move_cursor" && ev.point) {
+        window.__SKYDIVE_OVERLAY__.moveCursor(ev.point.x, ev.point.y, ev.speed);
+      } else if (ev.kind === "overlay_annotation" && ev.command) {
+        window.__SKYDIVE_OVERLAY__.pushAnnotation(ev.command);
+      } else if (ev.kind === "clear_overlay") {
+        window.__SKYDIVE_OVERLAY__.clear();
+      } else if (ev.kind === "guardian_prompt") {
+        window.__SKYDIVE_OVERLAY__.showGuardianCard(ev.check_id, ev.explanation);
+      }
+    });
+  }
+
   requestAnimationFrame(frame);
 })();
