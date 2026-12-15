@@ -249,6 +249,7 @@ fn main() {
                     if let Some((capture, a11y, injector, mapper)) =
                         build_windows_executor_deps(tag)
                     {
+                        let overlay_app = app_handle.clone();
                         let mut executor = ClientExecutor::new(
                             ExecutorConfig::default(),
                             mapper,
@@ -256,7 +257,69 @@ fn main() {
                             Some(a11y),
                             Some(capture),
                         )
-                        .with_human_interrupt_flag(human_interrupted);
+                        .with_human_interrupt_flag(human_interrupted)
+                        .with_command_observer(Arc::new(move |cmd| {
+                            use skydive_proto::CommandBody;
+                            match cmd {
+                                CommandBody::Move { point } => {
+                                    let _ = overlay_app.emit(
+                                        UI_EVENT_NAME,
+                                        DesktopUiEvent::MoveCursor {
+                                            point: *point,
+                                            speed: CursorSpeed::Balanced,
+                                        },
+                                    );
+                                }
+                                CommandBody::Click {
+                                    point: Some(point), ..
+                                } => {
+                                    let _ = overlay_app.emit(
+                                        UI_EVENT_NAME,
+                                        DesktopUiEvent::MoveCursor {
+                                            point: *point,
+                                            speed: CursorSpeed::Balanced,
+                                        },
+                                    );
+                                    let _ = overlay_app.emit(
+                                        UI_EVENT_NAME,
+                                        DesktopUiEvent::OverlayAnnotation {
+                                            command: CommandBody::Circle {
+                                                center: *point,
+                                                radius: 18.0,
+                                                color: Some("#22D3EE".to_owned()),
+                                            },
+                                        },
+                                    );
+                                }
+                                CommandBody::Label { title, at: None } => {
+                                    let _ = overlay_app.emit(
+                                        UI_EVENT_NAME,
+                                        DesktopUiEvent::StatusLabel {
+                                            title: title.clone(),
+                                        },
+                                    );
+                                }
+                                CommandBody::Clear => {
+                                    let _ = overlay_app
+                                        .emit(UI_EVENT_NAME, DesktopUiEvent::ClearOverlay);
+                                }
+                                CommandBody::Box { .. }
+                                | CommandBody::Circle { .. }
+                                | CommandBody::Line { .. }
+                                | CommandBody::Arrow { .. }
+                                | CommandBody::Platter { .. }
+                                | CommandBody::Ink { .. }
+                                | CommandBody::Label { at: Some(_), .. } => {
+                                    let _ = overlay_app.emit(
+                                        UI_EVENT_NAME,
+                                        DesktopUiEvent::OverlayAnnotation {
+                                            command: cmd.clone(),
+                                        },
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }));
 
                         if let Ok(logger) = SessionTraceLogger::create_default("skydive-desktop") {
                             executor = executor.with_trace_logger(Arc::new(logger));

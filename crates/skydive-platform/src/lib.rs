@@ -32,7 +32,9 @@ pub use coordinates::{
     CoordinateMapper, DisplayInfo, LiveCoordinateMapper, VirtualDesktopBounds,
     magnetic_snap_logical,
 };
-pub use executor::{ClientExecutor, ExecutorConfig, ExecutorOutcome, ExecutorStatus};
+pub use executor::{
+    ClientExecutor, CommandObserver, ExecutorConfig, ExecutorOutcome, ExecutorStatus,
+};
 pub use magic_tag::{
     BASE_MAGIC_TAG, DOUBLE_ESC_WINDOW, RawInputEvent, SyntheticEventTag, YieldAction, YieldDetector,
 };

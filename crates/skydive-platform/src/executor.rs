@@ -94,6 +94,10 @@ impl Default for ExecutorConfig {
     }
 }
 
+/// Callback invoked right before each command executes (used by desktop overlays to animate
+/// the virtual cursor and annotations in real time).
+pub type CommandObserver = Arc<dyn Fn(&CommandBody) + Send + Sync>;
+
 /// Multi-step client execution engine for `open-skydive`.
 pub struct ClientExecutor {
     config: ExecutorConfig,
@@ -106,6 +110,7 @@ pub struct ClientExecutor {
     ax_wakeup: Arc<Notify>,
     last_cursor_logical: (f32, f32),
     trace_logger: Option<Arc<SessionTraceLogger>>,
+    command_observer: Option<CommandObserver>,
 }
 
 impl std::fmt::Debug for ClientExecutor {
@@ -138,6 +143,7 @@ impl ClientExecutor {
             ax_wakeup: Arc::new(Notify::new()),
             last_cursor_logical: (0.0, 0.0),
             trace_logger: None,
+            command_observer: None,
         }
     }
 
@@ -145,6 +151,13 @@ impl ClientExecutor {
     #[must_use]
     pub fn with_trace_logger(mut self, logger: Arc<SessionTraceLogger>) -> Self {
         self.trace_logger = Some(logger);
+        self
+    }
+
+    /// Attaches a real-time observer called for every executed command (for live GPU overlay updates).
+    #[must_use]
+    pub fn with_command_observer(mut self, observer: CommandObserver) -> Self {
+        self.command_observer = Some(observer);
         self
     }
 
@@ -275,6 +288,9 @@ impl ClientExecutor {
                         }
 
                         let exec_start = Instant::now();
+                        if let Some(observer) = &self.command_observer {
+                            observer(&cmd);
+                        }
                         let frontmost_app = self.observe_frontmost_app();
                         let focused_pw = self.is_focused_password();
                         let dsl_line = sanitize_command_for_log(&cmd, focused_pw);
@@ -611,10 +627,17 @@ impl ClientExecutor {
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    async fn send_inspect_result(&self, id: &str, transport: &ClientTransport) {
+    async fn send_inspect_result(&mut self, id: &str, transport: &ClientTransport) {
         if let Some(cap) = &self.capture
             && let Ok(raw) = cap.capture_display(self.config.display_id)
         {
+            // Push a fresh full-screen frame alongside the 2x crop so the server never
+            // reasons over a stale screenshot after `inspect`.
+            if let Ok((screen_payload, _)) =
+                build_screen_frame_payload(&raw, &mut self.settlement, self.config.max_frame_width)
+            {
+                transport.push_screen_frame(screen_payload);
+            }
             let cx = self.last_cursor_logical.0.max(0.0) as u32;
             let cy = self.last_cursor_logical.1.max(0.0) as u32;
             if let Ok(crop) = build_cursor_crop_payload(&raw, cx, cy, 256) {

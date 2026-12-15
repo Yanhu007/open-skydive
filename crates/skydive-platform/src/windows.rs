@@ -22,9 +22,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetSystemMetrics, GetWindowLongPtrW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetWindowDisplayAffinity, SetWindowLongPtrW,
-    WDA_EXCLUDEFROMCAPTURE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 use crate::magic_tag::SyntheticEventTag;
@@ -50,8 +50,8 @@ pub fn exclude_hwnd_from_capture(hwnd: isize) -> Result<(), PlatformError> {
     Ok(())
 }
 
-/// Applies non-activating topmost HUD styles (`WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`)
-/// and excludes the HUD `HWND` from OS screen capture.
+/// Applies non-activating topmost HUD styles (`WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`),
+/// excludes the HUD `HWND` from OS screen capture, and shows it without stealing focus.
 #[allow(clippy::cast_possible_wrap)]
 pub fn apply_non_activating_hud_styles(hwnd: isize) -> Result<(), PlatformError> {
     let raw_hwnd = hwnd as HWND;
@@ -60,13 +60,14 @@ pub fn apply_non_activating_hud_styles(hwnd: isize) -> Result<(), PlatformError>
     unsafe {
         let current = GetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE);
         SetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE, current | extra);
+        ShowWindow(raw_hwnd, SW_SHOWNOACTIVATE);
     }
     exclude_hwnd_from_capture(hwnd)
 }
 
 /// Applies click-through full-screen overlay styles
-/// (`WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOPMOST`)
-/// and excludes the overlay `HWND` from OS screen capture.
+/// (`WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOPMOST`),
+/// excludes the overlay `HWND` from OS screen capture, and shows it without stealing focus.
 #[allow(clippy::cast_possible_wrap)]
 pub fn apply_click_through_overlay_styles(hwnd: isize) -> Result<(), PlatformError> {
     let raw_hwnd = hwnd as HWND;
@@ -75,6 +76,7 @@ pub fn apply_click_through_overlay_styles(hwnd: isize) -> Result<(), PlatformErr
     unsafe {
         let current = GetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE);
         SetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE, current | extra);
+        ShowWindow(raw_hwnd, SW_SHOWNOACTIVATE);
     }
     exclude_hwnd_from_capture(hwnd)
 }
