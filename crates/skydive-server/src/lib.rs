@@ -260,4 +260,45 @@ mod tests {
         client.send_event(ClientEvent::SessionStop).await.unwrap();
         let _ = handle.await;
     }
+
+    #[tokio::test]
+    async fn session_actor_suppresses_speculative_done_in_same_turn_as_mutating_action() {
+        let runner = Arc::new(ScriptedTurnRunner::new(vec![vec![
+            CommandBody::Text {
+                content: "hello".to_owned(),
+            },
+            CommandBody::Done {
+                summary: "premature done".to_owned(),
+            },
+        ]]));
+        let (mut client, server) = in_memory_pair(16);
+        let actor = SessionActor::new(SessionConfig::sidecar("sess-done-guard"), server, runner);
+        let handle = tokio::spawn(actor.run());
+
+        let _ = client.recv_event().await; // SessionCreated
+        client
+            .send_event(ClientEvent::InputTextAppend {
+                client_event_id: "d1".to_owned(),
+                submission_id: "d1".to_owned(),
+                text: "Type hello".to_owned(),
+                mode: ExecutionMode::Act,
+                steer: false,
+            })
+            .await
+            .unwrap();
+        let _ = client.recv_event().await; // InputAccepted
+
+        // First command is `Text`, followed directly by `TelemetryFrame` (same-turn `Done` suppressed).
+        assert!(matches!(
+            client.recv_event().await,
+            Some(ServerEvent::ComputerCommands { .. })
+        ));
+        assert!(matches!(
+            client.recv_event().await,
+            Some(ServerEvent::TelemetryFrame { .. })
+        ));
+
+        client.send_event(ClientEvent::SessionStop).await.unwrap();
+        let _ = handle.await;
+    }
 }

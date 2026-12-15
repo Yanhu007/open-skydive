@@ -534,14 +534,20 @@ fn parse_text(rest: &str) -> Result<CommandBody, DslParseError> {
         });
     }
     let content = if rest.starts_with('"') {
-        let (parsed, trailing) = parse_leading_json_string(rest)?;
-        if !trailing.trim().is_empty() {
-            return Err(DslParseError::InvalidArguments {
-                command: "text",
-                detail: format!("unexpected trailing text after quoted string: `{trailing}`"),
-            });
+        match parse_leading_json_string(rest) {
+            Ok((parsed, trailing)) if trailing.trim().is_empty() => parsed,
+            _ if rest.len() >= 2 && rest.ends_with('"') => {
+                // Graceful fallback when model emits unescaped inner quotes (e.g. shell commands).
+                rest[1..rest.len() - 1].to_owned()
+            }
+            Err(err) => return Err(err),
+            Ok((_, trailing)) => {
+                return Err(DslParseError::InvalidArguments {
+                    command: "text",
+                    detail: format!("unexpected trailing text after quoted string: `{trailing}`"),
+                });
+            }
         }
-        parsed
     } else {
         rest.to_owned()
     };
@@ -1177,6 +1183,19 @@ mod tests {
             parse_dsl_line("box 0,0 10,10 color=red"),
             Err(DslParseError::InvalidColor(_))
         ));
+    }
+
+    #[test]
+    fn parses_text_with_unescaped_inner_quotes_gracefully() {
+        let parsed = parse_dsl_line("text \"powershell -Command \"Set-Content a.txt ok\"\"")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            parsed,
+            CommandBody::Text {
+                content: "powershell -Command \"Set-Content a.txt ok\"".to_owned()
+            }
+        );
     }
 
     fn arb_coord() -> impl Strategy<Value = f32> {

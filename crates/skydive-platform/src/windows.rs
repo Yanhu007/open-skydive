@@ -217,8 +217,20 @@ impl InputInjector for Win32InputInjector {
     }
 
     fn inject_unicode_text(&self, text: &str) -> Result<(), PlatformError> {
+        const CHUNK_EVENTS: usize = 64;
         let inputs = build_unicode_inputs(text, self.tag);
-        Self::dispatch(&inputs)
+        // Dispatch in 64-event (32-char) chunks with a brief 2 ms yield for long strings
+        // so Win32 dialogs (Run/Notepad/Terminal) never drop characters from input queue overflow.
+        if inputs.len() <= CHUNK_EVENTS {
+            return Self::dispatch(&inputs);
+        }
+        for (idx, chunk) in inputs.chunks(CHUNK_EVENTS).enumerate() {
+            if idx > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Self::dispatch(chunk)?;
+        }
+        Ok(())
     }
 
     fn press_key(&self, key: &str) -> Result<(), PlatformError> {

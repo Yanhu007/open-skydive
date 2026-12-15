@@ -598,6 +598,16 @@ impl ClientExecutor {
             }
             CommandBody::Hotkey { keys } => {
                 self.injector.hotkey(keys)?;
+                // Give OS shell launchers (e.g. Win+R Run dialog) time to open & take focus
+                // before any immediately following `text` command in the same batch.
+                if keys.iter().any(|k| {
+                    matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "win" | "lwin" | "super" | "meta"
+                    )
+                }) {
+                    tokio::time::sleep(Duration::from_millis(220)).await;
+                }
                 Ok(None)
             }
             CommandBody::Hold { .. } | CommandBody::Confirm { .. } | CommandBody::Done { .. } => {

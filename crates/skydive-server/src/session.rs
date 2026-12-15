@@ -298,6 +298,7 @@ impl SessionActor {
         let turn_handle = tokio::spawn(async move { runner.stream_turn(&prefix, &tail, tx).await });
         let mut saw_inspect = false;
         let mut saw_non_inspect = false;
+        let mut saw_mutating_action = false;
 
         while let Some(item) = rx.recv().await {
             match item {
@@ -305,6 +306,21 @@ impl SessionActor {
                     if first_action_ms.is_none() {
                         first_action_ms =
                             Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+                    }
+                    // Hard guard: never accept a speculative `done` in the same turn as mutating
+                    // desktop actions; require a post-action observation turn to visually verify.
+                    if matches!(cmd, CommandBody::Done { .. }) && saw_mutating_action {
+                        continue;
+                    }
+                    if matches!(
+                        cmd,
+                        CommandBody::Click { .. }
+                            | CommandBody::Drag { .. }
+                            | CommandBody::Text { .. }
+                            | CommandBody::Press { .. }
+                            | CommandBody::Hotkey { .. }
+                    ) {
+                        saw_mutating_action = true;
                     }
                     if matches!(cmd, CommandBody::Inspect) {
                         saw_inspect = true;
