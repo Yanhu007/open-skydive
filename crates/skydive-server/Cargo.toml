@@ -1,0 +1,12 @@
+[package]
+name = "skydive-server"
+description = "Axum + Tokio orchestrator running as an embedded sidecar or standalone remote server."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

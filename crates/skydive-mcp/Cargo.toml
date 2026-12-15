@@ -1,0 +1,12 @@
+[package]
+name = "skydive-mcp"
+description = "MCP server (stdio + Streamable HTTP) and PM Studio Host RPC bridge."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

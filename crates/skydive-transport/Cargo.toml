@@ -1,0 +1,12 @@
+[package]
+name = "skydive-transport"
+description = "SkyLink v1 realtime transport: ordered lossless control channel and newest-frame media delivery."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

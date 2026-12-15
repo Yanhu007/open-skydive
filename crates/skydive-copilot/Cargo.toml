@@ -1,0 +1,12 @@
+[package]
+name = "skydive-copilot"
+description = "GitHub Copilot `/responses` client and append-only KV-cache-friendly conversation engine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

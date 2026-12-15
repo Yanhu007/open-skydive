@@ -1,0 +1,12 @@
+[package]
+name = "skydive-proto"
+description = "Zero-IO wire types: streaming single-line action DSL, SkyLink v1 binary framing, and control event schemas."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
