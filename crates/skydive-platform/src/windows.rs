@@ -21,10 +21,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetSystemMetrics, GetWindowLongPtrW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    GWL_EXSTYLE, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, ShowWindow,
+    WDA_EXCLUDEFROMCAPTURE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT,
 };
 
 use crate::magic_tag::SyntheticEventTag;
@@ -34,6 +35,22 @@ use crate::traits::{InputInjector, PlatformError};
 pub fn enable_per_monitor_dpi_v2() -> bool {
     // SAFETY: Standard Win32 process-level DPI awareness call; returns 0 if already set.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != 0 }
+}
+
+/// Returns the current foreground window `HWND` as an opaque `isize` (0 if none).
+pub fn capture_foreground_hwnd() -> isize {
+    // SAFETY: Read-only Win32 query.
+    unsafe { GetForegroundWindow() as isize }
+}
+
+/// Restores focus to a previously captured foreground `HWND` so `WebView2` startup never steals focus.
+pub fn restore_foreground_hwnd(hwnd: isize) {
+    if hwnd != 0 {
+        // SAFETY: Best-effort Win32 focus restoration to the user's prior foreground window.
+        unsafe {
+            SetForegroundWindow(hwnd as HWND);
+        }
+    }
 }
 
 /// Excludes a native `HWND` (HUD pill or full-screen overlay) from OS screen capture

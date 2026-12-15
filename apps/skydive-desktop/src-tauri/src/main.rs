@@ -154,6 +154,9 @@ fn parse_cli_options() -> CliOptions {
 
 #[allow(clippy::too_many_lines)]
 fn main() {
+    #[cfg(target_os = "windows")]
+    let prior_foreground_hwnd = skydive_platform::windows::capture_foreground_hwnd();
+
     let opts = parse_cli_options();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -211,6 +214,7 @@ fn main() {
                         let _ = skydive_desktop::configure_overlay_window(hwnd.0 as isize);
                     }
                 }
+                skydive_platform::windows::restore_foreground_hwnd(prior_foreground_hwnd);
 
                 let app_handle_yield = app.handle().clone();
                 if let Ok(monitor) =

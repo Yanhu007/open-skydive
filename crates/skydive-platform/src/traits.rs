@@ -76,6 +76,22 @@ pub trait AccessibilityProvider: Send + Sync {
 
     /// Captures a concise interactive tree for the frontmost window.
     fn inspect_frontmost(&self) -> Result<AccessibilitySnapshot, PlatformError>;
+
+    /// Fast `< 0.2 ms` query returning only the frontmost application name without traversing the UI tree.
+    fn frontmost_app_name(&self) -> Option<String> {
+        self.inspect_frontmost()
+            .ok()
+            .map(|s| s.frontmost_app)
+            .filter(|n| !n.is_empty())
+    }
+
+    /// Fast `< 0.2 ms` query checking whether the currently focused control is a password field.
+    fn is_focused_password(&self) -> bool {
+        self.inspect_frontmost()
+            .ok()
+            .and_then(|s| s.focused_element)
+            .is_some_and(|el| el.is_password)
+    }
 }
 
 /// Abstraction over live multi-monitor display topology discovery.

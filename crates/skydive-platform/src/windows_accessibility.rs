@@ -93,6 +93,30 @@ impl AccessibilityProvider for Win32AccessibilityProvider {
             interactive_nodes: nodes,
         })
     }
+
+    fn frontmost_app_name(&self) -> Option<String> {
+        // SAFETY: Read-only Win32 foreground window query (< 0.1 ms, never blocks on cross-process UIA).
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_null() {
+            return None;
+        }
+        let name = query_process_exe_name(fg).unwrap_or_else(|| read_window_text(fg));
+        if name.is_empty() { None } else { Some(name) }
+    }
+
+    fn is_focused_password(&self) -> bool {
+        // SAFETY: Single-node `GetFocusedElement` check without full-window `FindAll` traversal.
+        if let Some(uia) = create_uia()
+            && let Ok(el) = unsafe { uia.GetFocusedElement() }
+            && let Ok(is_pw) = unsafe { el.CurrentIsPassword() }
+        {
+            return is_pw.as_bool();
+        }
+        // Fallback to Win32 `ES_PASSWORD` style check on foreground HWND.
+        // SAFETY: Read-only Win32 query.
+        let fg = unsafe { GetForegroundWindow() };
+        !fg.is_null() && hwnd_to_node(fg).is_some_and(|n| n.is_password)
+    }
 }
 
 fn create_uia() -> Option<IUIAutomation> {

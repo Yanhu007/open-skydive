@@ -522,9 +522,8 @@ impl ClientExecutor {
             return Some(NackReason::HumanTakeover);
         }
         if let (Some(expected), Some(a11y)) = (&self.config.expected_app, &self.accessibility)
-            && let Ok(snap) = a11y.inspect_frontmost()
-            && !snap.frontmost_app.is_empty()
-            && !snap.frontmost_app.eq_ignore_ascii_case(expected)
+            && let Some(app) = a11y.frontmost_app_name()
+            && !app.eq_ignore_ascii_case(expected)
         {
             return Some(NackReason::WindowChanged);
         }
@@ -736,17 +735,13 @@ impl ClientExecutor {
     fn observe_frontmost_app(&self) -> Option<String> {
         self.accessibility
             .as_ref()
-            .and_then(|a11y| a11y.inspect_frontmost().ok())
-            .map(|snap| snap.frontmost_app)
-            .filter(|name| !name.is_empty())
+            .and_then(|a11y| a11y.frontmost_app_name())
     }
 
     fn is_focused_password(&self) -> bool {
         self.accessibility
             .as_ref()
-            .and_then(|a11y| a11y.inspect_frontmost().ok())
-            .and_then(|snap| snap.focused_element)
-            .is_some_and(|el| el.is_password)
+            .is_some_and(|a11y| a11y.is_focused_password())
     }
 
     #[allow(clippy::too_many_arguments)]
