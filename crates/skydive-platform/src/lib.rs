@@ -111,6 +111,21 @@ mod tests {
         assert!((snapped.1 - 208.0).abs() < 0.01);
         // 10 px away does not snap.
         assert!(magnetic_snap_logical(85.0, 205.0, &btn, 4.0).is_none());
+
+        // Large container windows (e.g. 1512x48 taskbar) must never snap to center.
+        let taskbar = InteractiveNode {
+            role: "Shell_TrayWnd".to_owned(),
+            name: String::new(),
+            bounds: RectPx {
+                x: 0,
+                y: 900,
+                width: 1512,
+                height: 48,
+            },
+            enabled: true,
+            is_password: false,
+        };
+        assert!(magnetic_snap_logical(749.0, 924.0, &taskbar, 4.0).is_none());
     }
 
     #[test]

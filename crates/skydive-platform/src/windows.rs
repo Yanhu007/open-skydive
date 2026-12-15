@@ -79,20 +79,38 @@ pub fn apply_click_through_overlay_styles(hwnd: isize) -> Result<(), PlatformErr
     exclude_hwnd_from_capture(hwnd)
 }
 
-/// Encodes a UTF-8 string into UTF-16 `KEYEVENTF_UNICODE` key-down/key-up `INPUT` pairs,
-/// stamping every event with `tag` in `dwExtraInfo`.
+/// Encodes a UTF-8 string into `INPUT` key-down/key-up pairs, stamping every event with `tag`
+/// in `dwExtraInfo`.
 ///
-/// Using `KEYEVENTF_UNICODE` bypasses active Windows CJK IMEs (Pinyin, Japanese, Korean)
-/// so 500+ multilingual/Emoji characters inject atomically in `< 15 ms`.
+/// Uses `KEYEVENTF_UNICODE` for letters, CJK, Emoji, and general symbols (completely bypassing
+/// active Windows CJK IMEs), while mapping ASCII digits `0–9` and arithmetic operators
+/// (`*`, `+`, `-`, `/`) to virtual key codes so non-text UWP apps such as Windows Calculator
+/// also accept them without IME interference.
 pub fn build_unicode_inputs(text: &str, tag: SyntheticEventTag) -> Vec<INPUT> {
     let extra = tag.as_usize();
     let utf16: Vec<u16> = text.encode_utf16().collect();
     let mut inputs = Vec::with_capacity(utf16.len() * 2);
     for code_unit in utf16 {
-        inputs.push(make_unicode_input(code_unit, false, extra));
-        inputs.push(make_unicode_input(code_unit, true, extra));
+        if let Some(vk) = ascii_digit_or_math_vk(code_unit) {
+            inputs.push(make_vk_input(vk, false, extra));
+            inputs.push(make_vk_input(vk, true, extra));
+        } else {
+            inputs.push(make_unicode_input(code_unit, false, extra));
+            inputs.push(make_unicode_input(code_unit, true, extra));
+        }
     }
     inputs
+}
+
+const fn ascii_digit_or_math_vk(code_unit: u16) -> Option<u16> {
+    match code_unit {
+        0x30..=0x39 => Some(code_unit), // '0'..='9'
+        0x2A => Some(VK_MULTIPLY),      // '*'
+        0x2B => Some(VK_ADD),           // '+'
+        0x2D => Some(VK_SUBTRACT),      // '-'
+        0x2F => Some(VK_DIVIDE),        // '/'
+        _ => None,
+    }
 }
 
 /// Windows `SendInput`-backed [`InputInjector`] stamping `dwExtraInfo` with [`SyntheticEventTag`].

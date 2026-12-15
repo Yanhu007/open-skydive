@@ -15,7 +15,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
     PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN,
+    WH_MOUSE_LL, WM_KEYDOWN, WM_MOUSEMOVE, WM_QUIT, WM_SYSKEYDOWN,
 };
 
 use crate::magic_tag::{RawInputEvent, SyntheticEventTag, YieldAction, YieldDetector};
@@ -26,6 +26,7 @@ type YieldCallback = Arc<dyn Fn(YieldAction) + Send + Sync>;
 struct ActiveHookState {
     detector: YieldDetector,
     on_action: YieldCallback,
+    last_physical_pt: Option<(i32, i32)>,
 }
 
 static HOOK_STATE: OnceLock<Mutex<Option<ActiveHookState>>> = OnceLock::new();
@@ -64,6 +65,7 @@ impl Win32PhysicalInputMonitor {
             *guard = Some(ActiveHookState {
                 detector: YieldDetector::new(tag),
                 on_action: Arc::new(on_action),
+                last_physical_pt: None,
             });
         }
 
@@ -145,6 +147,9 @@ const LLMHF_INJECTED: u32 = 0x0000_0001;
 /// Win32 `LLKHF_INJECTED` flag on `KBDLLHOOKSTRUCT.flags` indicating a software-injected key event.
 const LLKHF_INJECTED: u32 = 0x0000_0010;
 
+/// Minimum physical pointer movement (px) on `WM_MOUSEMOVE` to ignore optical sensor micro-jitter.
+const PHYSICAL_MOVE_DEADZONE_PX: i32 = 6;
+
 unsafe extern "system" fn low_level_mouse_proc(
     code: i32,
     wparam: WPARAM,
@@ -154,13 +159,46 @@ unsafe extern "system" fn low_level_mouse_proc(
         // SAFETY: Win32 guarantees `lparam` points to `MSLLHOOKSTRUCT` when `code >= 0`.
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
         if (info.flags & LLMHF_INJECTED) == 0 {
-            dispatch_raw_event(RawInputEvent::Pointer {
-                source_tag: info.dwExtraInfo as u64,
-            });
+            let msg = u32::try_from(wparam).unwrap_or(0);
+            let should_yield = if msg == WM_MOUSEMOVE {
+                check_physical_move_exceeds_deadzone(info.pt.x, info.pt.y)
+            } else {
+                true
+            };
+            if should_yield {
+                dispatch_raw_event(RawInputEvent::Pointer {
+                    source_tag: info.dwExtraInfo as u64,
+                });
+            }
         }
     }
     // SAFETY: Always chain to the next hook in the OS hook chain.
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+fn check_physical_move_exceeds_deadzone(x: i32, y: i32) -> bool {
+    let mut guard = hook_state_cell()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(state) = guard.as_mut() else {
+        return false;
+    };
+    match state.last_physical_pt {
+        None => {
+            state.last_physical_pt = Some((x, y));
+            false
+        }
+        Some((px, py)) => {
+            let dx = x.saturating_sub(px).abs();
+            let dy = y.saturating_sub(py).abs();
+            if dx >= PHYSICAL_MOVE_DEADZONE_PX || dy >= PHYSICAL_MOVE_DEADZONE_PX {
+                state.last_physical_pt = Some((x, y));
+                true
+            } else {
+                false
+            }
+        }
+    }
 }
 
 unsafe extern "system" fn low_level_keyboard_proc(

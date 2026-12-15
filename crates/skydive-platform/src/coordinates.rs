@@ -183,11 +183,16 @@ impl CoordinateMapper {
     }
 }
 
-/// Applies `< 1 ms` magnetic sub-pixel click snapping toward an accessibility control's safe center.
+/// Maximum control width (px) eligible for magnetic center-snapping.
+const MAX_SNAP_CONTROL_WIDTH: u32 = 160;
+
+/// Maximum control height (px) eligible for magnetic center-snapping.
+const MAX_SNAP_CONTROL_HEIGHT: u32 = 64;
+
+/// Applies `< 1 ms` magnetic sub-pixel click snapping toward a small accessibility control's safe center.
 ///
-/// If `(logical_x, logical_y)` is inside or within `snap_radius_px` (typically `4.0` px) of an
-/// enabled clickable control whose size is small enough to benefit from centering, returns the
-/// snapped logical coordinate.
+/// Only snaps small controls (`<= 160x64 px`) so clicks inside large container windows
+/// (such as the taskbar, editor canvas, or browser viewport) are never pulled to the window center.
 #[allow(clippy::cast_precision_loss)]
 pub fn magnetic_snap_logical(
     logical_x: f32,
@@ -195,7 +200,12 @@ pub fn magnetic_snap_logical(
     candidate: &InteractiveNode,
     snap_radius_px: f32,
 ) -> Option<(f32, f32)> {
-    if !candidate.enabled || candidate.bounds.width == 0 || candidate.bounds.height == 0 {
+    if !candidate.enabled
+        || candidate.bounds.width == 0
+        || candidate.bounds.height == 0
+        || candidate.bounds.width > MAX_SNAP_CONTROL_WIDTH
+        || candidate.bounds.height > MAX_SNAP_CONTROL_HEIGHT
+    {
         return None;
     }
     let left = candidate.bounds.x as f32;
