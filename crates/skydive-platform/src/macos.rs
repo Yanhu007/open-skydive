@@ -1,106 +1,701 @@
-//! macOS native backend (`ScreenCaptureKit`, `CGEvent` + `CGEventSourceUserData`,
-//! `AXUIElement`, and `NSPanel` `.nonactivatingPanel`).
+//! macOS native backend: magic-tagged `CGEvent` input injection (`CGEventSourceUserData`),
+//! IME-immune Unicode text injection (`CGEventKeyboardSetUnicodeString`), TCC permission checks,
+//! excluded `CGWindowID` registry, and `NSWindow` zero-self-occlusion / non-activating helpers.
+
+#![allow(unsafe_code)]
+
+use std::collections::HashSet;
+use std::ffi::{c_char, c_void};
+use std::ptr::null_mut;
+use std::sync::{OnceLock, RwLock};
 
 use skydive_proto::{InteractiveNode, MouseButton};
 
 use crate::capture::CapturedRgbaFrame;
 use crate::coordinates::DisplayInfo;
+use crate::macos_accessibility::MacOsAccessibilityProvider;
+use crate::macos_capture::{CGPoint, MacOsDesktopCapture, MacOsDisplayTopology};
 use crate::magic_tag::SyntheticEventTag;
 use crate::traits::{
     AccessibilityProvider, AccessibilitySnapshot, DisplayTopologyProvider, InputInjector,
     PlatformError, ScreenCaptureProvider,
 };
 
-/// macOS platform backend handle (compiled on `target_os = "macos"`).
+type CGEventRef = *mut c_void;
+type CGEventSourceRef = *mut c_void;
+type CFTypeRef = *const c_void;
+
+/// `kCGEventSourceStateHIDSystemState` (1).
+const K_CG_EVENT_SOURCE_STATE_HID: u32 = 1;
+/// `kCGHIDEventTap` (0).
+const K_CG_HID_EVENT_TAP: u32 = 0;
+/// `kCGEventSourceUserData` (42).
+const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
+/// `kCGMouseEventClickState` (1).
+const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+/// `kCGScrollEventUnitLine` (1).
+const K_CG_SCROLL_EVENT_UNIT_LINE: u32 = 1;
+
+const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
+const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
+const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
+const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
+const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
+
+const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
+const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
+const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
+
+const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
+const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
+const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+
+/// Maximum UTF-16 code units per `CGEventKeyboardSetUnicodeString` call (Apple documented limit = 20).
+const MAX_UNICODE_CHUNK: usize = 20;
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGEventSourceCreate(state_id: u32) -> CGEventSourceRef;
+    fn CGEventCreateMouseEvent(
+        source: CGEventSourceRef,
+        mouse_type: u32,
+        mouse_cursor_position: CGPoint,
+        mouse_button: u32,
+    ) -> CGEventRef;
+    fn CGEventCreateScrollWheelEvent(
+        source: CGEventSourceRef,
+        units: u32,
+        wheel_count: u32,
+        wheel1: i32,
+        ...
+    ) -> CGEventRef;
+    fn CGEventCreateKeyboardEvent(
+        source: CGEventSourceRef,
+        virtual_key: u16,
+        key_down: bool,
+    ) -> CGEventRef;
+    fn CGEventKeyboardSetUnicodeString(
+        event: CGEventRef,
+        string_length: usize,
+        unicode_string: *const u16,
+    );
+    fn CGEventSetFlags(event: CGEventRef, flags: u64);
+    fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+    fn CGEventPost(tap: u32, event: CGEventRef);
+    fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
+    fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(cf: CFTypeRef);
+}
+
+#[link(name = "objc")]
+unsafe extern "C" {
+    fn sel_registerName(name: *const c_char) -> *const c_void;
+    fn objc_msgSend();
+}
+
+static EXCLUDED_WINDOWS: OnceLock<RwLock<HashSet<u32>>> = OnceLock::new();
+
+fn excluded_windows_set() -> &'static RwLock<HashSet<u32>> {
+    EXCLUDED_WINDOWS.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+/// Registers an own `CGWindowID` (HUD or overlay) to be excluded from screen capture.
+pub fn register_excluded_window_id(window_id: u32) {
+    if window_id == 0 {
+        return;
+    }
+    let mut guard = excluded_windows_set()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.insert(window_id);
+}
+
+/// Unregisters a previously excluded `CGWindowID`.
+pub fn unregister_excluded_window_id(window_id: u32) {
+    let mut guard = excluded_windows_set()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.remove(&window_id);
+}
+
+/// Returns a snapshot of all currently excluded `CGWindowID`s.
+pub fn excluded_window_ids() -> Vec<u32> {
+    let guard = excluded_windows_set()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.iter().copied().collect()
+}
+
+/// macOS TCC permission status for `open-skydive`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MacOsTccStatus {
+    /// Whether Screen Recording (`CGPreflightScreenCaptureAccess`) is granted.
+    pub screen_recording: bool,
+    /// Whether Accessibility (`AXIsProcessTrusted`) is granted.
+    pub accessibility: bool,
+}
+
+/// Queries current macOS Screen Recording and Accessibility TCC permissions.
+pub fn check_tcc_permissions() -> MacOsTccStatus {
+    MacOsTccStatus {
+        screen_recording: MacOsDesktopCapture::has_screen_recording_permission(),
+        accessibility: MacOsAccessibilityProvider::is_trusted(),
+    }
+}
+
+/// Excludes a native `NSWindow*` from OS screen capture by setting `NSWindowSharingNone` (`0`)
+/// and registering its `windowNumber` (`CGWindowID`) in the capture exclusion list.
+pub fn exclude_ns_window_from_capture(ns_window_ptr: isize) -> Result<(), PlatformError> {
+    if ns_window_ptr == 0 {
+        return Err(PlatformError::WindowExclusion(
+            "null NSWindow pointer".to_owned(),
+        ));
+    }
+    let obj = ns_window_ptr as *mut c_void;
+    // SAFETY: Caller supplies a valid `NSWindow*` owned by the current process on the main thread.
+    unsafe {
+        let sel_sharing = sel_registerName(c"setSharingType:".as_ptr());
+        let send_u64: unsafe extern "C" fn(*mut c_void, *const c_void, u64) =
+            std::mem::transmute(objc_msgSend as *const ());
+        // `NSWindowSharingNone = 0` prevents screen capture / window sharing from seeing this window.
+        send_u64(obj, sel_sharing, 0);
+
+        let sel_win_num = sel_registerName(c"windowNumber".as_ptr());
+        let send_isize: unsafe extern "C" fn(*mut c_void, *const c_void) -> isize =
+            std::mem::transmute(objc_msgSend as *const ());
+        let win_num = send_isize(obj, sel_win_num);
+        if let Ok(wid) = u32::try_from(win_num)
+            && wid > 0
+        {
+            register_excluded_window_id(wid);
+        }
+    }
+    Ok(())
+}
+
+/// Applies floating topmost HUD properties (`NSFloatingWindowLevel`, joins all spaces,
+/// non-activating panel behavior where supported) and excludes the HUD `NSWindow*` from capture.
+pub fn apply_non_activating_hud_window(ns_window_ptr: isize) -> Result<(), PlatformError> {
+    if ns_window_ptr == 0 {
+        return Err(PlatformError::WindowExclusion(
+            "null NSWindow pointer".to_owned(),
+        ));
+    }
+    let obj = ns_window_ptr as *mut c_void;
+    // SAFETY: Caller supplies a valid `NSWindow*` on the main thread.
+    unsafe {
+        let send_isize: unsafe extern "C" fn(*mut c_void, *const c_void, isize) =
+            std::mem::transmute(objc_msgSend as *const ());
+        let send_u64: unsafe extern "C" fn(*mut c_void, *const c_void, u64) =
+            std::mem::transmute(objc_msgSend as *const ());
+        let send_bool: unsafe extern "C" fn(*mut c_void, *const c_void, bool) =
+            std::mem::transmute(objc_msgSend as *const ());
+
+        // `NSFloatingWindowLevel = 3` keeps HUD above normal target apps.
+        send_isize(obj, sel_registerName(c"setLevel:".as_ptr()), 3);
+        // `NSWindowCollectionBehaviorCanJoinAllSpaces (1 << 0) | FullScreenAuxiliary (1 << 8)`
+        send_u64(
+            obj,
+            sel_registerName(c"setCollectionBehavior:".as_ptr()),
+            (1 << 0) | (1 << 8),
+        );
+        send_bool(
+            obj,
+            sel_registerName(c"setHidesOnDeactivate:".as_ptr()),
+            false,
+        );
+    }
+    exclude_ns_window_from_capture(ns_window_ptr)
+}
+
+/// Applies full-screen click-through overlay properties (`ignoresMouseEvents = true`,
+/// screen-saver level above apps) and excludes the overlay `NSWindow*` from capture.
+pub fn apply_click_through_overlay_window(ns_window_ptr: isize) -> Result<(), PlatformError> {
+    if ns_window_ptr == 0 {
+        return Err(PlatformError::WindowExclusion(
+            "null NSWindow pointer".to_owned(),
+        ));
+    }
+    let obj = ns_window_ptr as *mut c_void;
+    // SAFETY: Caller supplies a valid `NSWindow*` on the main thread.
+    unsafe {
+        let send_isize: unsafe extern "C" fn(*mut c_void, *const c_void, isize) =
+            std::mem::transmute(objc_msgSend as *const ());
+        let send_u64: unsafe extern "C" fn(*mut c_void, *const c_void, u64) =
+            std::mem::transmute(objc_msgSend as *const ());
+        let send_bool: unsafe extern "C" fn(*mut c_void, *const c_void, bool) =
+            std::mem::transmute(objc_msgSend as *const ());
+
+        // `NSStatusWindowLevel = 25` keeps annotations above standard windows.
+        send_isize(obj, sel_registerName(c"setLevel:".as_ptr()), 25);
+        send_u64(
+            obj,
+            sel_registerName(c"setCollectionBehavior:".as_ptr()),
+            (1 << 0) | (1 << 8),
+        );
+        send_bool(
+            obj,
+            sel_registerName(c"setIgnoresMouseEvents:".as_ptr()),
+            true,
+        );
+        send_bool(
+            obj,
+            sel_registerName(c"setHidesOnDeactivate:".as_ptr()),
+            false,
+        );
+    }
+    exclude_ns_window_from_capture(ns_window_ptr)
+}
+
+/// Splits a UTF-8 string into UTF-16 chunks (<= 20 code units each) suitable for
+/// `CGEventKeyboardSetUnicodeString`, preserving UTF-16 surrogate pairs for Emoji/supplementary chars.
+pub fn chunk_utf16_for_cgevent(text: &str) -> Vec<Vec<u16>> {
+    let mut chunks = Vec::new();
+    let mut current = Vec::with_capacity(MAX_UNICODE_CHUNK);
+    for ch in text.chars() {
+        let mut buf = [0u16; 2];
+        let encoded = ch.encode_utf16(&mut buf);
+        if current.len() + encoded.len() > MAX_UNICODE_CHUNK && !current.is_empty() {
+            chunks.push(std::mem::take(&mut current));
+        }
+        current.extend_from_slice(encoded);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+fn current_mouse_location() -> CGPoint {
+    // SAFETY: `CGEventCreate(null)` returns a transient event holding the current cursor position.
+    let ev = unsafe { CGEventCreate(null_mut()) };
+    if ev.is_null() {
+        return CGPoint::default();
+    }
+    // SAFETY: `ev` is non-null and released immediately after reading its location.
+    unsafe {
+        let p = CGEventGetLocation(ev);
+        CFRelease(ev.cast_const());
+        p
+    }
+}
+
+#[allow(clippy::cast_possible_wrap)]
+fn stamp_and_post(ev: CGEventRef, tag: SyntheticEventTag) -> Result<(), PlatformError> {
+    if ev.is_null() {
+        return Err(PlatformError::InputInjection(
+            "CoreGraphics returned null CGEventRef".to_owned(),
+        ));
+    }
+    // SAFETY: `ev` is valid and owned by this function; released right after posting.
+    unsafe {
+        CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, tag.as_u64() as i64);
+        CGEventPost(K_CG_HID_EVENT_TAP, ev);
+        CFRelease(ev.cast_const());
+    }
+    Ok(())
+}
+
+fn create_event_source() -> CGEventSourceRef {
+    // SAFETY: Read-only HID event source allocation (caller releases if non-null).
+    unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID) }
+}
+
+fn release_source(src: CGEventSourceRef) {
+    if !src.is_null() {
+        // SAFETY: `src` is an owned `CGEventSourceRef`.
+        unsafe { CFRelease(src.cast_const()) };
+    }
+}
+
+/// macOS native `InputInjector` backed by `CoreGraphics` `CGEventPost` stamped with
+/// `kCGEventSourceUserData`.
+#[derive(Debug, Clone)]
+pub struct MacOsInputInjector {
+    tag: SyntheticEventTag,
+}
+
+impl MacOsInputInjector {
+    /// Creates a new macOS input injector carrying `tag` for `CGEventSourceUserData`.
+    pub const fn new(tag: SyntheticEventTag) -> Self {
+        Self { tag }
+    }
+}
+
+impl InputInjector for MacOsInputInjector {
+    fn event_tag(&self) -> SyntheticEventTag {
+        self.tag
+    }
+
+    fn move_cursor(&self, x: f32, y: f32) -> Result<(), PlatformError> {
+        let src = create_event_source();
+        let pt = CGPoint {
+            x: f64::from(x),
+            y: f64::from(y),
+        };
+        // SAFETY: `CGEventCreateMouseEvent` accepts null or valid `CGEventSourceRef`.
+        let ev = unsafe {
+            CGEventCreateMouseEvent(src, K_CG_EVENT_MOUSE_MOVED, pt, K_CG_MOUSE_BUTTON_LEFT)
+        };
+        release_source(src);
+        stamp_and_post(ev, self.tag)
+    }
+
+    fn click(&self, button: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError> {
+        let pt = match at {
+            Some((x, y)) => CGPoint {
+                x: f64::from(x),
+                y: f64::from(y),
+            },
+            None => current_mouse_location(),
+        };
+        let (down_type, up_type, cg_btn, clicks) = match button {
+            MouseButton::Left => (
+                K_CG_EVENT_LEFT_MOUSE_DOWN,
+                K_CG_EVENT_LEFT_MOUSE_UP,
+                K_CG_MOUSE_BUTTON_LEFT,
+                1,
+            ),
+            MouseButton::Double => (
+                K_CG_EVENT_LEFT_MOUSE_DOWN,
+                K_CG_EVENT_LEFT_MOUSE_UP,
+                K_CG_MOUSE_BUTTON_LEFT,
+                2,
+            ),
+            MouseButton::Right => (
+                K_CG_EVENT_RIGHT_MOUSE_DOWN,
+                K_CG_EVENT_RIGHT_MOUSE_UP,
+                K_CG_MOUSE_BUTTON_RIGHT,
+                1,
+            ),
+            MouseButton::Middle => (
+                K_CG_EVENT_OTHER_MOUSE_DOWN,
+                K_CG_EVENT_OTHER_MOUSE_UP,
+                K_CG_MOUSE_BUTTON_CENTER,
+                1,
+            ),
+        };
+
+        let src = create_event_source();
+        for click_state in 1..=clicks {
+            // SAFETY: Standard CoreGraphics mouse down + up event creation.
+            let down = unsafe { CGEventCreateMouseEvent(src, down_type, pt, cg_btn) };
+            let up = unsafe { CGEventCreateMouseEvent(src, up_type, pt, cg_btn) };
+            if click_state > 1 {
+                if !down.is_null() {
+                    // SAFETY: Setting `kCGMouseEventClickState` on a valid mouse event.
+                    unsafe {
+                        CGEventSetIntegerValueField(
+                            down,
+                            K_CG_MOUSE_EVENT_CLICK_STATE,
+                            click_state,
+                        );
+                    }
+                }
+                if !up.is_null() {
+                    // SAFETY: Same for mouse-up.
+                    unsafe {
+                        CGEventSetIntegerValueField(up, K_CG_MOUSE_EVENT_CLICK_STATE, click_state);
+                    }
+                }
+            }
+            stamp_and_post(down, self.tag)?;
+            stamp_and_post(up, self.tag)?;
+        }
+        release_source(src);
+        Ok(())
+    }
+
+    fn scroll(&self, dy: i32, dx: i32) -> Result<(), PlatformError> {
+        let src = create_event_source();
+        // SAFETY: Variadic `CGEventCreateScrollWheelEvent` with `wheel_count = 2` takes `(wheel1, wheel2)`.
+        let ev =
+            unsafe { CGEventCreateScrollWheelEvent(src, K_CG_SCROLL_EVENT_UNIT_LINE, 2, dy, dx) };
+        release_source(src);
+        stamp_and_post(ev, self.tag)
+    }
+
+    fn inject_unicode_text(&self, text: &str) -> Result<(), PlatformError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let chunks = chunk_utf16_for_cgevent(text);
+        let src = create_event_source();
+        for chunk in chunks {
+            // SAFETY: Key event with virtual keycode 0 carrying explicit UTF-16 Unicode payload.
+            let down = unsafe { CGEventCreateKeyboardEvent(src, 0, true) };
+            let up = unsafe { CGEventCreateKeyboardEvent(src, 0, false) };
+            if !down.is_null() {
+                // SAFETY: `chunk` is a valid UTF-16 slice alive during `CGEventKeyboardSetUnicodeString`.
+                unsafe { CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr()) };
+            }
+            if !up.is_null() {
+                // SAFETY: Same for key-up.
+                unsafe { CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr()) };
+            }
+            stamp_and_post(down, self.tag)?;
+            stamp_and_post(up, self.tag)?;
+        }
+        release_source(src);
+        Ok(())
+    }
+
+    fn press_key(&self, key: &str) -> Result<(), PlatformError> {
+        let vk = map_key_to_macos_vk(key).ok_or_else(|| {
+            PlatformError::InputInjection(format!("unsupported macOS key `{key}`"))
+        })?;
+        let src = create_event_source();
+        // SAFETY: Valid virtual keycode for `CGEventCreateKeyboardEvent`.
+        let down = unsafe { CGEventCreateKeyboardEvent(src, vk, true) };
+        let up = unsafe { CGEventCreateKeyboardEvent(src, vk, false) };
+        release_source(src);
+        stamp_and_post(down, self.tag)?;
+        stamp_and_post(up, self.tag)
+    }
+
+    fn hotkey(&self, keys: &[String]) -> Result<(), PlatformError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut flags: u64 = 0;
+        let mut primary_vk: Option<u16> = None;
+
+        for k in keys {
+            if let Some(flag) = modifier_flag_for_key(k) {
+                flags |= flag;
+            } else if let Some(vk) = map_key_to_macos_vk(k) {
+                primary_vk = Some(vk);
+            } else {
+                return Err(PlatformError::InputInjection(format!(
+                    "unsupported macOS hotkey component `{k}`"
+                )));
+            }
+        }
+
+        let Some(vk) = primary_vk else {
+            return Ok(());
+        };
+
+        let src = create_event_source();
+        // SAFETY: Valid virtual keycode and modifier flags.
+        let down = unsafe { CGEventCreateKeyboardEvent(src, vk, true) };
+        let up = unsafe { CGEventCreateKeyboardEvent(src, vk, false) };
+        release_source(src);
+
+        if !down.is_null() {
+            // SAFETY: `down` is non-null.
+            unsafe { CGEventSetFlags(down, flags) };
+        }
+        if !up.is_null() {
+            // SAFETY: `up` is non-null.
+            unsafe { CGEventSetFlags(up, flags) };
+        }
+        stamp_and_post(down, self.tag)?;
+        stamp_and_post(up, self.tag)
+    }
+
+    fn release_all(&self) -> Result<(), PlatformError> {
+        let src = create_event_source();
+        // Release Shift (56), Control (59), Option (58), Command (55).
+        for vk in [56u16, 59, 58, 55] {
+            // SAFETY: Posting key-up for standard modifier keys.
+            let up = unsafe { CGEventCreateKeyboardEvent(src, vk, false) };
+            let _ = stamp_and_post(up, self.tag);
+        }
+        release_source(src);
+        Ok(())
+    }
+}
+
+fn modifier_flag_for_key(key: &str) -> Option<u64> {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "shift" => Some(K_CG_EVENT_FLAG_MASK_SHIFT),
+        "ctrl" | "control" => Some(K_CG_EVENT_FLAG_MASK_CONTROL),
+        "alt" | "opt" | "option" => Some(K_CG_EVENT_FLAG_MASK_ALTERNATE),
+        "cmd" | "command" | "meta" | "super" | "win" => Some(K_CG_EVENT_FLAG_MASK_COMMAND),
+        _ => None,
+    }
+}
+
+/// Maps normalized DSL key names to macOS ANSI virtual keycodes (`HIToolbox/Events.h`).
+pub fn map_key_to_macos_vk(key: &str) -> Option<u16> {
+    let lower = key.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "a" => Some(0x00),
+        "s" => Some(0x01),
+        "d" => Some(0x02),
+        "f" => Some(0x03),
+        "h" => Some(0x04),
+        "g" => Some(0x05),
+        "z" => Some(0x06),
+        "x" => Some(0x07),
+        "c" => Some(0x08),
+        "v" => Some(0x09),
+        "b" => Some(0x0B),
+        "q" => Some(0x0C),
+        "w" => Some(0x0D),
+        "e" => Some(0x0E),
+        "r" => Some(0x0F),
+        "y" => Some(0x10),
+        "t" => Some(0x11),
+        "1" => Some(0x12),
+        "2" => Some(0x13),
+        "3" => Some(0x14),
+        "4" => Some(0x15),
+        "6" => Some(0x16),
+        "5" => Some(0x17),
+        "=" | "equal" | "plus" => Some(0x18),
+        "9" => Some(0x19),
+        "7" => Some(0x1A),
+        "-" | "minus" => Some(0x1B),
+        "8" => Some(0x1C),
+        "0" => Some(0x1D),
+        "]" => Some(0x1E),
+        "o" => Some(0x1F),
+        "u" => Some(0x20),
+        "[" => Some(0x21),
+        "i" => Some(0x22),
+        "p" => Some(0x23),
+        "return" | "enter" => Some(0x24),
+        "l" => Some(0x25),
+        "j" => Some(0x26),
+        "'" => Some(0x27),
+        "k" => Some(0x28),
+        ";" => Some(0x29),
+        "\\" => Some(0x2A),
+        "," | "comma" => Some(0x2B),
+        "/" | "slash" => Some(0x2C),
+        "n" => Some(0x2D),
+        "m" => Some(0x2E),
+        "." | "period" => Some(0x2F),
+        "tab" => Some(0x30),
+        "space" | " " => Some(0x31),
+        "`" => Some(0x32),
+        "backspace" | "delete" => Some(0x33),
+        "escape" | "esc" => Some(0x35),
+        "cmd" | "command" | "meta" | "super" | "win" => Some(0x37),
+        "shift" => Some(0x38),
+        "alt" | "opt" | "option" => Some(0x3A),
+        "ctrl" | "control" => Some(0x3B),
+        "f5" => Some(0x60),
+        "f6" => Some(0x61),
+        "f7" => Some(0x62),
+        "f3" => Some(0x63),
+        "f8" => Some(0x64),
+        "f9" => Some(0x65),
+        "f11" => Some(0x67),
+        "f10" => Some(0x6D),
+        "f12" => Some(0x6F),
+        "home" => Some(0x73),
+        "pageup" | "page_up" => Some(0x74),
+        "forwarddelete" | "del" => Some(0x75),
+        "f4" => Some(0x76),
+        "end" => Some(0x77),
+        "f2" => Some(0x78),
+        "pagedown" | "page_down" => Some(0x79),
+        "f1" => Some(0x7A),
+        "left" | "arrowleft" => Some(0x7B),
+        "right" | "arrowright" => Some(0x7C),
+        "down" | "arrowdown" => Some(0x7D),
+        "up" | "arrowup" => Some(0x7E),
+        _ => None,
+    }
+}
+
+/// Unified macOS platform backend handle delegating to `MacOsInputInjector`,
+/// `MacOsAccessibilityProvider`, `MacOsDisplayTopology`, and `MacOsDesktopCapture`.
 #[derive(Debug, Clone)]
 pub struct MacOsPlatform {
-    tag: SyntheticEventTag,
+    injector: MacOsInputInjector,
+    accessibility: MacOsAccessibilityProvider,
+    topology: MacOsDisplayTopology,
+    capture: MacOsDesktopCapture,
 }
 
 impl MacOsPlatform {
     /// Creates a new macOS platform handle carrying `tag` for `CGEventSourceUserData`.
     pub const fn new(tag: SyntheticEventTag) -> Self {
-        Self { tag }
+        Self {
+            injector: MacOsInputInjector::new(tag),
+            accessibility: MacOsAccessibilityProvider::new(),
+            topology: MacOsDisplayTopology::new(),
+            capture: MacOsDesktopCapture::new(),
+        }
     }
 
     /// Returns the `CGEventSourceUserData` magic tag.
     pub const fn event_tag(&self) -> SyntheticEventTag {
-        self.tag
+        self.injector.tag
     }
 }
 
 impl InputInjector for MacOsPlatform {
     fn event_tag(&self) -> SyntheticEventTag {
-        self.tag
+        self.injector.event_tag()
     }
 
-    fn move_cursor(&self, _x: f32, _y: f32) -> Result<(), PlatformError> {
-        Err(PlatformError::Unsupported(
-            "CGEvent cursor move requires macOS host build",
-        ))
+    fn move_cursor(&self, x: f32, y: f32) -> Result<(), PlatformError> {
+        self.injector.move_cursor(x, y)
     }
 
-    fn click(&self, _button: MouseButton, _at: Option<(f32, f32)>) -> Result<(), PlatformError> {
-        Err(PlatformError::Unsupported(
-            "CGEvent click requires macOS host build",
-        ))
+    fn click(&self, button: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError> {
+        self.injector.click(button, at)
     }
 
-    fn scroll(&self, _dy: i32, _dx: i32) -> Result<(), PlatformError> {
-        Err(PlatformError::Unsupported(
-            "CGEvent scroll requires macOS host build",
-        ))
+    fn scroll(&self, dy: i32, dx: i32) -> Result<(), PlatformError> {
+        self.injector.scroll(dy, dx)
     }
 
-    fn inject_unicode_text(&self, _text: &str) -> Result<(), PlatformError> {
-        Err(PlatformError::Unsupported(
-            "CGEvent Unicode injection requires macOS host build",
-        ))
+    fn inject_unicode_text(&self, text: &str) -> Result<(), PlatformError> {
+        self.injector.inject_unicode_text(text)
     }
 
-    fn press_key(&self, _key: &str) -> Result<(), PlatformError> {
-        Err(PlatformError::Unsupported(
-            "CGEvent key press requires macOS host build",
-        ))
+    fn press_key(&self, key: &str) -> Result<(), PlatformError> {
+        self.injector.press_key(key)
     }
 
-    fn hotkey(&self, _keys: &[String]) -> Result<(), PlatformError> {
-        Err(PlatformError::Unsupported(
-            "CGEvent hotkey requires macOS host build",
-        ))
+    fn hotkey(&self, keys: &[String]) -> Result<(), PlatformError> {
+        self.injector.hotkey(keys)
     }
 
     fn release_all(&self) -> Result<(), PlatformError> {
-        Ok(())
+        self.injector.release_all()
     }
 }
 
 impl AccessibilityProvider for MacOsPlatform {
-    fn element_at_point(&self, _x: f32, _y: f32) -> Result<Option<InteractiveNode>, PlatformError> {
-        Err(PlatformError::Unsupported(
-            "AXUIElementCopyElementAtPosition requires macOS host build",
-        ))
+    fn element_at_point(&self, x: f32, y: f32) -> Result<Option<InteractiveNode>, PlatformError> {
+        self.accessibility.element_at_point(x, y)
     }
 
     fn inspect_frontmost(&self) -> Result<AccessibilitySnapshot, PlatformError> {
-        Err(PlatformError::Unsupported(
-            "AXUIElement inspection requires macOS host build",
-        ))
+        self.accessibility.inspect_frontmost()
+    }
+
+    fn frontmost_app_name(&self) -> Option<String> {
+        self.accessibility.frontmost_app_name()
+    }
+
+    fn is_focused_password(&self) -> bool {
+        self.accessibility.is_focused_password()
     }
 }
 
 impl DisplayTopologyProvider for MacOsPlatform {
     fn displays(&self) -> Result<Vec<DisplayInfo>, PlatformError> {
-        Err(PlatformError::Unsupported(
-            "CGGetActiveDisplayList requires macOS host build",
-        ))
+        self.topology.displays()
     }
 }
 
 impl ScreenCaptureProvider for MacOsPlatform {
-    fn capture_display(&self, _display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
-        Err(PlatformError::Unsupported(
-            "ScreenCaptureKit SCStream requires macOS host build",
-        ))
+    fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+        self.capture.capture_display(display_id)
     }
 }

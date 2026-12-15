@@ -237,6 +237,44 @@ fn main() {
                 }
             }
 
+            #[cfg(target_os = "macos")]
+            {
+                if let Some(hud) = app.get_webview_window("hud") {
+                    if let Ok(Some(mon)) = hud.primary_monitor() {
+                        let sw = i32::try_from(mon.size().width).unwrap_or(1920);
+                        let x = ((sw - 620) / 2).max(16);
+                        let _ = hud.set_position(PhysicalPosition::new(x, 14));
+                    }
+                    if let Ok(ns_win) = hud.ns_window() {
+                        let _ = skydive_desktop::configure_hud_window(ns_win as isize);
+                    }
+                }
+                if let Some(overlay) = app.get_webview_window("overlay") {
+                    let _ = overlay.set_ignore_cursor_events(true);
+                    if let Ok(ns_win) = overlay.ns_window() {
+                        let _ = skydive_desktop::configure_overlay_window(ns_win as isize);
+                    }
+                }
+
+                let app_handle_yield = app.handle().clone();
+                if let Ok(monitor) = skydive_platform::macos_hook::MacOsPhysicalInputMonitor::start(
+                    tag,
+                    move |action| {
+                        if action != YieldAction::IgnoreSynthetic {
+                            human_flag_hook.store(true, Ordering::Release);
+                            let _ = app_handle_yield.emit(
+                                UI_EVENT_NAME,
+                                DesktopUiEvent::HumanYield {
+                                    aborted: action == YieldAction::AbortDoubleEsc,
+                                },
+                            );
+                        }
+                    },
+                ) {
+                    app.manage(monitor);
+                }
+            }
+
             if let Some(goal) = opts.goal {
                 let app_handle = app.handle().clone();
                 let max_steps = opts.max_steps;
@@ -259,8 +297,7 @@ fn main() {
                     );
 
                     let started = Instant::now();
-                    if let Some((capture, a11y, injector, mapper)) =
-                        build_windows_executor_deps(tag)
+                    if let Some((capture, a11y, injector, mapper)) = build_native_executor_deps(tag)
                     {
                         let trace_logger = SessionTraceLogger::create_default("skydive-desktop")
                             .ok()
@@ -466,7 +503,7 @@ type DesktopNativeDeps = (
 );
 
 #[cfg(target_os = "windows")]
-fn build_windows_executor_deps(tag: SyntheticEventTag) -> Option<DesktopNativeDeps> {
+fn build_native_executor_deps(tag: SyntheticEventTag) -> Option<DesktopNativeDeps> {
     use skydive_platform::DisplayTopologyProvider as _;
 
     skydive_platform::windows::enable_per_monitor_dpi_v2();
@@ -481,7 +518,22 @@ fn build_windows_executor_deps(tag: SyntheticEventTag) -> Option<DesktopNativeDe
     ))
 }
 
-#[cfg(not(target_os = "windows"))]
-fn build_windows_executor_deps(_tag: SyntheticEventTag) -> Option<DesktopNativeDeps> {
+#[cfg(target_os = "macos")]
+fn build_native_executor_deps(tag: SyntheticEventTag) -> Option<DesktopNativeDeps> {
+    use skydive_platform::DisplayTopologyProvider as _;
+
+    let displays = skydive_platform::macos_capture::MacOsDisplayTopology::new()
+        .displays()
+        .ok()?;
+    Some((
+        Arc::new(skydive_platform::macos_capture::MacOsDesktopCapture::new()),
+        Arc::new(skydive_platform::macos_accessibility::MacOsAccessibilityProvider::new()),
+        Arc::new(skydive_platform::macos::MacOsInputInjector::new(tag)),
+        CoordinateMapper::new(displays),
+    ))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn build_native_executor_deps(_tag: SyntheticEventTag) -> Option<DesktopNativeDeps> {
     None
 }

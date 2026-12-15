@@ -357,6 +357,42 @@ mod tests {
         srv.abort();
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn acceptance_live_macos_capture_webp_and_settlement() {
+        use skydive_platform::{
+            DisplayTopologyProvider as _, ScreenCaptureProvider as _, build_screen_frame_payload,
+        };
+
+        let topo = skydive_platform::macos_capture::MacOsDisplayTopology::new();
+        let displays = topo.displays().unwrap();
+        assert!(!displays.is_empty());
+        assert!(displays[0].is_primary);
+
+        let cap = skydive_platform::macos_capture::MacOsDesktopCapture::new();
+        if let Ok(frame) = cap.capture_display(0) {
+            let mut det = SettlementDetector::default();
+            let (payload, _diff) = build_screen_frame_payload(&frame, &mut det, 1440).unwrap();
+            assert_eq!(&payload.webp_bytes[..4], b"RIFF");
+            assert_eq!(&payload.webp_bytes[8..12], b"WEBP");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn acceptance_live_macos_event_tap_lifecycle() {
+        let tag = SyntheticEventTag::for_current_process();
+        if skydive_platform::macos_accessibility::MacOsAccessibilityProvider::is_trusted() {
+            let monitor =
+                skydive_platform::macos_hook::MacOsPhysicalInputMonitor::start(tag, |_action| {});
+            assert!(
+                monitor.is_ok(),
+                "CGEventTap should start when Accessibility is trusted: {monitor:?}"
+            );
+            drop(monitor);
+        }
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn acceptance_live_windows_capture_webp_and_settlement() {

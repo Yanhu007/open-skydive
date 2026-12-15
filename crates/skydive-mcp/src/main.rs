@@ -102,7 +102,27 @@ fn build_native_providers(tag: SyntheticEventTag, dry_run: bool) -> NativeProvid
     (Some(capture), Some(a11y), Some(injector), Some(mapper))
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn build_native_providers(tag: SyntheticEventTag, dry_run: bool) -> NativeProviders {
+    use skydive_platform::DisplayTopologyProvider as _;
+
+    let capture: Arc<dyn ScreenCaptureProvider> =
+        Arc::new(skydive_platform::macos_capture::MacOsDesktopCapture::new());
+    let a11y: Arc<dyn AccessibilityProvider> =
+        Arc::new(skydive_platform::macos_accessibility::MacOsAccessibilityProvider::new());
+    if dry_run {
+        return (Some(capture), Some(a11y), None, None);
+    }
+    let displays = skydive_platform::macos_capture::MacOsDisplayTopology::new()
+        .displays()
+        .unwrap_or_default();
+    let mapper = CoordinateMapper::new(displays);
+    let injector: Arc<dyn InputInjector> =
+        Arc::new(skydive_platform::macos::MacOsInputInjector::new(tag));
+    (Some(capture), Some(a11y), Some(injector), Some(mapper))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn build_native_providers(_tag: SyntheticEventTag, _dry_run: bool) -> NativeProviders {
     (None, None, None, None)
 }
@@ -122,7 +142,22 @@ fn start_yield_monitor(
     .ok()
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn start_yield_monitor(
+    tag: SyntheticEventTag,
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    dry_run: bool,
+) -> Option<skydive_platform::macos_hook::MacOsPhysicalInputMonitor> {
+    if dry_run {
+        return None;
+    }
+    skydive_platform::macos_hook::MacOsPhysicalInputMonitor::start(tag, move |_action| {
+        flag.store(true, Ordering::Release);
+    })
+    .ok()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn start_yield_monitor(
     _tag: SyntheticEventTag,
     _flag: Arc<std::sync::atomic::AtomicBool>,

@@ -27,8 +27,31 @@ pub fn configure_overlay_window(hwnd: isize) -> Result<(), skydive_platform::Pla
     skydive_platform::windows::apply_click_through_overlay_styles(hwnd)
 }
 
-/// Applies OS-level screen-capture exclusion on non-Windows targets (macOS uses `SCContentFilter`).
-#[cfg(not(target_os = "windows"))]
+/// Applies OS-level screen-capture exclusion on macOS (`NSWindowSharingNone` + `CGWindowID`
+/// registration).
+#[cfg(target_os = "macos")]
+pub fn enforce_zero_self_occlusion(
+    ns_window_ptr: isize,
+) -> Result<(), skydive_platform::PlatformError> {
+    skydive_platform::macos::exclude_ns_window_from_capture(ns_window_ptr)
+}
+
+/// Applies floating topmost HUD styles and capture exclusion on macOS.
+#[cfg(target_os = "macos")]
+pub fn configure_hud_window(ns_window_ptr: isize) -> Result<(), skydive_platform::PlatformError> {
+    skydive_platform::macos::apply_non_activating_hud_window(ns_window_ptr)
+}
+
+/// Applies full-screen click-through overlay styles and capture exclusion on macOS.
+#[cfg(target_os = "macos")]
+pub fn configure_overlay_window(
+    ns_window_ptr: isize,
+) -> Result<(), skydive_platform::PlatformError> {
+    skydive_platform::macos::apply_click_through_overlay_window(ns_window_ptr)
+}
+
+/// Applies OS-level screen-capture exclusion on other targets.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub fn enforce_zero_self_occlusion(
     _window_id: isize,
 ) -> Result<(), skydive_platform::PlatformError> {

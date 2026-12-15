@@ -84,9 +84,19 @@ async fn cmd_login(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             DevicePollStatus::Authorized(oauth_token) => {
                 let lease = auth.exchange_copilot_token(&oauth_token, 1).await?;
                 println!("Authorized! Set in your current shell (not saved to disk):");
-                println!("  $env:SKYDIVE_COPILOT_TOKEN = \"{}\"", lease.bearer_token);
-                if let Some(ep) = lease.endpoint {
-                    println!("  $env:SKYDIVE_COPILOT_ENDPOINT = \"{ep}\"");
+                #[cfg(target_os = "windows")]
+                {
+                    println!("  $env:SKYDIVE_COPILOT_TOKEN = \"{}\"", lease.bearer_token);
+                    if let Some(ep) = lease.endpoint {
+                        println!("  $env:SKYDIVE_COPILOT_ENDPOINT = \"{ep}\"");
+                    }
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    println!("  export SKYDIVE_COPILOT_TOKEN=\"{}\"", lease.bearer_token);
+                    if let Some(ep) = lease.endpoint {
+                        println!("  export SKYDIVE_COPILOT_ENDPOINT=\"{ep}\"");
+                    }
                 }
                 return Ok(());
             }
@@ -140,9 +150,61 @@ fn cmd_inspect() -> Result<(), Box<dyn std::error::Error>> {
             snap.interactive_nodes.len()
         );
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
-        println!("Live inspect is currently wired for Windows hosts.");
+        use skydive_platform::DisplayTopologyProvider as _;
+
+        let tcc = skydive_platform::macos::check_tcc_permissions();
+        println!(
+            "macOS TCC permissions: screen_recording={}, accessibility={}",
+            tcc.screen_recording, tcc.accessibility
+        );
+
+        let displays = skydive_platform::macos_capture::MacOsDisplayTopology::new().displays()?;
+        println!("Displays ({}):", displays.len());
+        for d in &displays {
+            println!(
+                "  [{}] {}x{} @ ({},{}) scale={:.2} primary={}",
+                d.id,
+                d.logical_width,
+                d.logical_height,
+                d.origin_x,
+                d.origin_y,
+                d.scale_factor,
+                d.is_primary
+            );
+        }
+
+        let cap = skydive_platform::macos_capture::MacOsDesktopCapture::new();
+        match cap.capture_display(0) {
+            Ok(raw) => {
+                let mut det = SettlementDetector::default();
+                let (payload, _) = build_screen_frame_payload(&raw, &mut det, 1440)?;
+                println!(
+                    "Captured display 0: {}x{} -> WebP {} bytes",
+                    payload.width,
+                    payload.height,
+                    payload.webp_bytes.len()
+                );
+            }
+            Err(err) => println!("Capture skipped/unavailable: {err}"),
+        }
+
+        let a11y = skydive_platform::macos_accessibility::MacOsAccessibilityProvider::new();
+        match a11y.inspect_frontmost() {
+            Ok(snap) => println!(
+                "Frontmost app: `{}` ({}x{}), interactive child nodes: {}",
+                snap.frontmost_app,
+                snap.window_bounds.width,
+                snap.window_bounds.height,
+                snap.interactive_nodes.len()
+            ),
+            Err(err) => println!("Accessibility skipped/unavailable: {err}"),
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        println!("Live inspect is currently wired for Windows and macOS hosts.");
     }
     Ok(())
 }
@@ -240,7 +302,27 @@ fn build_native_providers(tag: SyntheticEventTag, dry_run: bool) -> NativeProvid
     (Some(capture), Some(a11y), Some(injector), Some(mapper))
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn build_native_providers(tag: SyntheticEventTag, dry_run: bool) -> NativeProviders {
+    use skydive_platform::DisplayTopologyProvider as _;
+
+    let capture: Arc<dyn ScreenCaptureProvider> =
+        Arc::new(skydive_platform::macos_capture::MacOsDesktopCapture::new());
+    let a11y: Arc<dyn AccessibilityProvider> =
+        Arc::new(skydive_platform::macos_accessibility::MacOsAccessibilityProvider::new());
+    if dry_run {
+        return (Some(capture), Some(a11y), None, None);
+    }
+    let displays = skydive_platform::macos_capture::MacOsDisplayTopology::new()
+        .displays()
+        .unwrap_or_default();
+    let mapper = CoordinateMapper::new(displays);
+    let injector: Arc<dyn InputInjector> =
+        Arc::new(skydive_platform::macos::MacOsInputInjector::new(tag));
+    (Some(capture), Some(a11y), Some(injector), Some(mapper))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn build_native_providers(_tag: SyntheticEventTag, _dry_run: bool) -> NativeProviders {
     (None, None, None, None)
 }
@@ -260,7 +342,22 @@ fn start_yield_monitor(
     .ok()
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn start_yield_monitor(
+    tag: SyntheticEventTag,
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    dry_run: bool,
+) -> Option<skydive_platform::macos_hook::MacOsPhysicalInputMonitor> {
+    if dry_run {
+        return None;
+    }
+    skydive_platform::macos_hook::MacOsPhysicalInputMonitor::start(tag, move |_action| {
+        flag.store(true, Ordering::Release);
+    })
+    .ok()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn start_yield_monitor(
     _tag: SyntheticEventTag,
     _flag: Arc<std::sync::atomic::AtomicBool>,
