@@ -1,4 +1,6 @@
-//! Deterministic validation harness and automated benchmarks for `open-skydive`.
+//! Deterministic validation harness and community benchmark evaluators for `open-skydive`.
+
+pub mod grounding;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

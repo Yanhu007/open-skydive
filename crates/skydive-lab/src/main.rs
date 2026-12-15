@@ -1,13 +1,32 @@
-//! CLI runner printing all `skydive-lab` automated acceptance benchmark results.
+//! CLI runner for `skydive-lab` system acceptance benchmarks and community evaluation suites:
+//! - `skydive-lab` (default: 6 system acceptance benchmarks)
+//! - `skydive-lab eval-grounding [--dataset <json> --images <dir> --live --limit <n>]`
 
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use skydive_copilot::{CopilotResponsesClient, StaticTokenProvider};
+use skydive_lab::grounding::{
+    aggregate_grounding_report, builtin_grounding_smoke_samples, evaluate_grounding_live,
+    load_grounding_dataset, score_grounding_prediction,
+};
 use skydive_lab::{
     run_cjk_emoji_encoding_benchmark, run_human_yield_benchmark, run_local_sidecar_ttfa_benchmark,
     run_multi_dpi_grid_hit_benchmark, run_settlement_throughput_benchmark,
     run_zero_focus_steal_benchmark, run_zero_self_occlusion_benchmark,
 };
+use skydive_proto::HostAuthLease;
 
 #[tokio::main]
 async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("eval-grounding") => run_eval_grounding(&args[1..]).await,
+        _ => run_system_benchmarks().await,
+    }
+}
+
+async fn run_system_benchmarks() {
     let (hits, total) = run_multi_dpi_grid_hit_benchmark();
     let occluded = run_zero_self_occlusion_benchmark();
     let (keys_ok, keys_total) = run_zero_focus_steal_benchmark();
@@ -24,4 +43,79 @@ async fn main() {
     println!("  [5] Human Yield + Double-Esc    : {yield_dur:?} (threshold < 5ms)");
     println!("  [*] 16x16 Settlement (1440x900) : {settle_dur:?}");
     println!("  [6] Local Sidecar TTFA Overhead : {ttfa_dur:?}");
+}
+
+async fn run_eval_grounding(args: &[String]) {
+    let mut dataset_path: Option<PathBuf> = None;
+    let mut images_dir = PathBuf::from(".");
+    let mut live = false;
+    let mut limit: Option<usize> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dataset" if i + 1 < args.len() => {
+                dataset_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--images" if i + 1 < args.len() => {
+                images_dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--limit" if i + 1 < args.len() => {
+                limit = args[i + 1].parse().ok();
+                i += 2;
+            }
+            "--live" => {
+                live = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let report = if let Some(path) = dataset_path {
+        let samples = match load_grounding_dataset(&path) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(1);
+            }
+        };
+        if live {
+            let Ok(token) = std::env::var("SKYDIVE_COPILOT_TOKEN") else {
+                eprintln!("error: SKYDIVE_COPILOT_TOKEN must be set for --live");
+                std::process::exit(1);
+            };
+            let provider = Arc::new(StaticTokenProvider::from_lease(HostAuthLease {
+                bearer_token: token,
+                profile_generation: 1,
+                expires_at_unix_ms: u64::MAX,
+                endpoint: std::env::var("SKYDIVE_COPILOT_ENDPOINT").ok(),
+            }));
+            let client = Arc::new(
+                CopilotResponsesClient::new(provider).expect("failed to build Copilot client"),
+            );
+            evaluate_grounding_live(client, &samples, &images_dir, limit).await
+        } else {
+            let outcomes: Vec<_> = samples
+                .iter()
+                .take(limit.unwrap_or(samples.len()))
+                .map(|s| score_grounding_prediction(s, None, 0))
+                .collect();
+            aggregate_grounding_report(&outcomes)
+        }
+    } else {
+        let smoke = builtin_grounding_smoke_samples();
+        let outcomes: Vec<_> = smoke
+            .iter()
+            .map(|(s, p)| score_grounding_prediction(s, *p, 0))
+            .collect();
+        aggregate_grounding_report(&outcomes)
+    };
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).unwrap_or_default()
+    );
 }

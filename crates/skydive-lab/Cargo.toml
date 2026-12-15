@@ -9,7 +9,12 @@ publish.workspace = true
 [dependencies]
 axum.workspace = true
 bytes.workspace = true
+image.workspace = true
 reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+skydive-copilot.workspace = true
+skydive-guardian.workspace = true
 skydive-platform.workspace = true
 skydive-proto.workspace = true
 skydive-server.workspace = true

@@ -3280,7 +3280,12 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "bytes",
+ "image",
  "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "skydive-copilot",
+ "skydive-guardian",
  "skydive-platform",
  "skydive-proto",
  "skydive-server",
