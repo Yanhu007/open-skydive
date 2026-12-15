@@ -198,19 +198,24 @@ pub fn apply_non_activating_hud_window(ns_window_ptr: isize) -> Result<(), Platf
         let send_bool: unsafe extern "C" fn(*mut c_void, *const c_void, bool) =
             std::mem::transmute(objc_msgSend as *const ());
 
-        // `NSFloatingWindowLevel = 3` keeps HUD above normal target apps.
-        send_isize(obj, sel_registerName(c"setLevel:".as_ptr()), 3);
+        // `NSStatusWindowLevel + 1 = 26` keeps the HUD pill above both target apps and the overlay.
+        send_isize(obj, sel_registerName(c"setLevel:".as_ptr()), 26);
         // `NSWindowCollectionBehaviorCanJoinAllSpaces (1 << 0) | FullScreenAuxiliary (1 << 8)`
         send_u64(
             obj,
             sel_registerName(c"setCollectionBehavior:".as_ptr()),
             (1 << 0) | (1 << 8),
         );
+        send_bool(obj, sel_registerName(c"setOpaque:".as_ptr()), false);
         send_bool(
             obj,
             sel_registerName(c"setHidesOnDeactivate:".as_ptr()),
             false,
         );
+        // Show window without activating the app or stealing keyboard focus.
+        let send_void: unsafe extern "C" fn(*mut c_void, *const c_void) =
+            std::mem::transmute(objc_msgSend as *const ());
+        send_void(obj, sel_registerName(c"orderFrontRegardless".as_ptr()));
     }
     exclude_ns_window_from_capture(ns_window_ptr)
 }
@@ -232,6 +237,8 @@ pub fn apply_click_through_overlay_window(ns_window_ptr: isize) -> Result<(), Pl
             std::mem::transmute(objc_msgSend as *const ());
         let send_bool: unsafe extern "C" fn(*mut c_void, *const c_void, bool) =
             std::mem::transmute(objc_msgSend as *const ());
+        let send_void: unsafe extern "C" fn(*mut c_void, *const c_void) =
+            std::mem::transmute(objc_msgSend as *const ());
 
         // `NSStatusWindowLevel = 25` keeps annotations above standard windows.
         send_isize(obj, sel_registerName(c"setLevel:".as_ptr()), 25);
@@ -240,6 +247,8 @@ pub fn apply_click_through_overlay_window(ns_window_ptr: isize) -> Result<(), Pl
             sel_registerName(c"setCollectionBehavior:".as_ptr()),
             (1 << 0) | (1 << 8),
         );
+        send_bool(obj, sel_registerName(c"setOpaque:".as_ptr()), false);
+        send_bool(obj, sel_registerName(c"setHasShadow:".as_ptr()), false);
         send_bool(
             obj,
             sel_registerName(c"setIgnoresMouseEvents:".as_ptr()),
@@ -250,6 +259,7 @@ pub fn apply_click_through_overlay_window(ns_window_ptr: isize) -> Result<(), Pl
             sel_registerName(c"setHidesOnDeactivate:".as_ptr()),
             false,
         );
+        send_void(obj, sel_registerName(c"orderFrontRegardless".as_ptr()));
     }
     exclude_ns_window_from_capture(ns_window_ptr)
 }
