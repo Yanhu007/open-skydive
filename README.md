@@ -29,6 +29,7 @@ OpenAI's official `Skydive.app` (`com.openai.sky.dive`) demonstrated a major lea
 | [System Architecture & Core Engines](./docs/design/architecture.md) | Dual-plane architecture, `SkyLink v1` transport rationale, the five core performance/UX engines, safety `Guardian`, and multi-DPI coordinate contracts |
 | [Wire Protocol, DSL & Host Integration](./docs/design/protocol-and-host-integration.md) | Line-streamed Action DSL grammar, `SkyLink v1` binary/JSON wire schemas, MCP tool contracts (`Codex` / `Claude` / `DeepSeek`), and PM Studio `Host RPC` delegation |
 | [Workspace Layout & Implementation Roadmap](./docs/design/implementation-roadmap.md) | Rust Cargo workspace + Tauri v2 crate boundaries, parallel dependency graph, phased milestones (Phase 1 MVP vs. Phase 2 Voice), and `skydive-lab` benchmark acceptance |
+| [Implementation Plan & Delivery Checklist](./docs/design/implementation-checklist.md) | Stage 0–11 granular delivery checklist tracking completed baseline and remaining Phase 1 / Phase 2 milestones |
 | [Engineering Guidelines (`CLAUDE.md`)](./CLAUDE.md) | Repository conventions, architectural invariants, security/credential rules, and verification requirements for contributors and AI coding agents |
 
 ---
@@ -55,4 +56,4 @@ open-skydive/
 
 ## Status
 
-**Phase 0 — Research & Architecture Complete.** Ready to scaffold the Cargo workspace (`init-rust-workspace`) and begin parallel Phase 1 implementation.
+**Phase 1 Core Complete (Stages 0–4 landed).** See [Implementation Plan & Delivery Checklist](./docs/design/implementation-checklist.md) for current progress and upcoming stages (Stages 5–11).
