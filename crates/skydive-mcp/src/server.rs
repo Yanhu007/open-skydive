@@ -1,4 +1,4 @@
-//! JSON-RPC 2.0 MCP handler (`stdio` & Streamable HTTP) and PM Studio `HostRpcBridge`.
+//! JSON-RPC 2.0 MCP handler (`stdio` & Streamable HTTP) and `HostRpcBridge`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

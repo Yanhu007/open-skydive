@@ -1,5 +1,5 @@
 //! Zero-IO wire types: streaming single-line action DSL, `SkyLink v1` binary framing,
-//! control event schemas, and PM Studio Host RPC contracts.
+//! control event schemas, and bidirectional Host RPC contracts.
 
 pub mod dsl;
 pub mod events;

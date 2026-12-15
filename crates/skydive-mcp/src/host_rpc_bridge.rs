@@ -1,4 +1,4 @@
-//! PM Studio bidirectional `HostRpc` IPC framing and `<= 2 fps` `PiP` activity-frame throttler.
+//! Bidirectional `HostRpc` IPC framing and `<= 2 fps` `PiP` activity-frame throttler.
 
 use std::time::{Duration, Instant};
 

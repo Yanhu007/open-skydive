@@ -1,5 +1,5 @@
 //! GitHub OAuth Device Code standalone authentication, proactive Copilot token refresh,
-//! and PM Studio Host-delegated per-request [`TokenProvider`].
+//! and Host-delegated per-request [`TokenProvider`].
 
 use std::fmt;
 use std::future::Future;
@@ -220,14 +220,14 @@ impl GitHubDeviceAuthClient {
     }
 }
 
-/// Async callback signature for Host-delegated per-request auth (e.g. PM Studio `host.get_auth`).
+/// Async callback signature for Host-delegated per-request auth (`host.get_auth`).
 pub type HostLeaseFetcher = Arc<
     dyn Fn() -> Pin<Box<dyn Future<Output = Result<HostAuthLease, AuthError>> + Send>>
         + Send
         + Sync,
 >;
 
-/// Per-request [`TokenProvider`] backed by a Host RPC callback (e.g., PM Studio).
+/// Per-request [`TokenProvider`] backed by a Host RPC callback.
 ///
 /// Caches the short-lived lease strictly in memory, refreshes proactively `60 s` before expiry,
 /// and honors `revoke_generation` immediately.

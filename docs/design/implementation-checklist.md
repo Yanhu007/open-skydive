@@ -11,7 +11,7 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
 ### Stage 0 — Research, Architecture & Workspace Charter (`9621afe`, `f40260c`)
 - [x] **0.1 Upstream Research**: Completed [openai-skydive-investigation.md](../research/openai-skydive-investigation.md).
 - [x] **0.2 System Architecture**: Completed [architecture.md](./architecture.md) (latency budget, dual-plane topology, `SkyLink v1` vs. WebRTC, 5 core engines, multi-DPI coordinate contract).
-- [x] **0.3 Protocol & Multi-Host Spec**: Completed [protocol-and-host-integration.md](./protocol-and-host-integration.md) (21-command streaming DSL, 8-byte binary mux framing, `ServerEvent`/`ClientEvent`, 5 MCP tools, PM Studio Host RPC).
+- [x] **0.3 Protocol & Multi-Host Spec**: Completed [protocol-and-host-integration.md](./protocol-and-host-integration.md) (21-command streaming DSL, 8-byte binary mux framing, `ServerEvent`/`ClientEvent`, 5 MCP tools, Host RPC).
 - [x] **0.4 Roadmap & Engineering Charter**: Completed [implementation-roadmap.md](./implementation-roadmap.md), [CLAUDE.md](../../CLAUDE.md), and [README.md](../../README.md).
 - [x] **0.5 Cargo Workspace Scaffold**: Configured root `Cargo.toml`, `clippy.toml`, `rustfmt.toml`, and 8 crate stubs.
 
@@ -22,7 +22,7 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
 - [x] **`skydive-platform` (core)**: 64-bit `SyntheticEventTag` + `YieldDetector` (`< 5 ms` human yield & `1000 ms` double-`Esc`), multi-monitor/high-DPI `CoordinateMapper` + `< 1 ms` `magnetic_snap_logical`, `16x16` `SettlementDetector`, Win32 `SendInput` + `KEYEVENTF_UNICODE` CJK/Emoji injection + `WDA_EXCLUDEFROMCAPTURE`.
 - [x] **`skydive-copilot`**: Request-scoped `TokenProvider`, append-only `ConversationPrefix` (historical image eviction, 3-image tail temporal vision bundle, adaptive `reasoning.effort`), incremental SSE parser, and warm HTTP/2 `/responses` client (`Copilot-Vision-Request: true`).
 - [x] **`skydive-server`**: `SessionActor` (line-streamed dispatch, mid-flight `steer` cancellation, `nack -> inspect` escalation, approval suspend/resume), Axum `/healthz` + `/v1/skylink` WebSocket router, and standalone binary.
-- [x] **`skydive-mcp`**: JSON-RPC 2.0 dispatcher for all 5 MCP tools, PM Studio `<= 480x300` PiP frame validation, and standalone `stdio` binary.
+- [x] **`skydive-mcp`**: JSON-RPC 2.0 dispatcher for all 5 MCP tools, `<= 480x300` PiP frame validation, and standalone `stdio` binary.
 - [x] **`skydive-lab`**: Initial automated acceptance benchmarks.
 - [x] **`apps/skydive-desktop` (shell)**: Tauri v2 dual-window config, `hud.html`/`hud.css`/`hud.js`, `overlay.html`/`overlay.js`, and Windows `WDA_EXCLUDEFROMCAPTURE` hook.
 
@@ -91,12 +91,12 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
 - [x] **6.4 Live Display Reconfiguration Support** (`crates/skydive-platform/src/coordinates.rs`)
   - [x] Implement thread-safe `LiveCoordinateMapper` for atomic topology refresh on monitor attach/detach or DPI changes.
 
-### Stage 7 — MCP Streamable HTTP, PM Studio Host RPC IPC, Remote WS Client & Tier-2 Guardian
+### Stage 7 — MCP Streamable HTTP, Host RPC IPC, Remote WS Client & Tier-2 Guardian
 > Complete all host integration transports, remote deployment mode, and two-tier safety stack.
 
 - [x] **7.1 MCP Streamable HTTP Router** (`crates/skydive-mcp/src/http.rs`)
   - [x] Expose `POST /mcp` Axum router (`build_mcp_http_router`) for Codex CLI, Claude Desktop / Claude Code, and DeepSeek Harness daemon attachment.
-- [x] **7.2 PM Studio Bidirectional `HostRpc` Local IPC** (`crates/skydive-mcp/src/host_rpc_bridge.rs`)
+- [x] **7.2 Bidirectional `HostRpc` Local IPC** (`crates/skydive-mcp/src/host_rpc_bridge.rs`)
   - [x] Implement bidirectional JSON-RPC framing (`HostRpcIpc`) over local IPC streams (`NamedPipe` / `UnixStream`).
   - [x] Enforce bounded `host.activity_frame` thumbnails (`<= 480x300` WebP, throttled to `<= 2 fps` via `PipFrameThrottler`).
 - [x] **7.3 Remote Mode Client WebSocket Transport** (`crates/skydive-transport/src/ws_client.rs`)
@@ -161,4 +161,4 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
   - [ ] Windows: signed Tauri v2 MSI/NSIS installer + standalone `skydive-mcp.exe` and `skydive-server.exe`.
   - [ ] macOS: Universal (`arm64` + `x86_64`) `.dmg` with Apple Developer ID signing and Notarization.
 - [ ] **11.4 Multi-Host Integration Guides**
-  - [ ] Publish verified setup guides and templates for **PM Studio**, **Codex CLI**, **Claude Desktop / Claude Code**, and **DeepSeek Harness**.
+  - [ ] Publish verified setup guides and templates for **Codex CLI**, **Claude Desktop / Claude Code**, **DeepSeek Harness**, and custom **Host RPC** integrations.

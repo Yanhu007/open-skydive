@@ -1,4 +1,4 @@
-//! Standard MCP Server (`stdio` + Streamable HTTP) and PM Studio Host RPC bridge.
+//! Standard MCP Server (`stdio` + Streamable HTTP) and bidirectional Host RPC bridge.
 
 pub mod host_rpc_bridge;
 pub mod http;
@@ -84,7 +84,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_pm_studio_pip_activity_frame_bounds() {
+    fn validates_host_pip_activity_frame_bounds() {
         let ok_frame = HostRpcNotification::ActivityFrame {
             session_id: "s1".to_owned(),
             capture_ntp_ms: 1,

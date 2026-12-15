@@ -4,7 +4,7 @@
 
 An **open-source, cross-platform (Windows + macOS) real-time Computer Use engine, orchestrator server, and desktop runtime** built as an open alternative targeting parity with—and going beyond—OpenAI's newly released official **Skydive (`Skydive.app`)**.
 
-Powered by **GitHub Copilot API (`gpt-6.1-terra` over `POST /responses`)**, `open-skydive` delivers low-latency visual grounding, line-streamed micro-action execution, 60/120 fps click-through GPU screen annotations, non-intrusive human-first cooperative control, and universal integration for external Desktop Agent hosts (**Codex CLI**, **Claude Desktop / Claude Code**, **DeepSeek Harness**, **PM Studio**, and **OSWorld / WindowsAgentArena**).
+Powered by **GitHub Copilot API (`gpt-6.1-terra` over `POST /responses`)**, `open-skydive` delivers low-latency visual grounding, line-streamed micro-action execution, 60/120 fps click-through GPU screen annotations, non-intrusive human-first cooperative control, and universal integration for external Desktop Agent hosts (**Codex CLI**, **Claude Desktop / Claude Code**, **DeepSeek Harness**, custom **Host RPC** apps, and **OSWorld / WindowsAgentArena**).
 
 ---
 
@@ -32,7 +32,7 @@ OpenAI's official `Skydive.app` demonstrated a step-change in interactive Comput
 | **Windows 11 Native Backend** | Per-Monitor DPI v2 multi-monitor `CoordinateMapper` + `LiveCoordinateMapper`, `Win32DesktopCapture` + `PersistentCaptureRing` (30 fps), `IUIAutomation` COM semantic layer (UWP, Electron, Chromium, Office, Win32 + `IsPassword`), magic-tagged `Win32InputInjector` (chunked Unicode + VK digit/math + atomic clipboard fallback), and `WH_MOUSE_LL`/`WH_KEYBOARD_LL` physical yield monitor (6 px jitter deadzone + double-`Esc`). |
 | **Desktop Shell & CLIs** | Runnable Tauri v2 dual-window `skydive-desktop` (top non-activating HUD pill + 60/120 fps click-through Canvas overlay + `GuardianCard` + Device Code banner), `skydive-cli` (`login` / `inspect` / `run`), `skydive-server` (`/healthz` + `/v1/skylink` WS), and `skydive-mcp` (`stdio` binary + Streamable HTTP `POST /mcp`). |
 | **Safety & Observability** | Two-tier `Guardian` (`Tier1Policy` protected-app/password/destructive/external-action rules, first-time app approval, session grants + `HeuristicTier2Classifier`), sanitized local JSONL trace logs (`.skydive-local/traces/`), and pure-Rust `--record-video` / `--record-on-failure` HTML5 `replay.html`. |
-| **Host & Benchmark Integrations** | 5-tool MCP server (`stdio` + HTTP), PM Studio bidirectional `HostRpcIpc` + `<= 480×300 / 2 fps` PiP throttler, universal Python adapter for **OSWorld / OSWorld 2.0 / WindowsAgentArena** (`benchmarks/osworld_adapter/`), and `skydive-lab` (`eval-grounding`, `eval-safety`, `eval-waa` 15-task Windows suite). |
+| **Host & Benchmark Integrations** | 5-tool MCP server (`stdio` + HTTP), bidirectional `HostRpcIpc` + `<= 480×300 / 2 fps` PiP throttler, universal Python adapter for **OSWorld / OSWorld 2.0 / WindowsAgentArena** (`benchmarks/osworld_adapter/`), and `skydive-lab` (`eval-grounding`, `eval-safety`, `eval-waa` 15-task Windows suite). |
 
 ### Not Yet Supported / Roadmap
 
@@ -83,7 +83,7 @@ Add `open-skydive` to your host's MCP configuration (`mcp.json` or Codex `config
 
 For daemon-style HTTP hosts, `skydive-mcp` also exports `build_mcp_http_router` (`POST /mcp`).
 
-### 2. PM Studio (Bidirectional Host RPC)
+### 2. Custom Desktop Hosts (Bidirectional Host RPC)
 
 Use `skydive_mcp::HostRpcIpc` and `skydive_copilot::HostRpcTokenProvider` over local IPC (`NamedPipe` / `UnixStream`):
 - `host.get_auth`: Request-scoped Copilot bearer token leases (never written to disk, proactively refreshed 60 s ahead of expiry).
@@ -174,7 +174,7 @@ open-skydive/
 │   ├── skydive-guardian/       # Two-tier synchronous safety stack (Tier-1 policy + Tier-2 classifier + approvals)
 │   ├── skydive-copilot/        # Device Code / Host RPC auth, warm HTTP/2 /responses SSE, append-only KV-cache
 │   ├── skydive-server/         # Axum + Tokio SessionActor orchestrator + /v1/skylink WebSocket endpoint
-│   ├── skydive-mcp/            # MCP Server (stdio + HTTP), PM Studio Host RPC IPC, and skydive-cli
+│   ├── skydive-mcp/            # MCP Server (stdio + HTTP), Host RPC IPC, and skydive-cli
 │   └── skydive-lab/            # System benchmarks + eval-grounding, eval-safety, and 15-task eval-waa
 ├── apps/
 │   └── skydive-desktop/        # Tauri v2 dual-window shell: non-activating HUD pill + 60/120fps click-through overlay
@@ -193,7 +193,7 @@ open-skydive/
 | --- | --- |
 | [OpenAI Skydive Investigation](./docs/research/openai-skydive-investigation.md) | Upstream product analysis, official installer/binary inspection, and wire protocol findings |
 | [System Architecture & Core Engines](./docs/design/architecture.md) | Dual-plane topology, `SkyLink v1` rationale, five core engines, Guardian, and multi-DPI contracts |
-| [Wire Protocol, DSL & Host Integration](./docs/design/protocol-and-host-integration.md) | Streaming DSL grammar, `SkyLink v1` binary/JSON schemas, MCP tools, and PM Studio Host RPC |
+| [Wire Protocol, DSL & Host Integration](./docs/design/protocol-and-host-integration.md) | Streaming DSL grammar, `SkyLink v1` binary/JSON schemas, MCP tools, and Host RPC |
 | [Workspace Layout & Implementation Roadmap](./docs/design/implementation-roadmap.md) | Crate dependency graph, Phase 1 / Phase 2 milestones, and acceptance thresholds |
 | [Implementation Plan & Delivery Checklist](./docs/design/implementation-checklist.md) | Stage 0–11 granular delivery progress |
 | [Community Evaluation & Benchmarks](./docs/design/evaluation-and-benchmarks.md) | Four-tier Computer Use benchmark taxonomy and recorded baselines |
