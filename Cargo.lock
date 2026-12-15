@@ -1247,6 +1247,7 @@ dependencies = [
 name = "skydive-mcp"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "base64 0.22.1",
  "bytes",
  "serde",
@@ -1309,11 +1310,13 @@ name = "skydive-transport"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "futures-util",
  "serde",
  "serde_json",
  "skydive-proto",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
 ]
 

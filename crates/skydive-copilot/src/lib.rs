@@ -149,4 +149,18 @@ mod tests {
         assert_eq!(t3.profile_generation(), 2);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
+
+    #[test]
+    fn kv_cache_compacts_at_k_turns_while_preserving_header_and_recent_items() {
+        let mut prefix = ConversationPrefix::new(DEFAULT_COPILOT_MODEL, "Goal", ExecutionMode::Act);
+        for i in 0..DEFAULT_COMPACTION_INTERVAL {
+            prefix.append_completed_step("Excel", &format!("step-{i}"), 50);
+        }
+        assert!(prefix.should_compact());
+        let before = prefix.prefix_len();
+        assert!(prefix.compact_if_due(6));
+        assert!(prefix.prefix_len() < before);
+        // Header (2) + compacted summary (1) + recent (6) = 9 items.
+        assert_eq!(prefix.prefix_len(), 9);
+    }
 }

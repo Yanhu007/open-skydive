@@ -25,6 +25,8 @@ pub struct GuardianEngine {
     policy: Tier1Policy,
     pending: HashMap<String, PendingApproval>,
     session_grants: HashSet<(String, Option<String>)>,
+    require_first_time_app_approval: bool,
+    approved_apps: HashSet<String>,
     next_check_seq: u64,
 }
 
@@ -42,7 +44,13 @@ impl GuardianEngine {
         }
     }
 
-    /// Evaluates `command`, honoring prior `ApprovalScope::Session` grants.
+    /// Enables or disables first-time target application access confirmation.
+    pub const fn set_require_first_time_app_approval(&mut self, enabled: bool) {
+        self.require_first_time_app_approval = enabled;
+    }
+
+    /// Evaluates `command`, honoring prior `ApprovalScope::Session` grants and optional
+    /// first-time target application approval.
     ///
     /// If the decision is `ConfirmRequired`, registers a pending approval and returns `(decision, Some(check_id))`.
     pub fn evaluate_and_register(
@@ -51,6 +59,39 @@ impl GuardianEngine {
         ctx: &ActionContext,
     ) -> (GuardianDecision, Option<String>) {
         let mut decision = self.policy.evaluate(command, ctx);
+
+        if decision.outcome == SafetyOutcome::Allowed
+            && self.require_first_time_app_approval
+            && !matches!(
+                command,
+                CommandBody::Move { .. }
+                    | CommandBody::Sleep { .. }
+                    | CommandBody::Inspect
+                    | CommandBody::Done { .. }
+                    | CommandBody::Label { .. }
+                    | CommandBody::Box { .. }
+                    | CommandBody::Circle { .. }
+                    | CommandBody::Line { .. }
+                    | CommandBody::Arrow { .. }
+                    | CommandBody::Platter { .. }
+                    | CommandBody::Ink { .. }
+                    | CommandBody::Clear
+            )
+            && let Some(app) = &ctx.target_app
+        {
+            let app_key = app.to_ascii_lowercase();
+            if !self.approved_apps.contains(&app_key) {
+                decision = GuardianDecision {
+                    tier: skydive_proto::SafetyTier::Tier1,
+                    outcome: SafetyOutcome::ConfirmRequired,
+                    rule_id: "confirm.first_time_app_access",
+                    explanation: format!(
+                        "First-time automated control of `{app}` requires approval."
+                    ),
+                };
+            }
+        }
+
         if decision.outcome == SafetyOutcome::ConfirmRequired {
             let grant_key = (
                 decision.rule_id.to_owned(),
@@ -90,6 +131,11 @@ impl GuardianEngine {
     ) -> Option<PendingApproval> {
         let pending = self.pending.remove(check_id)?;
         if approved && scope == ApprovalScope::Session {
+            if pending.rule_id == "confirm.first_time_app_access"
+                && let Some(app) = &pending.target_app
+            {
+                self.approved_apps.insert(app.to_ascii_lowercase());
+            }
             let grant_key = (
                 pending.rule_id.to_owned(),
                 pending.target_app.as_ref().map(|s| s.to_ascii_lowercase()),
@@ -103,6 +149,7 @@ impl GuardianEngine {
     pub fn revoke_all(&mut self) {
         self.pending.clear();
         self.session_grants.clear();
+        self.approved_apps.clear();
     }
 
     /// Number of currently pending approval checks.

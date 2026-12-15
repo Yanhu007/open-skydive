@@ -1,9 +1,13 @@
 //! Standard MCP Server (`stdio` + Streamable HTTP) and PM Studio Host RPC bridge.
 
+pub mod host_rpc_bridge;
+pub mod http;
 pub mod server;
 pub mod sidecar_backend;
 pub mod tools;
 
+pub use host_rpc_bridge::{HostRpcIpc, MIN_PIP_INTERVAL, PipFrameThrottler};
+pub use http::build_mcp_http_router;
 pub use server::{
     JsonRpcError, JsonRpcRequest, JsonRpcResponse, MAX_PIP_HEIGHT, MAX_PIP_WIDTH, McpBackend,
     McpDispatcher, validate_activity_frame,
@@ -158,5 +162,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(steer_payload["status"], "completed");
+    }
+
+    #[tokio::test]
+    async fn host_rpc_ipc_and_pip_2fps_throttler_work_as_specified() {
+        use std::time::{Duration, Instant};
+
+        use skydive_proto::{HostRpcRequest, HostRpcResponse};
+
+        let mut throttler = PipFrameThrottler::new();
+        let t0 = Instant::now();
+        let frame = HostRpcNotification::ActivityFrame {
+            session_id: "s1".to_owned(),
+            capture_ntp_ms: 1,
+            width: 480,
+            height: 300,
+            webp_base64: String::new(),
+        };
+        assert!(throttler.allow(&frame, t0));
+        assert!(!throttler.allow(&frame, t0 + Duration::from_millis(200)));
+        assert!(throttler.allow(&frame, t0 + Duration::from_millis(500)));
+
+        let (a, b) = tokio::io::duplex(4096);
+        let mut client = HostRpcIpc::new(a);
+        let mut host = HostRpcIpc::new(b);
+
+        let req = HostRpcRequest::GetAuth {
+            session_id: "s1".to_owned(),
+        };
+        client.send(&req).await.unwrap();
+        let got: HostRpcRequest = host.recv().await.unwrap().unwrap();
+        assert_eq!(got, req);
+
+        let resp = HostRpcResponse::Error {
+            code: "revoked".to_owned(),
+            message: "signed out".to_owned(),
+        };
+        host.send(&resp).await.unwrap();
+        let got_resp: HostRpcResponse = client.recv().await.unwrap().unwrap();
+        assert_eq!(got_resp, resp);
     }
 }

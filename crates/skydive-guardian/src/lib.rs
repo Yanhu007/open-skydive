@@ -3,9 +3,11 @@
 
 pub mod approval;
 pub mod policy;
+pub mod tier2;
 
 pub use approval::{GuardianEngine, PendingApproval};
 pub use policy::{ActionContext, GuardianDecision, Tier1Policy};
+pub use tier2::{HeuristicTier2Classifier, Tier2Future, Tier2SafetyClassifier};
 
 #[cfg(test)]
 mod tests {
@@ -125,5 +127,28 @@ mod tests {
             &ctx,
         );
         assert_eq!(d.outcome, SafetyOutcome::Allowed);
+    }
+
+    #[test]
+    fn first_time_target_app_approval_gate_honors_session_grant() {
+        let mut engine = GuardianEngine::new();
+        engine.set_require_first_time_app_approval(true);
+        let ctx = ActionContext {
+            target_app: Some("Excel".to_owned()),
+            ..ActionContext::default()
+        };
+        let click = CommandBody::Click {
+            button: MouseButton::Left,
+            point: Some(Point::new(100.0, 100.0)),
+        };
+
+        let (d1, chk) = engine.evaluate_and_register(&click, &ctx);
+        assert_eq!(d1.outcome, SafetyOutcome::ConfirmRequired);
+        assert_eq!(d1.rule_id, "confirm.first_time_app_access");
+
+        engine.resolve(&chk.unwrap(), true, ApprovalScope::Session);
+        let (d2, chk2) = engine.evaluate_and_register(&click, &ctx);
+        assert_eq!(d2.outcome, SafetyOutcome::Allowed);
+        assert!(chk2.is_none());
     }
 }

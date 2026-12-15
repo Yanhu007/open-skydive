@@ -5,6 +5,7 @@ pub mod channel;
 pub mod error;
 pub mod latest_slot;
 pub mod stream_mux;
+pub mod ws_client;
 
 pub use channel::{
     ClientTransport, DEFAULT_CONTROL_CAPACITY, ServerTransport, SharedFrameRing, in_memory_pair,
@@ -12,6 +13,7 @@ pub use channel::{
 pub use error::TransportError;
 pub use latest_slot::LatestFrameSlot;
 pub use stream_mux::StreamMux;
+pub use ws_client::connect_remote_skylink;
 
 #[cfg(test)]
 mod tests {

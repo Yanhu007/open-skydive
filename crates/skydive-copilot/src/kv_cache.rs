@@ -147,6 +147,30 @@ impl ConversationPrefix {
         self.step_count > 0 && self.step_count % self.compaction_interval == 0
     }
 
+    /// Compacts older historical steps every `K` turns while preserving the immutable system/goal
+    /// header and the most recent `keep_recent` items to avoid KV-cache thrashing.
+    pub fn compact_if_due(&mut self, keep_recent: usize) -> bool {
+        if !self.should_compact() {
+            return false;
+        }
+        let header_len = 2; // system prompt + initial user goal
+        if self.prefix_items.len() <= header_len + keep_recent + 1 {
+            return false;
+        }
+        let split_end = self.prefix_items.len() - keep_recent;
+        let compacted_count = split_end - header_len;
+        let summary_item = json!({
+            "role": "user",
+            "content": [{
+                "type": "input_text",
+                "text": format!("[Compacted {compacted_count} prior steps up to step {}]", self.step_count)
+            }]
+        });
+        self.prefix_items
+            .splice(header_len..split_end, std::iter::once(summary_item));
+        true
+    }
+
     /// Builds a `POST /responses` JSON request body with the immutable prefix + active 3-image tail.
     ///
     /// Returns `(payload_json, has_vision_images)`.

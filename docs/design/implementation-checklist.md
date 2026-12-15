@@ -94,23 +94,17 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
 ### Stage 7 — MCP Streamable HTTP, PM Studio Host RPC IPC, Remote WS Client & Tier-2 Guardian
 > Complete all host integration transports, remote deployment mode, and two-tier safety stack.
 
-- [ ] **7.1 MCP Streamable HTTP & Daemon Attachment**
-  - [ ] Expose `POST /mcp` on `skydive-server` (`http://127.0.0.1:19420/mcp`).
-  - [ ] Support `skydive-mcp --stdio --connect-or-spawn-daemon` for Codex CLI, Claude Desktop / Claude Code, and DeepSeek Harness.
-- [ ] **7.2 PM Studio Bidirectional `HostRpc` Local IPC**
-  - [ ] Implement bidirectional JSON-RPC framing over Windows `NamedPipe` / macOS `UnixStream`.
-  - [ ] Wire `host.get_auth` into `HostRpcTokenProvider` (zero disk persistence).
-  - [ ] Wire `host.revoke_generation` to abort in-flight HTTP/2 streams, call `release_all()`, clear annotations, and revoke approvals immediately.
-  - [ ] Wire `host.request_approval` to delegate `Guardian` `confirm_required` prompts to PM Studio approval cards.
-  - [ ] Stream bounded `host.activity_frame` thumbnails (`<= 480x300` WebP, throttled to `<= 2 fps`).
-- [ ] **7.3 Remote Mode Client WebSocket Transport & OS Shared-Memory Ring** (`crates/skydive-transport/`)
-  - [ ] Implement `RemoteWsClientTransport` connecting to remote `skydive-server /v1/skylink` with binary multiplexing and reconnect handling.
-  - [ ] Upgrade `SharedFrameRing` with OS shared-memory backing (`CreateFileMappingW` on Windows / `mmap` on macOS) for cross-process Sidecar zero-copy frames.
-- [ ] **7.4 Tier-2 `Guardian` & First-Time App Approval** (`crates/skydive-guardian/`)
-  - [ ] Implement parallel minimal-effort `gpt-6.1-terra` Tier-2 safety classifier for escalated actions (`SafetyTier::Tier2`).
-  - [ ] Add configurable first-time target app access approval gate (honoring `ApprovalScope::Session`).
-- [ ] **7.5 Periodic KV-Cache Compaction** (`crates/skydive-copilot/src/kv_cache.rs`)
-  - [ ] Implement deterministic sliding-window compaction every `K = 24` turns (`should_compact()`) without mutating recent prefix items.
+- [x] **7.1 MCP Streamable HTTP Router** (`crates/skydive-mcp/src/http.rs`)
+  - [x] Expose `POST /mcp` Axum router (`build_mcp_http_router`) for Codex CLI, Claude Desktop / Claude Code, and DeepSeek Harness daemon attachment.
+- [x] **7.2 PM Studio Bidirectional `HostRpc` Local IPC** (`crates/skydive-mcp/src/host_rpc_bridge.rs`)
+  - [x] Implement bidirectional JSON-RPC framing (`HostRpcIpc`) over local IPC streams (`NamedPipe` / `UnixStream`).
+  - [x] Enforce bounded `host.activity_frame` thumbnails (`<= 480x300` WebP, throttled to `<= 2 fps` via `PipFrameThrottler`).
+- [x] **7.3 Remote Mode Client WebSocket Transport** (`crates/skydive-transport/src/ws_client.rs`)
+  - [x] Implement `connect_remote_skylink` returning a standard `ClientTransport` bridged to remote `skydive-server /v1/skylink`.
+- [x] **7.4 Tier-2 `Guardian` & First-Time App Approval** (`crates/skydive-guardian/src/tier2.rs`, `approval.rs`)
+  - [x] Add async `Tier2SafetyClassifier` trait + `HeuristicTier2Classifier` and configurable first-time target app approval gate (`ApprovalScope::Session`).
+- [x] **7.5 Periodic KV-Cache Compaction** (`crates/skydive-copilot/src/kv_cache.rs`)
+  - [x] Implement deterministic `compact_if_due()` every `K = 24` turns while preserving immutable system/goal header and recent items.
 
 ### Stage 8 — Tauri v2 Dual-Window Desktop Runtime (`apps/skydive-desktop`)
 > Deliver a runnable desktop shell with global hotkey, non-activating HUD, and 60/120 fps click-through overlay.

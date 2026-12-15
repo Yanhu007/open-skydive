@@ -110,6 +110,11 @@ impl ServerTransport {
         self.control_rx.recv().await
     }
 
+    /// Returns a cloned handle to the newest-frame screen slot for concurrent `select!` loops.
+    pub fn screen_slot(&self) -> LatestFrameSlot<ScreenFramePayload> {
+        self.screen_slot.clone()
+    }
+
     /// Takes the latest screen frame without waiting, if available.
     pub fn try_take_screen_frame(&self) -> Option<ScreenFramePayload> {
         self.screen_slot.try_take()
