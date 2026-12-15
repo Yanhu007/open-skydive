@@ -1,5 +1,9 @@
-//! Tauri v2 desktop shell bootstrap enforcing OS-level zero self-occlusion on both
-//! the non-activating floating HUD window and the full-screen click-through overlay.
+//! Tauri v2 desktop shell bootstrap enforcing OS-level zero self-occlusion, non-activating HUD
+//! focus hygiene, click-through overlay styles, and Sidecar session control.
+
+pub mod controller;
+
+pub use controller::{DesktopSessionController, DesktopUiEvent};
 
 /// Applies OS-level screen-capture exclusion to a native window handle so `gpt-6.1-terra`
 /// never ingests its own HUD pill, bounding boxes, labels, or ink strokes.
@@ -9,8 +13,88 @@ pub fn enforce_zero_self_occlusion(hwnd: isize) -> Result<(), skydive_platform::
     skydive_platform::windows::exclude_hwnd_from_capture(hwnd)
 }
 
+/// Applies non-activating topmost HUD styles and capture exclusion on Windows.
+#[cfg(target_os = "windows")]
+pub fn configure_hud_window(hwnd: isize) -> Result<(), skydive_platform::PlatformError> {
+    skydive_platform::windows::enable_per_monitor_dpi_v2();
+    skydive_platform::windows::apply_non_activating_hud_styles(hwnd)
+}
+
+/// Applies full-screen click-through overlay styles and capture exclusion on Windows.
+#[cfg(target_os = "windows")]
+pub fn configure_overlay_window(hwnd: isize) -> Result<(), skydive_platform::PlatformError> {
+    skydive_platform::windows::enable_per_monitor_dpi_v2();
+    skydive_platform::windows::apply_click_through_overlay_styles(hwnd)
+}
+
 /// Applies OS-level screen-capture exclusion on non-Windows targets (macOS uses `SCContentFilter`).
 #[cfg(not(target_os = "windows"))]
-pub fn enforce_zero_self_occlusion(_window_id: isize) -> Result<(), skydive_platform::PlatformError> {
+pub fn enforce_zero_self_occlusion(
+    _window_id: isize,
+) -> Result<(), skydive_platform::PlatformError> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use skydive_platform::YieldAction;
+    use skydive_proto::{CommandBody, CursorSpeed, ExecutionMode, Point, Rect};
+    use skydive_server::ScriptedTurnRunner;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn desktop_controller_translates_streamed_commands_and_human_yield() {
+        let runner = Arc::new(ScriptedTurnRunner::new(vec![vec![
+            CommandBody::Label {
+                title: "Highlighting chart".to_owned(),
+                at: None,
+            },
+            CommandBody::Move {
+                point: Point::new(400.0, 300.0),
+            },
+            CommandBody::Box {
+                rect: Rect::new(100.0, 100.0, 500.0, 400.0),
+                color: Some("#22D3EE".to_owned()),
+            },
+        ]]));
+
+        let mut ctrl = DesktopSessionController::spawn_sidecar("desktop-1", runner).await;
+        ctrl.set_cursor_speed(CursorSpeed::Fast);
+        ctrl.submit_instruction("Highlight chart".to_owned(), ExecutionMode::Guide, false)
+            .await
+            .unwrap();
+
+        let mut ui_events = Vec::new();
+        for _ in 0..5 {
+            if let Some(batch) = ctrl.poll_ui_events().await {
+                ui_events.extend(batch);
+            }
+        }
+
+        assert!(ui_events.iter().any(|e| matches!(
+            e,
+            DesktopUiEvent::StatusLabel { title } if title == "Highlighting chart"
+        )));
+        assert!(ui_events.iter().any(|e| matches!(
+            e,
+            DesktopUiEvent::MoveCursor {
+                speed: CursorSpeed::Fast,
+                ..
+            }
+        )));
+        assert!(
+            ui_events
+                .iter()
+                .any(|e| matches!(e, DesktopUiEvent::OverlayAnnotation { .. }))
+        );
+
+        let yield_ev = ctrl
+            .handle_yield_action(YieldAction::AbortDoubleEsc)
+            .await
+            .unwrap();
+        assert_eq!(yield_ev, Some(DesktopUiEvent::HumanYield { aborted: true }));
+    }
 }

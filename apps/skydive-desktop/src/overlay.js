@@ -73,6 +73,22 @@
         ctx.lineTo(toPxX(item.points[i].x), toPxY(item.points[i].y));
       }
       ctx.stroke();
+    } else if (item.kind === "platter" || (item.kind === "label" && item.at)) {
+      const px = toPxX(item.at.x);
+      const py = toPxY(item.at.y);
+      const text = item.markdown || item.title || "";
+      ctx.font = "600 13px -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif";
+      const padX = 10;
+      const metrics = ctx.measureText(text);
+      const boxW = Math.min(340, metrics.width + padX * 2);
+      const boxH = 30;
+      ctx.fillStyle = item.bg_color || "rgba(15, 23, 42, 0.90)";
+      ctx.fillRect(px, py, boxW, boxH);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(px, py, boxW, boxH);
+      ctx.fillStyle = item.text_color || "#F8FAFC";
+      ctx.fillText(text, px + padX, py + 19);
     }
     ctx.restore();
   }

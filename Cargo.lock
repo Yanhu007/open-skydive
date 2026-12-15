@@ -1207,6 +1207,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "skydive-desktop"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "skydive-platform",
+ "skydive-proto",
+ "skydive-server",
+ "skydive-transport",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "skydive-guardian"
 version = "0.1.0"
 dependencies = [
