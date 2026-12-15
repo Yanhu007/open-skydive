@@ -139,6 +139,14 @@ impl ClientExecutor {
         Arc::clone(&self.human_interrupted)
     }
 
+    /// Replaces the internal interrupt flag with an externally managed `Arc<AtomicBool>`
+    /// (for example shared with a long-lived `Win32PhysicalInputMonitor`).
+    #[must_use]
+    pub fn with_human_interrupt_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.human_interrupted = flag;
+        self
+    }
+
     /// Returns a notifier that AX/UIA focus or value-change listeners can signal to wake
     /// adaptive visual settlement early.
     pub fn ax_wakeup_handle(&self) -> Arc<Notify> {

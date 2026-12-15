@@ -1,16 +1,23 @@
 //! Standalone `skydive-mcp` binary speaking MCP JSON-RPC 2.0 over `stdio`,
-//! wired directly to an embedded local Sidecar `SessionActor` and OS capture/accessibility backend.
+//! wired directly to an embedded local Sidecar `SessionActor`, OS capture/accessibility,
+//! magic-tagged `InputInjector`, and `< 5 ms` physical input yield monitor.
 
 use std::io::{self, BufRead as _, Write as _};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use skydive_copilot::{CopilotResponsesClient, StaticTokenProvider};
 use skydive_mcp::{JsonRpcRequest, McpDispatcher, SidecarMcpBackend};
-use skydive_platform::{AccessibilityProvider, ScreenCaptureProvider};
+use skydive_platform::{
+    AccessibilityProvider, CoordinateMapper, InputInjector, ScreenCaptureProvider,
+    SyntheticEventTag,
+};
 use skydive_proto::HostAuthLease;
 use skydive_server::{CopilotTurnRunner, ScriptedTurnRunner, TurnRunner};
 
 fn main() -> io::Result<()> {
+    let dry_run = std::env::args().any(|a| a == "--dry-run");
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -30,14 +37,20 @@ fn main() -> io::Result<()> {
         Arc::new(ScriptedTurnRunner::default())
     };
 
-    let (capture, accessibility) = build_native_providers();
-    let backend = SidecarMcpBackend::spawn(
+    let tag = SyntheticEventTag::for_current_process();
+    let (capture, accessibility, injector, mapper) = build_native_providers(tag, dry_run);
+    let mut backend = SidecarMcpBackend::spawn(
         rt.handle().clone(),
         "mcp-sidecar-1",
         runner,
         capture,
         accessibility,
     );
+    if let (Some(inj), Some(map)) = (injector, mapper) {
+        backend = backend.with_live_executor(inj, map);
+    }
+
+    let _yield_monitor = start_yield_monitor(tag, backend.human_interrupt_flag(), dry_run);
     let dispatcher = McpDispatcher::new(backend);
 
     let stdin = io::stdin();
@@ -64,21 +77,56 @@ fn main() -> io::Result<()> {
 type NativeProviders = (
     Option<Arc<dyn ScreenCaptureProvider>>,
     Option<Arc<dyn AccessibilityProvider>>,
+    Option<Arc<dyn InputInjector>>,
+    Option<CoordinateMapper>,
 );
 
 #[cfg(target_os = "windows")]
-fn build_native_providers() -> NativeProviders {
-    (
-        Some(Arc::new(
-            skydive_platform::windows_capture::Win32DesktopCapture::new(),
-        )),
-        Some(Arc::new(
-            skydive_platform::windows_accessibility::Win32AccessibilityProvider::new(),
-        )),
-    )
+fn build_native_providers(tag: SyntheticEventTag, dry_run: bool) -> NativeProviders {
+    use skydive_platform::DisplayTopologyProvider as _;
+
+    skydive_platform::windows::enable_per_monitor_dpi_v2();
+    let capture: Arc<dyn ScreenCaptureProvider> =
+        Arc::new(skydive_platform::windows_capture::Win32DesktopCapture::new());
+    let a11y: Arc<dyn AccessibilityProvider> =
+        Arc::new(skydive_platform::windows_accessibility::Win32AccessibilityProvider::new());
+    if dry_run {
+        return (Some(capture), Some(a11y), None, None);
+    }
+    let displays = skydive_platform::windows_capture::Win32DisplayTopology::new()
+        .displays()
+        .unwrap_or_default();
+    let mapper = CoordinateMapper::new(displays);
+    let injector: Arc<dyn InputInjector> =
+        Arc::new(skydive_platform::windows::Win32InputInjector::new(tag));
+    (Some(capture), Some(a11y), Some(injector), Some(mapper))
 }
 
 #[cfg(not(target_os = "windows"))]
-fn build_native_providers() -> NativeProviders {
-    (None, None)
+fn build_native_providers(_tag: SyntheticEventTag, _dry_run: bool) -> NativeProviders {
+    (None, None, None, None)
+}
+
+#[cfg(target_os = "windows")]
+fn start_yield_monitor(
+    tag: SyntheticEventTag,
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    dry_run: bool,
+) -> Option<skydive_platform::windows_hook::Win32PhysicalInputMonitor> {
+    if dry_run {
+        return None;
+    }
+    skydive_platform::windows_hook::Win32PhysicalInputMonitor::start(tag, move |_action| {
+        flag.store(true, Ordering::Release);
+    })
+    .ok()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn start_yield_monitor(
+    _tag: SyntheticEventTag,
+    _flag: Arc<std::sync::atomic::AtomicBool>,
+    _dry_run: bool,
+) -> Option<()> {
+    None
 }

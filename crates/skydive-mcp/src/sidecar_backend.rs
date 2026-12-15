@@ -1,14 +1,15 @@
 //! Live Sidecar [`McpBackend`] wiring MCP tools directly to `SessionActor`,
 //! `ClientTransport`, `ScreenCaptureProvider`, and `AccessibilityProvider`.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde_json::{Value, json};
 use skydive_platform::{
-    AccessibilityProvider, ScreenCaptureProvider, SettlementDetector, build_screen_frame_payload,
+    AccessibilityProvider, ClientExecutor, CoordinateMapper, ExecutorConfig, ExecutorStatus,
+    InputInjector, ScreenCaptureProvider, SettlementDetector, build_screen_frame_payload,
 };
 use skydive_proto::{ClientEvent, ExecutionMode, ServerEvent};
 use skydive_server::{SessionActor, SessionConfig, TurnRunner};
@@ -26,6 +27,9 @@ pub struct SidecarMcpBackend {
     transport: Arc<tokio::sync::Mutex<ClientTransport>>,
     capture: Option<Arc<dyn ScreenCaptureProvider>>,
     accessibility: Option<Arc<dyn AccessibilityProvider>>,
+    injector: Option<Arc<dyn InputInjector>>,
+    mapper: Option<CoordinateMapper>,
+    human_interrupted: Arc<AtomicBool>,
     settlement: Mutex<SettlementDetector>,
     annotations: Mutex<Vec<Value>>,
     event_seq: AtomicU64,
@@ -36,6 +40,7 @@ impl std::fmt::Debug for SidecarMcpBackend {
         f.debug_struct("SidecarMcpBackend")
             .field("has_capture", &self.capture.is_some())
             .field("has_accessibility", &self.accessibility.is_some())
+            .field("has_injector", &self.injector.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -63,10 +68,31 @@ impl SidecarMcpBackend {
             transport: Arc::new(tokio::sync::Mutex::new(client)),
             capture,
             accessibility,
+            injector: None,
+            mapper: None,
+            human_interrupted: Arc::new(AtomicBool::new(false)),
             settlement: Mutex::new(SettlementDetector::default()),
             annotations: Mutex::new(Vec::new()),
             event_seq: AtomicU64::new(0),
         }
+    }
+
+    /// Attaches a real OS [`InputInjector`] and [`CoordinateMapper`] so `computer_task` executes
+    /// the full multi-step [`ClientExecutor`] loop on the live desktop.
+    #[must_use]
+    pub fn with_live_executor(
+        mut self,
+        injector: Arc<dyn InputInjector>,
+        mapper: CoordinateMapper,
+    ) -> Self {
+        self.injector = Some(injector);
+        self.mapper = Some(mapper);
+        self
+    }
+
+    /// Returns the shared physical-input yield interrupt flag (wired to `PhysicalInputMonitor`).
+    pub fn human_interrupt_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.human_interrupted)
     }
 
     fn next_id(&self, prefix: &str) -> String {
@@ -185,6 +211,45 @@ impl SidecarMcpBackend {
 impl McpBackend for SidecarMcpBackend {
     fn run_task(&self, args: ComputerTaskArgs) -> Value {
         let task_id = self.next_id("task");
+        if let (Some(injector), Some(mapper)) = (&self.injector, &self.mapper) {
+            let config = ExecutorConfig {
+                expected_app: args.target_app,
+                ..ExecutorConfig::default()
+            };
+            let mut executor = ClientExecutor::new(
+                config,
+                mapper.clone(),
+                Arc::clone(injector),
+                self.accessibility.clone(),
+                self.capture.clone(),
+            )
+            .with_human_interrupt_flag(Arc::clone(&self.human_interrupted));
+            let transport = Arc::clone(&self.transport);
+            let outcome = self.rt.block_on(async move {
+                let mut client = transport.lock().await;
+                executor
+                    .run_goal(&mut client, &args.goal, args.mode, args.max_steps)
+                    .await
+            });
+            let status_str = match outcome.status {
+                ExecutorStatus::Completed => "completed",
+                ExecutorStatus::NeedsConfirmation => "needs_confirmation",
+                ExecutorStatus::Blocked => "blocked",
+                ExecutorStatus::PausedByUser => "paused_by_user",
+                ExecutorStatus::MaxStepsReached => "max_steps_reached",
+                ExecutorStatus::Failed => "failed",
+            };
+            return json!({
+                "status": status_str,
+                "task_id": task_id,
+                "summary": outcome.summary,
+                "steps_executed": outcome.steps_executed,
+                "duration_ms": outcome.duration_ms,
+                "verification_webp_base64": outcome
+                    .final_frame_webp
+                    .map(|b| BASE64_STANDARD.encode(&b)),
+            });
+        }
         self.dispatch_and_collect_turn(args.goal, args.mode, false, task_id)
     }
 

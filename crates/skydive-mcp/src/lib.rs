@@ -202,4 +202,80 @@ mod tests {
         let got_resp: HostRpcResponse = client.recv().await.unwrap().unwrap();
         assert_eq!(got_resp, resp);
     }
+
+    #[test]
+    fn sidecar_mcp_backend_executes_live_injector_via_client_executor() {
+        use std::sync::{Arc, Mutex};
+
+        use skydive_platform::{
+            CoordinateMapper, DisplayInfo, InputInjector, PlatformError, SyntheticEventTag,
+        };
+        use skydive_proto::{CommandBody, MouseButton, Point};
+        use skydive_server::ScriptedTurnRunner;
+
+        #[derive(Default)]
+        struct MockInjector {
+            moves: Mutex<usize>,
+        }
+        impl InputInjector for MockInjector {
+            fn event_tag(&self) -> SyntheticEventTag {
+                SyntheticEventTag::from_nonce(7)
+            }
+            fn move_cursor(&self, _x: f32, _y: f32) -> Result<(), PlatformError> {
+                *self.moves.lock().unwrap() += 1;
+                Ok(())
+            }
+            fn click(&self, _b: MouseButton, _at: Option<(f32, f32)>) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn scroll(&self, _dy: i32, _dx: i32) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn inject_unicode_text(&self, _text: &str) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn press_key(&self, _key: &str) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn hotkey(&self, _keys: &[String]) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn release_all(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let injector = Arc::new(MockInjector::default());
+        let mapper = CoordinateMapper::new(vec![DisplayInfo {
+            id: 0,
+            origin_x: 0,
+            origin_y: 0,
+            logical_width: 1920,
+            logical_height: 1080,
+            scale_factor: 1.0,
+            is_primary: true,
+        }]);
+        let runner = Arc::new(ScriptedTurnRunner::new(vec![
+            vec![CommandBody::Move {
+                point: Point::new(500.0, 500.0),
+            }],
+            vec![CommandBody::Done {
+                summary: "Moved cursor".to_owned(),
+            }],
+        ]));
+
+        let backend = SidecarMcpBackend::spawn(rt.handle().clone(), "mcp-exec", runner, None, None)
+            .with_live_executor(Arc::clone(&injector) as Arc<dyn InputInjector>, mapper);
+        let res = backend.run_task(ComputerTaskArgs {
+            goal: "Move cursor".to_owned(),
+            mode: skydive_proto::ExecutionMode::Act,
+            speed: skydive_proto::CursorSpeed::Balanced,
+            target_app: None,
+            max_steps: 5,
+        });
+        assert_eq!(res["status"], "completed");
+        assert_eq!(res["steps_executed"], 1);
+        assert_eq!(*injector.moves.lock().unwrap(), 1);
+    }
 }
