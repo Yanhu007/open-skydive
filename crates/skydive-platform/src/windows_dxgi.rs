@@ -40,6 +40,7 @@ unsafe impl Send for DxgiSession {}
 struct DxgiState {
     session: Option<DxgiSession>,
     last_frame: Option<CapturedRgbaFrame>,
+    dxgi_unavailable: bool,
 }
 
 /// Hardware-accelerated `IDXGIOutputDuplication` + `ID3D11Device` desktop capture with automatic
@@ -68,6 +69,7 @@ impl DxgiD3d11Capture {
             state: Mutex::new(DxgiState {
                 session: None,
                 last_frame: None,
+                dxgi_unavailable: false,
             }),
             fallback: Win32DesktopCapture::new(),
         }
@@ -146,6 +148,14 @@ impl DxgiD3d11Capture {
         }
 
         let result = (|| -> Result<CapturedRgbaFrame, windows::core::Error> {
+            // `LastPresentTime == 0` means DXGI only delivered cursor/metadata without a desktop image.
+            if frame_info.LastPresentTime == 0 {
+                if let Some(prev) = last_frame.as_mut() {
+                    prev.capture_ntp_ms = current_unix_ms();
+                    return Ok(prev.clone());
+                }
+                return Err(windows::core::Error::from(DXGI_ERROR_WAIT_TIMEOUT));
+            }
             let res = resource.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
             let desktop_tex: ID3D11Texture2D = res.cast()?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -215,6 +225,11 @@ impl DxgiD3d11Capture {
                 session.context.Unmap(staging, 0);
             }
 
+            // Guard against virtual display drivers that expose a black/uninitialized DXGI surface.
+            if is_all_black_rgba(&rgba) {
+                return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+            }
+
             let frame = CapturedRgbaFrame {
                 capture_ntp_ms: current_unix_ms(),
                 display_id: session.display_id,
@@ -231,12 +246,30 @@ impl DxgiD3d11Capture {
     }
 }
 
+fn is_all_black_rgba(rgba: &[u8]) -> bool {
+    // Sample every 1024th pixel (~8000 samples on 4K) in < 0.05 ms.
+    let stride = 4 * 1024;
+    let mut i = 0;
+    while i + 2 < rgba.len() {
+        if rgba[i] != 0 || rgba[i + 1] != 0 || rgba[i + 2] != 0 {
+            return false;
+        }
+        i += stride;
+    }
+    true
+}
+
 impl ScreenCaptureProvider for DxgiD3d11Capture {
     fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if guard.dxgi_unavailable {
+            drop(guard);
+            return self.fallback.capture_display(display_id);
+        }
 
         if guard.session.as_ref().is_none_or(|s| s.display_id != display_id) {
             match Self::init_session(display_id) {
@@ -245,6 +278,7 @@ impl ScreenCaptureProvider for DxgiD3d11Capture {
                     guard.last_frame = None;
                 }
                 Err(_) => {
+                    guard.dxgi_unavailable = true;
                     drop(guard);
                     return self.fallback.capture_display(display_id);
                 }
@@ -254,6 +288,7 @@ impl ScreenCaptureProvider for DxgiD3d11Capture {
         let DxgiState {
             session,
             last_frame,
+            dxgi_unavailable,
         } = &mut *guard;
 
         if let Some(sess) = session.as_mut() {
@@ -262,6 +297,12 @@ impl ScreenCaptureProvider for DxgiD3d11Capture {
                 Err(err) if err.code() == DXGI_ERROR_ACCESS_LOST => {
                     *session = None;
                     *last_frame = None;
+                }
+                Err(err) if err.code() == windows::Win32::Foundation::E_FAIL => {
+                    // Virtual display driver returned an all-black DXGI surface; fall back cleanly to GDI.
+                    *session = None;
+                    *last_frame = None;
+                    *dxgi_unavailable = true;
                 }
                 Err(_) => {}
             }

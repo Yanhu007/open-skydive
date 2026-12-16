@@ -147,8 +147,14 @@ const LLMHF_INJECTED: u32 = 0x0000_0001;
 /// Win32 `LLKHF_INJECTED` flag on `KBDLLHOOKSTRUCT.flags` indicating a software-injected key event.
 const LLKHF_INJECTED: u32 = 0x0000_0010;
 
-/// Minimum physical pointer movement (px) on `WM_MOUSEMOVE` to ignore optical sensor micro-jitter.
-const PHYSICAL_MOVE_DEADZONE_PX: i32 = 6;
+/// Minimum physical pointer movement (px) on `WM_MOUSEMOVE` to ignore optical sensor micro-jitter
+/// and virtual-display/remote cursor sync drift.
+const PHYSICAL_MOVE_DEADZONE_PX: i32 = 24;
+
+const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_RBUTTONDOWN: u32 = 0x0204;
+const WM_MBUTTONDOWN: u32 = 0x0207;
+const WM_MOUSEWHEEL: u32 = 0x020A;
 
 unsafe extern "system" fn low_level_mouse_proc(
     code: i32,
@@ -164,10 +170,10 @@ unsafe extern "system" fn low_level_mouse_proc(
                 sync_injected_pointer_position(info.pt.x, info.pt.y);
             }
         } else {
-            let should_yield = if msg == WM_MOUSEMOVE {
-                check_physical_move_exceeds_deadzone(info.pt.x, info.pt.y)
-            } else {
-                true
+            let should_yield = match msg {
+                WM_MOUSEMOVE => check_physical_move_exceeds_deadzone(info.pt.x, info.pt.y),
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL => true,
+                _ => false,
             };
             if should_yield {
                 dispatch_raw_event(RawInputEvent::Pointer {
