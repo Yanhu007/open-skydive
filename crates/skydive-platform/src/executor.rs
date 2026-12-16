@@ -650,7 +650,17 @@ impl ClientExecutor {
                         "win" | "lwin" | "super" | "meta"
                     )
                 }) {
-                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let deadline = Instant::now() + Duration::from_millis(300);
+                    while Instant::now() < deadline {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        if self
+                            .observe_frontmost_app()
+                            .is_some_and(|a| a.eq_ignore_ascii_case("explorer"))
+                        {
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                            break;
+                        }
+                    }
                 }
                 Ok(None)
             }
