@@ -303,6 +303,9 @@ impl SidecarMcpBackend {
 impl McpBackend for SidecarMcpBackend {
     fn run_task(&self, args: ComputerTaskArgs) -> Value {
         let task_id = self.next_id("task");
+        // Clear any physical-input interrupt latched while the pooled MCP server was idle
+        // (e.g. the user typing/sending the next chat prompt in PM Studio).
+        self.human_interrupted.store(false, Ordering::Release);
         if let (Some(injector), Some(mapper)) = (&self.injector, &self.mapper) {
             let config = ExecutorConfig {
                 expected_app: args.target_app,
