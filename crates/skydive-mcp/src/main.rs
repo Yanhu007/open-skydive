@@ -3,8 +3,8 @@
 //! magic-tagged `InputInjector`, and `< 5 ms` physical input yield monitor.
 
 use std::io::{self, BufRead as _, Write as _};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 use skydive_copilot::{CopilotResponsesClient, StaticTokenProvider};
 use skydive_mcp::{JsonRpcRequest, McpDispatcher, SidecarMcpBackend};
@@ -50,11 +50,21 @@ fn main() -> io::Result<()> {
         backend = backend.with_live_executor(inj, map);
     }
 
+    let stdout = Arc::new(Mutex::new(io::stdout()));
+    let stdout_for_pip = Arc::clone(&stdout);
+    backend = backend.with_activity_frame_sink(Arc::new(move |notif| {
+        if let Ok(line) = serde_json::to_string(&notif)
+            && let Ok(mut out) = stdout_for_pip.lock()
+        {
+            let _ = writeln!(out, "{line}");
+            let _ = out.flush();
+        }
+    }));
+
     let _yield_monitor = start_yield_monitor(tag, backend.human_interrupt_flag(), dry_run);
     let dispatcher = McpDispatcher::new(backend);
 
     let stdin = io::stdin();
-    let mut stdout = io::stdout().lock();
 
     for line in stdin.lock().lines() {
         let line = line?;
@@ -66,9 +76,11 @@ fn main() -> io::Result<()> {
             continue;
         };
         if let Some(resp) = dispatcher.handle(req) {
-            let out = serde_json::to_string(&resp)?;
-            writeln!(stdout, "{out}")?;
-            stdout.flush()?;
+            let out_line = serde_json::to_string(&resp)?;
+            if let Ok(mut out) = stdout.lock() {
+                writeln!(out, "{out_line}")?;
+                out.flush()?;
+            }
         }
     }
     Ok(())

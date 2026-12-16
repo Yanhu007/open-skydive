@@ -3,6 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -11,15 +12,19 @@ use skydive_platform::{
     AccessibilityProvider, ClientExecutor, CoordinateMapper, ExecutorConfig, ExecutorStatus,
     InputInjector, ScreenCaptureProvider, SettlementDetector, build_screen_frame_payload,
 };
-use skydive_proto::{ClientEvent, ExecutionMode, ServerEvent};
+use skydive_proto::{ClientEvent, ExecutionMode, HostRpcNotification, ServerEvent};
 use skydive_server::{SessionActor, SessionConfig, TurnRunner};
 use skydive_transport::{ClientTransport, DEFAULT_CONTROL_CAPACITY, in_memory_pair};
 use tokio::runtime::Handle;
 
-use crate::server::McpBackend;
+use crate::host_rpc_bridge::{MIN_PIP_INTERVAL, PipFrameThrottler};
+use crate::server::{MAX_PIP_HEIGHT, MAX_PIP_WIDTH, McpBackend};
 use crate::tools::{
     ComputerAnnotateArgs, ComputerInspectArgs, ComputerSteerArgs, ComputerTaskArgs,
 };
+
+/// Callback invoked whenever a throttled `<= 480x300 / <= 2 fps` PiP preview frame is ready.
+pub type ActivityFrameSink = Arc<dyn Fn(Value) + Send + Sync>;
 
 /// Live MCP backend running an embedded `SessionActor` over zero-copy in-memory Sidecar transport.
 pub struct SidecarMcpBackend {
@@ -29,6 +34,7 @@ pub struct SidecarMcpBackend {
     accessibility: Option<Arc<dyn AccessibilityProvider>>,
     injector: Option<Arc<dyn InputInjector>>,
     mapper: Option<CoordinateMapper>,
+    activity_frame_sink: Option<ActivityFrameSink>,
     human_interrupted: Arc<AtomicBool>,
     settlement: Mutex<SettlementDetector>,
     annotations: Mutex<Vec<Value>>,
@@ -70,11 +76,19 @@ impl SidecarMcpBackend {
             accessibility,
             injector: None,
             mapper: None,
+            activity_frame_sink: None,
             human_interrupted: Arc::new(AtomicBool::new(false)),
             settlement: Mutex::new(SettlementDetector::default()),
             annotations: Mutex::new(Vec::new()),
             event_seq: AtomicU64::new(0),
         }
+    }
+
+    /// Attaches a sink that receives throttled `notifications/skydive/activity_frame` JSON-RPC notifications.
+    #[must_use]
+    pub fn with_activity_frame_sink(mut self, sink: ActivityFrameSink) -> Self {
+        self.activity_frame_sink = Some(sink);
+        self
     }
 
     /// Attaches a real OS [`InputInjector`] and [`CoordinateMapper`] so `computer_task` executes
@@ -206,6 +220,75 @@ impl SidecarMcpBackend {
         let (payload, _) = build_screen_frame_payload(&raw, &mut det, 1440).ok()?;
         Some(BASE64_STANDARD.encode(&payload.webp_bytes))
     }
+
+    fn spawn_pip_frame_streamer(
+        &self,
+        task_id: String,
+        stop: Arc<AtomicBool>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let cap = self.capture.as_ref().map(Arc::clone)?;
+        let sink = self.activity_frame_sink.as_ref().map(Arc::clone)?;
+        Some(self.rt.spawn(async move {
+            let mut throttler = PipFrameThrottler::new();
+            let mut det = SettlementDetector::default();
+            while !stop.load(Ordering::Acquire) {
+                let cap_clone = Arc::clone(&cap);
+                let frame_res = tokio::task::spawn_blocking(move || cap_clone.capture_display(0))
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Some(raw) = frame_res {
+                    let max_w = if raw.height > 0 && raw.width > 0 {
+                        let by_height = (u64::from(raw.width) * u64::from(MAX_PIP_HEIGHT))
+                            / u64::from(raw.height);
+                        u32::try_from(by_height.min(u64::from(MAX_PIP_WIDTH)))
+                            .unwrap_or(u32::from(MAX_PIP_WIDTH))
+                            .max(1)
+                    } else {
+                        u32::from(MAX_PIP_WIDTH)
+                    };
+                    if let Ok((payload, _)) = build_screen_frame_payload(&raw, &mut det, max_w) {
+                        let notif = HostRpcNotification::ActivityFrame {
+                            session_id: task_id.clone(),
+                            capture_ntp_ms: payload.capture_ntp_ms,
+                            width: payload.width,
+                            height: payload.height,
+                            webp_base64: BASE64_STANDARD.encode(&payload.webp_bytes),
+                        };
+                        if throttler.allow(&notif, Instant::now())
+                            && let HostRpcNotification::ActivityFrame {
+                                width,
+                                height,
+                                webp_base64,
+                                ..
+                            } = notif
+                        {
+                            sink(json!({
+                                "jsonrpc": "2.0",
+                                "method": "notifications/skydive/activity_frame",
+                                "params": {
+                                    "task_id": task_id,
+                                    "mime_type": "image/webp",
+                                    "width": width,
+                                    "height": height,
+                                    "data_base64": webp_base64,
+                                }
+                            }));
+                        }
+                    }
+                }
+                for _ in 0..10 {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    tokio::time::sleep(MIN_PIP_INTERVAL / 10).await;
+                }
+            }
+        }))
+    }
 }
 
 impl McpBackend for SidecarMcpBackend {
@@ -228,11 +311,18 @@ impl McpBackend for SidecarMcpBackend {
                 executor = executor.with_trace_logger(Arc::new(logger));
             }
             let transport = Arc::clone(&self.transport);
+            let pip_stop = Arc::new(AtomicBool::new(false));
+            let pip_handle = self.spawn_pip_frame_streamer(task_id.clone(), Arc::clone(&pip_stop));
             let outcome = self.rt.block_on(async move {
                 let mut client = transport.lock().await;
-                executor
+                let res = executor
                     .run_goal(&mut client, &args.goal, args.mode, args.max_steps)
-                    .await
+                    .await;
+                pip_stop.store(true, Ordering::Release);
+                if let Some(handle) = pip_handle {
+                    let _ = handle.await;
+                }
+                res
             });
             let status_str = match outcome.status {
                 ExecutorStatus::Completed => "completed",
