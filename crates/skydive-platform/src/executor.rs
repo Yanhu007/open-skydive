@@ -831,15 +831,10 @@ impl ClientExecutor {
             tokio::time::sleep(poll_dur).await;
         }
 
-        let focus_rect = current_focus_window_rect();
         let latest_webp = latest_raw.and_then(|raw| {
-            let (payload, _) = build_focused_screen_frame_payload(
-                &raw,
-                &mut self.settlement,
-                self.config.max_frame_width,
-                focus_rect,
-            )
-            .ok()?;
+            let (payload, _) =
+                build_screen_frame_payload(&raw, &mut self.settlement, self.config.max_frame_width)
+                    .ok()?;
             let webp = payload.webp_bytes.clone();
             transport.push_screen_frame(payload);
             Some(webp)

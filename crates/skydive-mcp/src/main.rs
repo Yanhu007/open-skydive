@@ -191,8 +191,10 @@ fn start_yield_monitor(
     if dry_run {
         return None;
     }
-    skydive_platform::windows_hook::Win32PhysicalInputMonitor::start(tag, move |_action| {
-        flag.store(true, Ordering::Release);
+    skydive_platform::windows_hook::Win32PhysicalInputMonitor::start(tag, move |action| {
+        if action != skydive_platform::YieldAction::IgnoreSynthetic {
+            flag.store(true, Ordering::Release);
+        }
     })
     .ok()
 }
