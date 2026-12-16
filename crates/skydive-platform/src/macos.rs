@@ -96,8 +96,30 @@ unsafe extern "C" {
 
 #[link(name = "objc")]
 unsafe extern "C" {
+    fn objc_getClass(name: *const c_char) -> *mut c_void;
     fn sel_registerName(name: *const c_char) -> *const c_void;
     fn objc_msgSend();
+}
+
+/// Switches the current macOS `NSApplication` to `NSApplicationActivationPolicyAccessory` (`1`)
+/// so the floating HUD shell does not steal the top menu bar or foreground app focus.
+pub fn set_accessory_activation_policy() {
+    // SAFETY: Standard AppKit main-thread call on the shared `NSApplication` singleton.
+    unsafe {
+        let cls = objc_getClass(c"NSApplication".as_ptr());
+        if cls.is_null() {
+            return;
+        }
+        let send_obj: unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let app = send_obj(cls, sel_registerName(c"sharedApplication".as_ptr()));
+        if app.is_null() {
+            return;
+        }
+        let send_policy: unsafe extern "C" fn(*mut c_void, *const c_void, isize) -> bool =
+            std::mem::transmute(objc_msgSend as *const ());
+        let _ = send_policy(app, sel_registerName(c"setActivationPolicy:".as_ptr()), 1);
+    }
 }
 
 static EXCLUDED_WINDOWS: OnceLock<RwLock<HashSet<u32>>> = OnceLock::new();
@@ -436,23 +458,86 @@ impl InputInjector for MacOsInputInjector {
         if text.is_empty() {
             return Ok(());
         }
-        let chunks = chunk_utf16_for_cgevent(text);
         let src = create_event_source();
-        for chunk in chunks {
-            // SAFETY: Key event with virtual keycode 0 carrying explicit UTF-16 Unicode payload.
-            let down = unsafe { CGEventCreateKeyboardEvent(src, 0, true) };
-            let up = unsafe { CGEventCreateKeyboardEvent(src, 0, false) };
-            if !down.is_null() {
-                // SAFETY: `chunk` is a valid UTF-16 slice alive during `CGEventKeyboardSetUnicodeString`.
-                unsafe { CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr()) };
+        let mut buf = String::new();
+
+        let use_ansi_vk = MacOsAccessibilityProvider::new()
+            .frontmost_app_name()
+            .is_some_and(|app| {
+                let lower = app.to_ascii_lowercase();
+                lower.contains("spotlight")
+                    || lower.contains("siri")
+                    || lower.contains("calculator")
+            });
+
+        let flush_unicode = |pending: &mut String| -> Result<(), PlatformError> {
+            if pending.is_empty() {
+                return Ok(());
             }
-            if !up.is_null() {
-                // SAFETY: Same for key-up.
-                unsafe { CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr()) };
+            for chunk in chunk_utf16_for_cgevent(pending) {
+                // SAFETY: Key event with virtual keycode 0 carrying explicit UTF-16 Unicode payload
+                // (bypasses active macOS CJK IMEs such as Sogou/Pinyin).
+                let down = unsafe { CGEventCreateKeyboardEvent(src, 0, true) };
+                let up = unsafe { CGEventCreateKeyboardEvent(src, 0, false) };
+                if !down.is_null() {
+                    // SAFETY: Clear any stale modifier flags and attach UTF-16 slice.
+                    unsafe {
+                        CGEventSetFlags(down, 0);
+                        CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
+                    }
+                }
+                if !up.is_null() {
+                    // SAFETY: Same for key-up.
+                    unsafe {
+                        CGEventSetFlags(up, 0);
+                        CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
+                    }
+                }
+                stamp_and_post(down, self.tag)?;
+                stamp_and_post(up, self.tag)?;
+                // Pace HID delivery so macOS Terminal/Spotlight never drops or reorders long commands.
+                std::thread::sleep(std::time::Duration::from_millis(3));
             }
-            stamp_and_post(down, self.tag)?;
-            stamp_and_post(up, self.tag)?;
+            pending.clear();
+            Ok(())
+        };
+
+        for ch in text.chars() {
+            if use_ansi_vk && let Some((vk, needs_shift)) = ascii_char_to_macos_vk(ch) {
+                flush_unicode(&mut buf)?;
+                let mut u16_buf = [0u16; 1];
+                let encoded = ch.encode_utf16(&mut u16_buf);
+                let flags = if needs_shift {
+                    K_CG_EVENT_FLAG_MASK_SHIFT
+                } else {
+                    0
+                };
+                // SAFETY: Valid ANSI virtual keycode with explicit flags and 1-char Unicode
+                // payload for Spotlight and Calculator.
+                let down = unsafe { CGEventCreateKeyboardEvent(src, vk, true) };
+                let up = unsafe { CGEventCreateKeyboardEvent(src, vk, false) };
+                if !down.is_null() {
+                    // SAFETY: `down` is non-null and `encoded` is a valid 1-element UTF-16 slice.
+                    unsafe {
+                        CGEventSetFlags(down, flags);
+                        CGEventKeyboardSetUnicodeString(down, encoded.len(), encoded.as_ptr());
+                    }
+                }
+                if !up.is_null() {
+                    // SAFETY: Same for key-up.
+                    unsafe {
+                        CGEventSetFlags(up, flags);
+                        CGEventKeyboardSetUnicodeString(up, encoded.len(), encoded.as_ptr());
+                    }
+                }
+                stamp_and_post(down, self.tag)?;
+                stamp_and_post(up, self.tag)?;
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            } else {
+                buf.push(ch);
+            }
         }
+        flush_unicode(&mut buf)?;
         release_source(src);
         Ok(())
     }
@@ -466,6 +551,14 @@ impl InputInjector for MacOsInputInjector {
         let down = unsafe { CGEventCreateKeyboardEvent(src, vk, true) };
         let up = unsafe { CGEventCreateKeyboardEvent(src, vk, false) };
         release_source(src);
+        if !down.is_null() {
+            // SAFETY: Clear stale modifier flags so e.g. Return never becomes Shift+Return.
+            unsafe { CGEventSetFlags(down, 0) };
+        }
+        if !up.is_null() {
+            // SAFETY: Same for key-up.
+            unsafe { CGEventSetFlags(up, 0) };
+        }
         stamp_and_post(down, self.tag)?;
         stamp_and_post(up, self.tag)
     }
@@ -508,7 +601,13 @@ impl InputInjector for MacOsInputInjector {
             unsafe { CGEventSetFlags(up, flags) };
         }
         stamp_and_post(down, self.tag)?;
-        stamp_and_post(up, self.tag)
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        stamp_and_post(up, self.tag)?;
+        // Allow Spotlight (Cmd+Space) to finish opening before subsequent `text` commands arrive.
+        if flags == K_CG_EVENT_FLAG_MASK_COMMAND && vk == 0x31 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        Ok(())
     }
 
     fn release_all(&self) -> Result<(), PlatformError> {
@@ -521,6 +620,110 @@ impl InputInjector for MacOsInputInjector {
         }
         release_source(src);
         Ok(())
+    }
+}
+
+/// Maps printable ASCII characters to `(macos_ansi_virtual_keycode, needs_shift)` so Spotlight,
+/// Calculator, Terminal, and all macOS AppKit/SwiftUI controls reliably accept synthetic typing.
+#[allow(clippy::too_many_lines)]
+pub const fn ascii_char_to_macos_vk(ch: char) -> Option<(u16, bool)> {
+    match ch {
+        'a' => Some((0x00, false)),
+        'A' => Some((0x00, true)),
+        's' => Some((0x01, false)),
+        'S' => Some((0x01, true)),
+        'd' => Some((0x02, false)),
+        'D' => Some((0x02, true)),
+        'f' => Some((0x03, false)),
+        'F' => Some((0x03, true)),
+        'h' => Some((0x04, false)),
+        'H' => Some((0x04, true)),
+        'g' => Some((0x05, false)),
+        'G' => Some((0x05, true)),
+        'z' => Some((0x06, false)),
+        'Z' => Some((0x06, true)),
+        'x' => Some((0x07, false)),
+        'X' => Some((0x07, true)),
+        'c' => Some((0x08, false)),
+        'C' => Some((0x08, true)),
+        'v' => Some((0x09, false)),
+        'V' => Some((0x09, true)),
+        'b' => Some((0x0B, false)),
+        'B' => Some((0x0B, true)),
+        'q' => Some((0x0C, false)),
+        'Q' => Some((0x0C, true)),
+        'w' => Some((0x0D, false)),
+        'W' => Some((0x0D, true)),
+        'e' => Some((0x0E, false)),
+        'E' => Some((0x0E, true)),
+        'r' => Some((0x0F, false)),
+        'R' => Some((0x0F, true)),
+        'y' => Some((0x10, false)),
+        'Y' => Some((0x10, true)),
+        't' => Some((0x11, false)),
+        'T' => Some((0x11, true)),
+        '1' => Some((0x12, false)),
+        '!' => Some((0x12, true)),
+        '2' => Some((0x13, false)),
+        '@' => Some((0x13, true)),
+        '3' => Some((0x14, false)),
+        '#' => Some((0x14, true)),
+        '4' => Some((0x15, false)),
+        '$' => Some((0x15, true)),
+        '6' => Some((0x16, false)),
+        '^' => Some((0x16, true)),
+        '5' => Some((0x17, false)),
+        '%' => Some((0x17, true)),
+        '=' => Some((0x18, false)),
+        '+' => Some((0x18, true)),
+        '9' => Some((0x19, false)),
+        '(' => Some((0x19, true)),
+        '7' => Some((0x1A, false)),
+        '&' => Some((0x1A, true)),
+        '-' => Some((0x1B, false)),
+        '_' => Some((0x1B, true)),
+        '8' => Some((0x1C, false)),
+        '*' => Some((0x1C, true)),
+        '0' => Some((0x1D, false)),
+        ')' => Some((0x1D, true)),
+        ']' => Some((0x1E, false)),
+        '}' => Some((0x1E, true)),
+        'o' => Some((0x1F, false)),
+        'O' => Some((0x1F, true)),
+        'u' => Some((0x20, false)),
+        'U' => Some((0x20, true)),
+        '[' => Some((0x21, false)),
+        '{' => Some((0x21, true)),
+        'i' => Some((0x22, false)),
+        'I' => Some((0x22, true)),
+        'p' => Some((0x23, false)),
+        'P' => Some((0x23, true)),
+        'l' => Some((0x25, false)),
+        'L' => Some((0x25, true)),
+        'j' => Some((0x26, false)),
+        'J' => Some((0x26, true)),
+        '\'' => Some((0x27, false)),
+        '"' => Some((0x27, true)),
+        'k' => Some((0x28, false)),
+        'K' => Some((0x28, true)),
+        ';' => Some((0x29, false)),
+        ':' => Some((0x29, true)),
+        '\\' => Some((0x2A, false)),
+        '|' => Some((0x2A, true)),
+        ',' => Some((0x2B, false)),
+        '<' => Some((0x2B, true)),
+        '/' => Some((0x2C, false)),
+        '?' => Some((0x2C, true)),
+        'n' => Some((0x2D, false)),
+        'N' => Some((0x2D, true)),
+        'm' => Some((0x2E, false)),
+        'M' => Some((0x2E, true)),
+        '.' => Some((0x2F, false)),
+        '>' => Some((0x2F, true)),
+        ' ' => Some((0x31, false)),
+        '`' => Some((0x32, false)),
+        '~' => Some((0x32, true)),
+        _ => None,
     }
 }
 
