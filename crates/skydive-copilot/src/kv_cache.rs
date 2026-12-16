@@ -61,7 +61,7 @@ Emit ONE atomic command per line using STRICTLY normalized [0, 1000] display coo
 - scroll <dy>[,<dx>]\n\
 - text \"<string>\"\n\
 - press Return | hotkey win+r | hold Shift | release | sleep 150\n\
-- focus_app \"<window_title>\" | verify_uia \"<expected_text>\"\n\
+- focus_app \"<window_title>\" | open_uri \"<ms-settings:about or ms-settings:display>\" | verify_uia \"<expected_text>\"\n\
 - inspect | confirm \"<reason>\" | done \"<summary>\"\n\
 - label \"<title>\" [@<x>,<y>] | box <x1>,<y1> <x2>,<y2> [color=#hex] | circle <cx>,<cy> <r> [color=#hex]\n\
 - line <x1>,<y1> <x2>,<y2> | arrow <x1>,<y1> <x2>,<y2> | platter <x>,<y> \"<md>\" | clear\n\

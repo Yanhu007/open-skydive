@@ -703,16 +703,7 @@ impl ClientExecutor {
                 launch_os_target(uri, true)?;
                 self.last_opened_uri = Some(normalized_uri);
                 if !hint.is_empty() {
-                    self.wait_for_window_and_focus(hint, 600).await;
-                    if !focus_window_by_title(hint) {
-                        // Headless processes cannot always steal Windows foreground for UWP URIs;
-                        // fall back to Win+R which executes from the foreground Explorer shell.
-                        let _ = self.injector.hotkey(&["win".to_owned(), "r".to_owned()]);
-                        tokio::time::sleep(Duration::from_millis(180)).await;
-                        let _ = self.injector.inject_unicode_text(uri);
-                        let _ = self.injector.press_key("Return");
-                        self.wait_for_foreground_change(700).await;
-                    }
+                    self.wait_for_window_and_focus(hint, 1_200).await;
                 } else {
                     self.wait_for_foreground_change(700).await;
                 }
