@@ -231,6 +231,8 @@ impl SidecarMcpBackend {
         Some(self.rt.spawn(async move {
             let mut throttler = PipFrameThrottler::new();
             let mut det = SettlementDetector::default();
+            let mut sent_any = false;
+            let mut last_sent = Instant::now();
             while !stop.load(Ordering::Acquire) {
                 let cap_clone = Arc::clone(&cap);
                 let frame_res = tokio::task::spawn_blocking(move || cap_clone.capture_display(0))
@@ -250,33 +252,40 @@ impl SidecarMcpBackend {
                     } else {
                         u32::from(MAX_PIP_WIDTH)
                     };
-                    if let Ok((payload, _)) = build_screen_frame_payload(&raw, &mut det, max_w) {
-                        let notif = HostRpcNotification::ActivityFrame {
-                            session_id: task_id.clone(),
-                            capture_ntp_ms: payload.capture_ntp_ms,
-                            width: payload.width,
-                            height: payload.height,
-                            webp_base64: BASE64_STANDARD.encode(&payload.webp_bytes),
-                        };
-                        if throttler.allow(&notif, Instant::now())
-                            && let HostRpcNotification::ActivityFrame {
-                                width,
-                                height,
-                                webp_base64,
-                                ..
-                            } = notif
-                        {
-                            sink(json!({
-                                "jsonrpc": "2.0",
-                                "method": "notifications/skydive/activity_frame",
-                                "params": {
-                                    "task_id": task_id,
-                                    "mime_type": "image/webp",
-                                    "width": width,
-                                    "height": height,
-                                    "data_base64": webp_base64,
-                                }
-                            }));
+                    if let Ok((payload, diff)) = build_screen_frame_payload(&raw, &mut det, max_w) {
+                        let now = Instant::now();
+                        let heartbeat_due =
+                            now.saturating_duration_since(last_sent) >= MIN_PIP_INTERVAL * 5;
+                        if !sent_any || diff.dirty_tiles > 0 || heartbeat_due {
+                            let notif = HostRpcNotification::ActivityFrame {
+                                session_id: task_id.clone(),
+                                capture_ntp_ms: payload.capture_ntp_ms,
+                                width: payload.width,
+                                height: payload.height,
+                                webp_base64: BASE64_STANDARD.encode(&payload.webp_bytes),
+                            };
+                            if throttler.allow(&notif, now)
+                                && let HostRpcNotification::ActivityFrame {
+                                    width,
+                                    height,
+                                    webp_base64,
+                                    ..
+                                } = notif
+                            {
+                                sent_any = true;
+                                last_sent = now;
+                                sink(json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "notifications/skydive/activity_frame",
+                                    "params": {
+                                        "task_id": task_id,
+                                        "mime_type": "image/webp",
+                                        "width": width,
+                                        "height": height,
+                                        "data_base64": webp_base64,
+                                    }
+                                }));
+                            }
                         }
                     }
                 }

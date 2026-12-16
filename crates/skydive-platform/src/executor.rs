@@ -439,29 +439,36 @@ impl ClientExecutor {
                     }
                     failed_batch_seq = None;
                     if batch_results.is_empty() {
-                        if total_steps > 0 && consecutive_empty_turns < 1 {
+                        if consecutive_empty_turns < 2 {
                             consecutive_empty_turns += 1;
-                            let (settled_ms, webp) = self.wait_for_settlement(transport).await;
-                            if webp.is_some() {
-                                latest_webp = webp;
+                            if let Some(frame) = self.capture_and_push_frame(transport) {
+                                latest_webp = Some(frame);
                             }
+                            let reminder_id = format!("nudge-{turns}-{consecutive_empty_turns}");
+                            let reminder = "No action or `done` was emitted on the previous turn. \
+                                Inspect the current desktop screenshot: if any sub-goal of the user's request \
+                                is still incomplete, emit the next atomic DSL actions now; otherwise emit \
+                                `done \"<concise verified summary of all observed outcomes>\"`."
+                                .to_owned();
                             if transport
-                                .send_event(ClientEvent::ComputerCommandResults {
-                                    batch_seq: current_batch_seq,
-                                    settled_in_ms: settled_ms,
-                                    results: Vec::new(),
+                                .send_event(ClientEvent::InputTextAppend {
+                                    client_event_id: reminder_id.clone(),
+                                    submission_id: reminder_id,
+                                    text: reminder,
+                                    mode,
+                                    steer: true,
                                 })
                                 .await
-                                .is_err()
+                                .is_ok()
                             {
-                                break;
+                                continue;
                             }
-                            continue;
                         }
                         let _ = self.injector.release_all();
                         return self.finish_outcome(
-                            ExecutorStatus::Completed,
-                            "No further actions emitted by model.".to_owned(),
+                            ExecutorStatus::Failed,
+                            "Model stopped without emitting actions or an explicit done verification."
+                                .to_owned(),
                             total_steps,
                             started,
                             latest_webp,

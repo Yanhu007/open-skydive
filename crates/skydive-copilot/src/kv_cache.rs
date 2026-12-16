@@ -65,7 +65,7 @@ Emit ONE atomic command per line using STRICTLY normalized [0, 1000] display coo
 - label \"<title>\" [@<x>,<y>] | box <x1>,<y1> <x2>,<y2> [color=#hex] | circle <cx>,<cy> <r> [color=#hex]\n\
 - line <x1>,<y1> <x2>,<y2> | arrow <x1>,<y1> <x2>,<y2> | platter <x>,<y> \"<md>\" | clear\n\
 Do not wrap output in markdown fences or prose. Emit `label` first when helpful, then minimal atomic steps.\n\
-CRITICAL: NEVER emit `done` in the same turn as actions that launch an app or mutate state. Wait for the next desktop screenshot observation to visually verify the result before emitting `done`. Do NOT repeat `inspect` once the desktop screenshot already visually confirms the target result; emit `done` immediately.";
+CRITICAL: NEVER emit `done` in the same turn as actions that launch an app or mutate state. Wait for the next desktop screenshot observation to visually verify the result before emitting `done`. Complete ALL requested sub-goals (including switching across multiple apps when asked) before emitting `done`. When visually verified, ALWAYS end with an explicit `done \"<concise verified summary of observed values, text, and state>\"` line — never stop with an empty response. Do NOT repeat `inspect` once the desktop screenshot already visually confirms the target result; emit `done` immediately.";
 
 /// Three-image temporal vision bundle attached ONLY to the active tail observation turn.
 #[derive(Debug, Clone)]

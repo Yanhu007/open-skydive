@@ -666,6 +666,10 @@ mod tests {
                     summary: "Recovered cleanly".to_owned(),
                 },
             ],
+            // Turn 3: after same-turn done guard defers Turn 2's done, model confirms completion.
+            vec![CommandBody::Done {
+                summary: "Recovered cleanly".to_owned(),
+            }],
         ]));
 
         let mapper = CoordinateMapper::new(vec![DisplayInfo {

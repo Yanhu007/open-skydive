@@ -22,6 +22,7 @@ fn main() -> io::Result<()> {
         .enable_all()
         .build()?;
 
+    let mut token_provider: Option<Arc<StaticTokenProvider>> = None;
     let runner: Arc<dyn TurnRunner> = if let Ok(token) = std::env::var("SKYDIVE_COPILOT_TOKEN") {
         let provider = Arc::new(StaticTokenProvider::from_lease(HostAuthLease {
             bearer_token: token,
@@ -29,6 +30,7 @@ fn main() -> io::Result<()> {
             expires_at_unix_ms: u64::MAX,
             endpoint: std::env::var("SKYDIVE_COPILOT_ENDPOINT").ok(),
         }));
+        token_provider = Some(Arc::clone(&provider));
         match CopilotResponsesClient::new(provider) {
             Ok(client) => Arc::new(CopilotTurnRunner::new(client)),
             Err(_) => Arc::new(ScriptedTurnRunner::default()),
@@ -75,6 +77,42 @@ fn main() -> io::Result<()> {
         let Ok(req) = serde_json::from_str::<JsonRpcRequest>(trimmed) else {
             continue;
         };
+        if req.method == "host/update_auth" {
+            if let Some(provider) = &token_provider
+                && let Some(token) = req.params.get("bearer_token").and_then(|v| v.as_str())
+            {
+                let endpoint = req
+                    .params
+                    .get("endpoint")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                let generation = req
+                    .params
+                    .get("profile_generation")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(1);
+                provider.update_lease(HostAuthLease {
+                    bearer_token: token.to_owned(),
+                    profile_generation: generation,
+                    expires_at_unix_ms: u64::MAX,
+                    endpoint,
+                });
+            }
+            if let Some(id) = req.id {
+                let ack = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "ok": true }
+                });
+                if let Ok(out_line) = serde_json::to_string(&ack)
+                    && let Ok(mut out) = stdout.lock()
+                {
+                    writeln!(out, "{out_line}")?;
+                    out.flush()?;
+                }
+            }
+            continue;
+        }
         if let Some(resp) = dispatcher.handle(req) {
             let out_line = serde_json::to_string(&resp)?;
             if let Ok(mut out) = stdout.lock() {
