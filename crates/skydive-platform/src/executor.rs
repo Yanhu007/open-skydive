@@ -113,6 +113,7 @@ pub struct ClientExecutor {
     ax_wakeup: Arc<Notify>,
     last_cursor_logical: (f32, f32),
     trace_logger: Option<Arc<SessionTraceLogger>>,
+    last_opened_uri: Option<String>,
     command_observer: Option<CommandObserver>,
 }
 
@@ -146,6 +147,7 @@ impl ClientExecutor {
             ax_wakeup: Arc::new(Notify::new()),
             last_cursor_logical: (0.0, 0.0),
             trace_logger: None,
+            last_opened_uri: None,
             command_observer: None,
         }
     }
@@ -675,16 +677,32 @@ impl ClientExecutor {
                 Ok(None)
             }
             CommandBody::OpenUri { uri } => {
-                launch_os_target(uri, true)?;
-                let hint = if uri.to_ascii_lowercase().starts_with("ms-settings:") {
+                let normalized_uri = uri.trim().to_ascii_lowercase();
+                if self.last_opened_uri.as_deref() == Some(normalized_uri.as_str()) {
+                    return Err(PlatformError::InputInjection(format!(
+                        "`{uri}` was already opened; scroll, click, or inspect the visible page instead of repeating open_uri"
+                    )));
+                }
+                let hint = if normalized_uri.starts_with("ms-settings:") {
                     "Settings"
                 } else {
                     ""
                 };
-                if hint.is_empty() {
-                    self.wait_for_foreground_change(700).await;
+                launch_os_target(uri, true)?;
+                self.last_opened_uri = Some(normalized_uri);
+                if !hint.is_empty() {
+                    self.wait_for_window_and_focus(hint, 600).await;
+                    if !focus_window_by_title(hint) {
+                        // Headless processes cannot always steal Windows foreground for UWP URIs;
+                        // fall back to Win+R which executes from the foreground Explorer shell.
+                        let _ = self.injector.hotkey(&["win".to_owned(), "r".to_owned()]);
+                        tokio::time::sleep(Duration::from_millis(180)).await;
+                        let _ = self.injector.inject_unicode_text(uri);
+                        let _ = self.injector.press_key("Return");
+                        self.wait_for_foreground_change(700).await;
+                    }
                 } else {
-                    self.wait_for_window_and_focus(hint, 1_000).await;
+                    self.wait_for_foreground_change(700).await;
                 }
                 Ok(None)
             }
@@ -955,7 +973,7 @@ fn app_focus_title_hint(target: &str) -> &str {
     }
 }
 
-fn launch_os_target(target: &str, is_uri: bool) -> Result<(), PlatformError> {
+fn launch_os_target(target: &str, _is_uri: bool) -> Result<(), PlatformError> {
     let trimmed = target.trim();
     if trimmed.is_empty()
         || trimmed.contains(['&', '|', ';', '`', '\r', '\n', '"', '<', '>'])
@@ -966,25 +984,10 @@ fn launch_os_target(target: &str, is_uri: bool) -> Result<(), PlatformError> {
     }
     #[cfg(target_os = "windows")]
     {
-        if is_uri || trimmed.contains(':') {
-            std::process::Command::new("explorer.exe")
-                .arg(trimmed)
-                .spawn()
-                .map_err(|e| PlatformError::InputInjection(format!("open `{trimmed}` failed: {e}")))?;
-            return Ok(());
-        }
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", trimmed])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| PlatformError::InputInjection(format!("open `{trimmed}` failed: {e}")))?;
-        Ok(())
+        crate::windows::shell_open_target(trimmed)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = is_uri;
         Err(PlatformError::Unsupported("open_app/open_uri"))
     }
 }

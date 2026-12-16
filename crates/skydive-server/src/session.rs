@@ -281,8 +281,13 @@ impl SessionActor {
             .map_or_else(Bytes::new, |f| f.webp_bytes.clone());
         let crop_webp = self.transport.try_take_cursor_crop().map(|c| c.webp_bytes);
 
+        let include_prev = prefix.reasoning_effort() != skydive_proto::ReasoningEffort::Minimal;
         let tail = TemporalVisionBundle {
-            prev_keyframe_webp: self.prev_keyframe_webp.clone(),
+            prev_keyframe_webp: if include_prev {
+                self.prev_keyframe_webp.clone()
+            } else {
+                None
+            },
             curr_screen_webp: curr_webp.clone(),
             cursor_crop_2x_webp: crop_webp,
             inspect_summary: self.pending_inspect_summary.take(),

@@ -14,8 +14,11 @@ use thiserror::Error;
 /// Default GitHub Copilot API base URL.
 pub const DEFAULT_COPILOT_API_BASE: &str = "https://api.githubcopilot.com";
 
-/// Default model identifier (`gpt-6.1-terra`).
-pub const DEFAULT_COPILOT_MODEL: &str = "gpt-6.1-terra";
+/// Default fast-loop model identifier (`gpt-6-sol`, ~827ms warm TTFT at `effort: "none"`).
+pub const DEFAULT_COPILOT_MODEL: &str = "gpt-6-sol";
+
+/// High-precision escalation model used on `nack` recovery turns (`gpt-6.1-terra`).
+pub const ESCALATION_COPILOT_MODEL: &str = "gpt-6.1-terra";
 
 /// Authentication errors returned by [`TokenProvider`] implementations.
 #[derive(Debug, Error)]

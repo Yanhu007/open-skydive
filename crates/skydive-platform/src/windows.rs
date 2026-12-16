@@ -495,3 +495,40 @@ pub fn focus_window_by_title(query: &str) -> bool {
         GetForegroundWindow() == hwnd
     }
 }
+
+/// Launches an application or OS URI (such as `ms-settings:about`) directly via Win32
+/// `ShellExecuteW` without spawning intermediate `cmd.exe` or `explorer.exe` subprocesses.
+pub fn shell_open_target(target: &str) -> Result<(), PlatformError> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::PCWSTR;
+
+    let verb: Vec<u16> = OsStr::new("open")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let file: Vec<u16> = OsStr::new(target)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let hinst = unsafe {
+        ShellExecuteW(
+            Some(HWND::default()),
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (hinst.0 as isize) <= 32 {
+        return Err(PlatformError::InputInjection(format!(
+            "ShellExecuteW failed for `{target}` (code {})",
+            hinst.0 as isize
+        )));
+    }
+    Ok(())
+}
