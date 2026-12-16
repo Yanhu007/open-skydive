@@ -214,6 +214,7 @@ impl ClientExecutor {
             });
         }
 
+        transport.drain_stale_events();
         let mut latest_webp = self.capture_and_push_frame(transport);
         let initial_text = self.enrich_goal_with_desktop_state(goal);
         if let Err(err) = transport

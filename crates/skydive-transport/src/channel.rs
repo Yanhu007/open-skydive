@@ -79,6 +79,11 @@ impl ClientTransport {
         self.control_rx.recv().await
     }
 
+    /// Drains any leftover server events queued from a previously completed goal before starting a new one.
+    pub fn drain_stale_events(&mut self) {
+        while self.control_rx.try_recv().is_ok() {}
+    }
+
     /// Publishes a new screen frame, replacing any stale unconsumed frame.
     pub fn push_screen_frame(&self, frame: ScreenFramePayload) -> bool {
         self.screen_slot.push(frame)
