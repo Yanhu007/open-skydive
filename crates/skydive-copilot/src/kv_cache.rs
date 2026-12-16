@@ -58,7 +58,7 @@ Emit ONE atomic command per line using STRICTLY normalized [0, 1000] display coo
 - move <x>,<y>\n\
 - click [left|right|middle|double] [<x>,<y>]\n\
 - drag <x1>,<y1> <x2>,<y2>\n\
-- scroll <dy>[,<dx>]\n\
+- scroll <dy>[,<dx>] (negative=down, positive=up)\n\
 - text \"<string>\"\n\
 - press Return | hotkey win+r | hold Shift | release | sleep 150\n\
 - open_app \"<app>\" | focus_app \"<window_title>\" | open_uri \"<ms-settings:... or url>\" | verify_uia \"<expected_text>\"\n\
