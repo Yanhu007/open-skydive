@@ -406,3 +406,215 @@ fn map_key_name_to_vk(key: &str) -> Option<u16> {
         _ => None,
     }
 }
+
+/// Restores and brings the first visible top-level desktop window whose title contains `query`
+/// (case-insensitive) to the foreground (`< 10 ms`), using `AttachThreadInput` to reliably cross
+/// Windows' foreground lock from a headless MCP process.
+pub fn focus_window_by_title(query: &str) -> bool {
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW,
+        GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+        HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow,
+        WS_EX_TOOLWINDOW,
+    };
+    use windows::core::BOOL;
+
+    struct SearchState {
+        needle: String,
+        found: Option<HWND>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = unsafe { &mut *(lparam.0 as *mut SearchState) };
+        if unsafe { !IsWindowVisible(hwnd).as_bool() } {
+            return BOOL(1);
+        }
+        let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &raw mut rect) }.is_ok() {
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            if w < 120 || h < 80 {
+                return BOOL(1);
+            }
+        }
+        let len = unsafe { GetWindowTextLengthW(hwnd) };
+        if len <= 0 {
+            return BOOL(1);
+        }
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+        if copied > 0 {
+            let title = String::from_utf16_lossy(&buf[..copied as usize]).to_lowercase();
+            if title.contains(&state.needle) {
+                state.found = Some(hwnd);
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    let mut state = SearchState {
+        needle,
+        found: None,
+    };
+    let _ = unsafe { EnumWindows(Some(enum_proc), LPARAM((&raw mut state) as isize)) };
+    let Some(hwnd) = state.found else {
+        return false;
+    };
+
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if fg.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(fg, None)
+        };
+        let attached = fg_tid != 0 && fg_tid != cur_tid
+            && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if GetForegroundWindow() != hwnd {
+            // Generic Z-order promotion when Windows foreground lock blocks a headless process
+            // from raising an occluded window above a full-screen foreground app.
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+        true
+    }
+}
+
+/// Launches an application or OS URI (such as `ms-settings:about`) directly via Win32
+/// `ShellExecuteW` without spawning intermediate `cmd.exe` or `explorer.exe` subprocesses.
+pub fn shell_open_target(target: &str) -> Result<(), PlatformError> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::PCWSTR;
+
+    let verb: Vec<u16> = OsStr::new("open")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let file: Vec<u16> = OsStr::new(target)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let hinst = unsafe {
+        ShellExecuteW(
+            Some(HWND::default()),
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (hinst.0 as isize) <= 32 {
+        return Err(PlatformError::InputInjection(format!(
+            "ShellExecuteW failed for `{target}` (code {})",
+            hinst.0 as isize
+        )));
+    }
+    Ok(())
+}
+
+/// Returns the bounding rectangle `(left, top, right, bottom)` in screen pixels of the current
+/// foreground window when it is a normal visible desktop window.
+pub fn frontmost_window_rect() -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect, IsIconic};
+
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() || unsafe { IsIconic(hwnd).as_bool() } {
+        return None;
+    }
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &raw mut rect) }.is_err() {
+        return None;
+    }
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w < 120 || h < 80 {
+        return None;
+    }
+    Some((rect.left, rect.top, rect.right, rect.bottom))
+}
+
+/// Lists up to `limit` visible top-level desktop window titles (`< 2 ms`, excludes tool/tiny windows).
+pub fn list_visible_window_titles(limit: usize) -> Vec<String> {
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+        GetWindowTextW, IsWindowVisible, WS_EX_TOOLWINDOW,
+    };
+    use windows::core::BOOL;
+
+    struct CollectState {
+        titles: Vec<String>,
+        limit: usize,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = unsafe { &mut *(lparam.0 as *mut CollectState) };
+        if state.titles.len() >= state.limit {
+            return BOOL(0);
+        }
+        if unsafe { !IsWindowVisible(hwnd).as_bool() } {
+            return BOOL(1);
+        }
+        let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &raw mut rect) }.is_ok() {
+            if (rect.right - rect.left) < 120 || (rect.bottom - rect.top) < 80 {
+                return BOOL(1);
+            }
+        }
+        let len = unsafe { GetWindowTextLengthW(hwnd) };
+        if len <= 0 {
+            return BOOL(1);
+        }
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+        if copied > 0 {
+            let title = String::from_utf16_lossy(&buf[..copied as usize]).trim().to_owned();
+            if !title.is_empty() && !state.titles.contains(&title) {
+                state.titles.push(title.chars().take(48).collect());
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut state = CollectState {
+        titles: Vec::with_capacity(limit),
+        limit,
+    };
+    let _ = unsafe { EnumWindows(Some(enum_proc), LPARAM((&raw mut state) as isize)) };
+    state.titles
+}

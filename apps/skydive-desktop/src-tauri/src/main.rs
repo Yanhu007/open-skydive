@@ -118,6 +118,8 @@ struct CliOptions {
     exit_on_done: bool,
     record_video: bool,
     max_steps: u32,
+    overlay_daemon: bool,
+    overlay_port: u16,
 }
 
 fn parse_cli_options() -> CliOptions {
@@ -126,6 +128,8 @@ fn parse_cli_options() -> CliOptions {
     let mut exit_on_done = false;
     let mut record_video = false;
     let mut max_steps = 30u32;
+    let mut overlay_daemon = false;
+    let mut overlay_port = 19425u16;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -145,6 +149,14 @@ fn parse_cli_options() -> CliOptions {
                 max_steps = args[i + 1].parse().unwrap_or(30);
                 i += 2;
             }
+            "--overlay-daemon" => {
+                overlay_daemon = true;
+                i += 1;
+            }
+            "--overlay-port" if i + 1 < args.len() => {
+                overlay_port = args[i + 1].parse().unwrap_or(19425);
+                i += 2;
+            }
             _ => i += 1,
         }
     }
@@ -153,6 +165,8 @@ fn parse_cli_options() -> CliOptions {
         exit_on_done,
         record_video,
         max_steps,
+        overlay_daemon,
+        overlay_port,
     }
 }
 
@@ -225,24 +239,26 @@ fn main() {
                 }
                 skydive_platform::windows::restore_foreground_hwnd(prior_foreground_hwnd);
 
-                let app_handle_yield = app.handle().clone();
-                if let Ok(monitor) =
-                    skydive_platform::windows_hook::Win32PhysicalInputMonitor::start(
-                        tag,
-                        move |action| {
-                            if action != YieldAction::IgnoreSynthetic {
-                                human_flag_hook.store(true, Ordering::Release);
-                                let _ = app_handle_yield.emit(
-                                    UI_EVENT_NAME,
-                                    DesktopUiEvent::HumanYield {
-                                        aborted: action == YieldAction::AbortDoubleEsc,
-                                    },
-                                );
-                            }
-                        },
-                    )
-                {
-                    app.manage(monitor);
+                if !opts.overlay_daemon {
+                    let app_handle_yield = app.handle().clone();
+                    if let Ok(monitor) =
+                        skydive_platform::windows_hook::Win32PhysicalInputMonitor::start(
+                            tag,
+                            move |action| {
+                                if action != YieldAction::IgnoreSynthetic {
+                                    human_flag_hook.store(true, Ordering::Release);
+                                    let _ = app_handle_yield.emit(
+                                        UI_EVENT_NAME,
+                                        DesktopUiEvent::HumanYield {
+                                            aborted: action == YieldAction::AbortDoubleEsc,
+                                        },
+                                    );
+                                }
+                            },
+                        )
+                    {
+                        app.manage(monitor);
+                    }
                 }
             }
 
@@ -294,6 +310,20 @@ fn main() {
                 ) {
                     app.manage(monitor);
                 }
+            }
+
+            if opts.overlay_daemon {
+                if let Some(hud) = app.get_webview_window("hud") {
+                    let _ = hud.hide();
+                }
+                if let Some(overlay) = app.get_webview_window("overlay") {
+                    let _ = overlay.hide();
+                }
+                let app_handle = app.handle().clone();
+                let port = opts.overlay_port;
+                std::thread::spawn(move || {
+                    run_overlay_udp_daemon(app_handle, port);
+                });
             }
 
             if let Some(goal) = opts.goal {
@@ -557,4 +587,194 @@ fn build_native_executor_deps(tag: SyntheticEventTag) -> Option<DesktopNativeDep
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn build_native_executor_deps(_tag: SyntheticEventTag) -> Option<DesktopNativeDeps> {
     None
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum OverlayDaemonPacket {
+    Start { goal: String },
+    Cmd { command: skydive_proto::CommandBody },
+    End,
+}
+
+fn run_overlay_udp_daemon(app: tauri::AppHandle, port: u16) {
+    use skydive_proto::{CommandBody, CursorSpeed};
+    let Ok(sock) = std::net::UdpSocket::bind(("127.0.0.1", port)) else {
+        return;
+    };
+    // Poll every 1s so an abruptly terminated host cannot leave the HUD/cursor stuck on screen.
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(1)));
+    let mut buf = [0u8; 65_535];
+    let mut visible = false;
+    let mut last_packet_at = Instant::now();
+    loop {
+        let n = match sock.recv_from(&mut buf) {
+            Ok((n, _peer)) => n,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if visible && last_packet_at.elapsed() >= Duration::from_secs(15) {
+                    let _ = app.emit(UI_EVENT_NAME, DesktopUiEvent::ClearOverlay);
+                    if let Some(hud) = app.get_webview_window("hud") {
+                        let _ = hud.hide();
+                    }
+                    if let Some(overlay) = app.get_webview_window("overlay") {
+                        let _ = overlay.hide();
+                    }
+                    visible = false;
+                }
+                continue;
+            }
+            Err(_) => continue,
+        };
+        let Ok(pkt) = serde_json::from_slice::<OverlayDaemonPacket>(&buf[..n]) else {
+            continue;
+        };
+        last_packet_at = Instant::now();
+        match pkt {
+            OverlayDaemonPacket::Start { goal } => {
+                if let Some(overlay) = app.get_webview_window("overlay") {
+                    let _ = overlay.show();
+                }
+                if let Some(hud) = app.get_webview_window("hud") {
+                    let _ = hud.show();
+                }
+                visible = true;
+                let _ = app.emit(UI_EVENT_NAME, DesktopUiEvent::ClearOverlay);
+                let _ = app.emit(
+                    UI_EVENT_NAME,
+                    DesktopUiEvent::StatusLabel {
+                        title: format!(
+                            "Open Skydive: {}",
+                            goal.chars().take(64).collect::<String>()
+                        ),
+                    },
+                );
+            }
+            OverlayDaemonPacket::End => {
+                let _ = app.emit(UI_EVENT_NAME, DesktopUiEvent::ClearOverlay);
+                if let Some(hud) = app.get_webview_window("hud") {
+                    let _ = hud.hide();
+                }
+                if let Some(overlay) = app.get_webview_window("overlay") {
+                    let _ = overlay.hide();
+                }
+                visible = false;
+            }
+            OverlayDaemonPacket::Cmd { command } => match &command {
+                CommandBody::Move { point } => {
+                    let _ = app.emit(
+                        UI_EVENT_NAME,
+                        DesktopUiEvent::MoveCursor {
+                            point: *point,
+                            speed: CursorSpeed::Balanced,
+                        },
+                    );
+                }
+                CommandBody::Click { point: Some(point), .. } => {
+                    let _ = app.emit(
+                        UI_EVENT_NAME,
+                        DesktopUiEvent::MoveCursor {
+                            point: *point,
+                            speed: CursorSpeed::Balanced,
+                        },
+                    );
+                    let _ = app.emit(
+                        UI_EVENT_NAME,
+                        DesktopUiEvent::OverlayAnnotation {
+                            command: CommandBody::Circle {
+                                center: *point,
+                                radius: 18.0,
+                                color: Some("#38BDF8".to_owned()),
+                            },
+                        },
+                    );
+                }
+                CommandBody::Drag { from, to } => {
+                    let _ = app.emit(
+                        UI_EVENT_NAME,
+                        DesktopUiEvent::MoveCursor {
+                            point: *to,
+                            speed: CursorSpeed::Balanced,
+                        },
+                    );
+                    let _ = app.emit(
+                        UI_EVENT_NAME,
+                        DesktopUiEvent::OverlayAnnotation {
+                            command: CommandBody::Arrow {
+                                from: *from,
+                                to: *to,
+                                color: Some("#38BDF8".to_owned()),
+                            },
+                        },
+                    );
+                }
+                CommandBody::Label { title, at: None } => {
+                    let _ = app.emit(
+                        UI_EVENT_NAME,
+                        DesktopUiEvent::StatusLabel { title: title.clone() },
+                    );
+                }
+                CommandBody::OpenApp { target } => {
+                    let _ = app.emit(
+                        UI_EVENT_NAME,
+                        DesktopUiEvent::StatusLabel {
+                            title: format!("Opening {target}..."),
+                        },
+                    );
+                }
+                CommandBody::FocusApp { title } => {
+                    let _ = app.emit(
+                        UI_EVENT_NAME,
+                        DesktopUiEvent::StatusLabel {
+                            title: format!("Focusing {title}..."),
+                        },
+                    );
+                }
+                CommandBody::OpenUri { uri } => {
+                    let _ = app.emit(
+                        UI_EVENT_NAME,
+                        DesktopUiEvent::StatusLabel {
+                            title: format!("Opening {uri}..."),
+                        },
+                    );
+                }
+                CommandBody::Text { .. } => {
+                    let _ = app.emit(
+                        UI_EVENT_NAME,
+                        DesktopUiEvent::StatusLabel {
+                            title: "Typing...".to_owned(),
+                        },
+                    );
+                }
+                CommandBody::Clear => {
+                    let _ = app.emit(UI_EVENT_NAME, DesktopUiEvent::ClearOverlay);
+                }
+                CommandBody::Done { summary } => {
+                    let _ = app.emit(
+                        UI_EVENT_NAME,
+                        DesktopUiEvent::StatusLabel {
+                            title: summary.clone(),
+                        },
+                    );
+                }
+                CommandBody::Box { .. }
+                | CommandBody::Circle { .. }
+                | CommandBody::Line { .. }
+                | CommandBody::Arrow { .. }
+                | CommandBody::Platter { .. }
+                | CommandBody::Ink { .. }
+                | CommandBody::Label { at: Some(_), .. } => {
+                    let _ = app.emit(
+                        UI_EVENT_NAME,
+                        DesktopUiEvent::OverlayAnnotation { command },
+                    );
+                }
+                _ => {}
+            },
+        }
+    }
 }

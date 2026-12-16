@@ -37,7 +37,10 @@ impl SessionConfig {
         Self {
             session_id: session_id.into(),
             server_mode: ServerMode::Sidecar,
-            model: DEFAULT_COPILOT_MODEL.to_owned(),
+            model: std::env::var("SKYDIVE_MODEL")
+                .ok()
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_COPILOT_MODEL.to_owned()),
             capabilities: SessionCapabilities {
                 supports_shm_frames: true,
                 ..SessionCapabilities::default()
@@ -187,6 +190,7 @@ impl SessionActor {
                         if errors.is_empty() {
                             prefix.reset_effort();
                         } else {
+                            self.goal_completed = false;
                             prefix.escalate_effort();
                         }
                     }
@@ -199,6 +203,9 @@ impl SessionActor {
                     reason,
                     ..
                 } => {
+                    // A nack aborts the remainder of the streamed batch (including any trailing `done`),
+                    // so the goal is not completed and must continue on the recovery turn.
+                    self.goal_completed = false;
                     if let Some(prefix) = &mut self.prefix {
                         prefix.append_nack(&format!("{reason:?}"), &aborted_from_command_id);
                     }
@@ -278,8 +285,13 @@ impl SessionActor {
             .map_or_else(Bytes::new, |f| f.webp_bytes.clone());
         let crop_webp = self.transport.try_take_cursor_crop().map(|c| c.webp_bytes);
 
+        let include_prev = prefix.reasoning_effort() != skydive_proto::ReasoningEffort::Minimal;
         let tail = TemporalVisionBundle {
-            prev_keyframe_webp: self.prev_keyframe_webp.clone(),
+            prev_keyframe_webp: if include_prev {
+                self.prev_keyframe_webp.clone()
+            } else {
+                None
+            },
             curr_screen_webp: curr_webp.clone(),
             cursor_crop_2x_webp: crop_webp,
             inspect_summary: self.pending_inspect_summary.take(),
@@ -299,6 +311,7 @@ impl SessionActor {
         let mut saw_inspect = false;
         let mut saw_non_inspect = false;
         let mut saw_mutating_action = false;
+        let mut saw_local_verify = false;
 
         while let Some(item) = rx.recv().await {
             match item {
@@ -308,9 +321,15 @@ impl SessionActor {
                             Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
                     }
                     // Hard guard: never accept a speculative `done` in the same turn as mutating
-                    // desktop actions; require a post-action observation turn to visually verify.
-                    if matches!(cmd, CommandBody::Done { .. }) && saw_mutating_action {
+                    // desktop actions unless preceded by an explicit local `verify_uia` assertion.
+                    if matches!(cmd, CommandBody::Done { .. })
+                        && saw_mutating_action
+                        && !saw_local_verify
+                    {
                         continue;
+                    }
+                    if matches!(cmd, CommandBody::VerifyUia { .. }) {
+                        saw_local_verify = true;
                     }
                     if matches!(
                         cmd,
@@ -319,10 +338,18 @@ impl SessionActor {
                             | CommandBody::Text { .. }
                             | CommandBody::Press { .. }
                             | CommandBody::Hotkey { .. }
+                            | CommandBody::OpenApp { .. }
+                            | CommandBody::FocusApp { .. }
+                            | CommandBody::OpenUri { .. }
                     ) {
                         saw_mutating_action = true;
+                        saw_local_verify = false;
                     }
                     if matches!(cmd, CommandBody::Inspect) {
+                        // Throttle redundant `inspect` emissions within the same streamed turn.
+                        if saw_inspect {
+                            continue;
+                        }
                         saw_inspect = true;
                         // Hard guard: suppress consecutive inspect-only loops after 2 turns.
                         if self.consecutive_inspect_turns >= 2 {

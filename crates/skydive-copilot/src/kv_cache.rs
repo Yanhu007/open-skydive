@@ -58,14 +58,15 @@ Emit ONE atomic command per line using STRICTLY normalized [0, 1000] display coo
 - move <x>,<y>\n\
 - click [left|right|middle|double] [<x>,<y>]\n\
 - drag <x1>,<y1> <x2>,<y2>\n\
-- scroll <dy>[,<dx>]\n\
+- scroll <dy>[,<dx>] (negative=down, positive=up)\n\
 - text \"<string>\"\n\
-- press Return | hotkey win+r | hold Shift | release | sleep 300\n\
+- press Return | hotkey win+r | hold Shift | release | sleep 150\n\
+- open_app \"<app>\" | focus_app \"<window_title>\" | open_uri \"<ms-settings:... or url>\" | verify_uia \"<expected_text>\"\n\
 - inspect | confirm \"<reason>\" | done \"<summary>\"\n\
 - label \"<title>\" [@<x>,<y>] | box <x1>,<y1> <x2>,<y2> [color=#hex] | circle <cx>,<cy> <r> [color=#hex]\n\
 - line <x1>,<y1> <x2>,<y2> | arrow <x1>,<y1> <x2>,<y2> | platter <x>,<y> \"<md>\" | clear\n\
-Do not wrap output in markdown fences or prose. Emit `label` first when helpful, then minimal atomic steps.\n\
-CRITICAL: NEVER emit `done` in the same turn as actions that launch an app or mutate state. Wait for the next desktop screenshot observation to visually verify the result before emitting `done`. Do NOT repeat `inspect` once the desktop screenshot already visually confirms the target result; emit `done` immediately.";
+Do not wrap output in markdown fences or prose. Check `[Desktop state]` first: when a target window is already in `visible_windows`, emit `focus_app \"<title>\"` + your atomic actions + `verify_uia \"<expected>\"` + `done \"<concise verified summary>\"` in ONE turn; otherwise use `open_app \"<app>\"` or `open_uri \"<uri>\"` to launch and foreground it reliably without depending on `Win+R`. Never emit long sleeps (`>300ms`); the executor settles automatically.\n\
+CRITICAL: NEVER emit `done` in the same turn as mutating actions UNLESS immediately preceded by `verify_uia \"<expected>\"` confirming the visible UI text; otherwise wait for the next desktop screenshot observation to visually verify before emitting `done`. If the target app or Windows Settings is already visible on screen but the requested field (such as Windows edition or display resolution) is below the fold, scroll down inside that window instead of repeating `hotkey win+r`. Complete ALL requested sub-goals (including switching across multiple apps when asked) before emitting `done`. When verified, ALWAYS end with an explicit `done \"<concise verified summary of observed values, text, and state>\"` line — never stop with an empty response. Do NOT repeat `inspect` once the desktop screenshot already visually confirms the target result; emit `done` immediately.";
 
 /// Three-image temporal vision bundle attached ONLY to the active tail observation turn.
 #[derive(Debug, Clone)]
@@ -251,6 +252,7 @@ impl ConversationPrefix {
         let payload = json!({
             "model": self.model,
             "stream": true,
+            "prompt_cache_key": "open-skydive-v1",
             "reasoning": { "effort": effort_str },
             "input": input,
         });

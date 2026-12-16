@@ -3,6 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -11,15 +12,19 @@ use skydive_platform::{
     AccessibilityProvider, ClientExecutor, CoordinateMapper, ExecutorConfig, ExecutorStatus,
     InputInjector, ScreenCaptureProvider, SettlementDetector, build_screen_frame_payload,
 };
-use skydive_proto::{ClientEvent, ExecutionMode, ServerEvent};
+use skydive_proto::{ClientEvent, ExecutionMode, HostRpcNotification, ServerEvent};
 use skydive_server::{SessionActor, SessionConfig, TurnRunner};
 use skydive_transport::{ClientTransport, DEFAULT_CONTROL_CAPACITY, in_memory_pair};
 use tokio::runtime::Handle;
 
-use crate::server::McpBackend;
+use crate::host_rpc_bridge::{MIN_PIP_INTERVAL, PipFrameThrottler};
+use crate::server::{MAX_PIP_HEIGHT, MAX_PIP_WIDTH, McpBackend};
 use crate::tools::{
     ComputerAnnotateArgs, ComputerInspectArgs, ComputerSteerArgs, ComputerTaskArgs,
 };
+
+/// Callback invoked whenever a throttled `<= 480x300 / <= 2 fps` PiP preview frame is ready.
+pub type ActivityFrameSink = Arc<dyn Fn(Value) + Send + Sync>;
 
 /// Live MCP backend running an embedded `SessionActor` over zero-copy in-memory Sidecar transport.
 pub struct SidecarMcpBackend {
@@ -29,6 +34,7 @@ pub struct SidecarMcpBackend {
     accessibility: Option<Arc<dyn AccessibilityProvider>>,
     injector: Option<Arc<dyn InputInjector>>,
     mapper: Option<CoordinateMapper>,
+    activity_frame_sink: Option<ActivityFrameSink>,
     human_interrupted: Arc<AtomicBool>,
     settlement: Mutex<SettlementDetector>,
     annotations: Mutex<Vec<Value>>,
@@ -70,11 +76,19 @@ impl SidecarMcpBackend {
             accessibility,
             injector: None,
             mapper: None,
+            activity_frame_sink: None,
             human_interrupted: Arc::new(AtomicBool::new(false)),
             settlement: Mutex::new(SettlementDetector::default()),
             annotations: Mutex::new(Vec::new()),
             event_seq: AtomicU64::new(0),
         }
+    }
+
+    /// Attaches a sink that receives throttled `notifications/skydive/activity_frame` JSON-RPC notifications.
+    #[must_use]
+    pub fn with_activity_frame_sink(mut self, sink: ActivityFrameSink) -> Self {
+        self.activity_frame_sink = Some(sink);
+        self
     }
 
     /// Attaches a real OS [`InputInjector`] and [`CoordinateMapper`] so `computer_task` executes
@@ -206,11 +220,92 @@ impl SidecarMcpBackend {
         let (payload, _) = build_screen_frame_payload(&raw, &mut det, 1440).ok()?;
         Some(BASE64_STANDARD.encode(&payload.webp_bytes))
     }
+
+    fn spawn_pip_frame_streamer(
+        &self,
+        task_id: String,
+        stop: Arc<AtomicBool>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let cap = self.capture.as_ref().map(Arc::clone)?;
+        let sink = self.activity_frame_sink.as_ref().map(Arc::clone)?;
+        Some(self.rt.spawn(async move {
+            let mut throttler = PipFrameThrottler::new();
+            let mut det = SettlementDetector::default();
+            let mut sent_any = false;
+            let mut last_sent = Instant::now();
+            while !stop.load(Ordering::Acquire) {
+                let cap_clone = Arc::clone(&cap);
+                let frame_res = tokio::task::spawn_blocking(move || cap_clone.capture_display(0))
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Some(raw) = frame_res {
+                    let max_w = if raw.height > 0 && raw.width > 0 {
+                        let by_height = (u64::from(raw.width) * u64::from(MAX_PIP_HEIGHT))
+                            / u64::from(raw.height);
+                        u32::try_from(by_height.min(u64::from(MAX_PIP_WIDTH)))
+                            .unwrap_or(u32::from(MAX_PIP_WIDTH))
+                            .max(1)
+                    } else {
+                        u32::from(MAX_PIP_WIDTH)
+                    };
+                    if let Ok((payload, diff)) = build_screen_frame_payload(&raw, &mut det, max_w) {
+                        let now = Instant::now();
+                        let heartbeat_due =
+                            now.saturating_duration_since(last_sent) >= MIN_PIP_INTERVAL * 5;
+                        if !sent_any || diff.dirty_tiles > 0 || heartbeat_due {
+                            let notif = HostRpcNotification::ActivityFrame {
+                                session_id: task_id.clone(),
+                                capture_ntp_ms: payload.capture_ntp_ms,
+                                width: payload.width,
+                                height: payload.height,
+                                webp_base64: BASE64_STANDARD.encode(&payload.webp_bytes),
+                            };
+                            if throttler.allow(&notif, now)
+                                && let HostRpcNotification::ActivityFrame {
+                                    width,
+                                    height,
+                                    webp_base64,
+                                    ..
+                                } = notif
+                            {
+                                sent_any = true;
+                                last_sent = now;
+                                sink(json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "notifications/skydive/activity_frame",
+                                    "params": {
+                                        "task_id": task_id,
+                                        "mime_type": "image/webp",
+                                        "width": width,
+                                        "height": height,
+                                        "data_base64": webp_base64,
+                                    }
+                                }));
+                            }
+                        }
+                    }
+                }
+                for _ in 0..10 {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    tokio::time::sleep(MIN_PIP_INTERVAL / 10).await;
+                }
+            }
+        }))
+    }
 }
 
 impl McpBackend for SidecarMcpBackend {
     fn run_task(&self, args: ComputerTaskArgs) -> Value {
         let task_id = self.next_id("task");
+        // Clear any physical-input interrupt latched while the pooled MCP server was idle
+        // (e.g. the user typing/sending the next chat prompt in PM Studio).
+        self.human_interrupted.store(false, Ordering::Release);
         if let (Some(injector), Some(mapper)) = (&self.injector, &self.mapper) {
             let config = ExecutorConfig {
                 expected_app: args.target_app,
@@ -227,13 +322,38 @@ impl McpBackend for SidecarMcpBackend {
             if let Ok(logger) = skydive_platform::SessionTraceLogger::create_default(&task_id) {
                 executor = executor.with_trace_logger(Arc::new(logger));
             }
+            let overlay_udp = OverlayUdpForwarder::new();
+            overlay_udp.send_start(&args.goal);
+            let overlay_for_cmd = overlay_udp.clone();
+            let sink_for_cmd = self.activity_frame_sink.clone();
+            let tid = task_id.clone();
+            executor = executor.with_command_observer(Arc::new(move |cmd| {
+                overlay_for_cmd.send_command(cmd);
+                if let Some(sink) = &sink_for_cmd
+                    && let Some(params) = serialize_overlay_command(&tid, cmd)
+                {
+                    sink(json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/skydive/overlay_command",
+                        "params": params,
+                    }));
+                }
+            }));
             let transport = Arc::clone(&self.transport);
+            let pip_stop = Arc::new(AtomicBool::new(false));
+            let pip_handle = self.spawn_pip_frame_streamer(task_id.clone(), Arc::clone(&pip_stop));
             let outcome = self.rt.block_on(async move {
                 let mut client = transport.lock().await;
-                executor
+                let res = executor
                     .run_goal(&mut client, &args.goal, args.mode, args.max_steps)
-                    .await
+                    .await;
+                pip_stop.store(true, Ordering::Release);
+                if let Some(handle) = pip_handle {
+                    let _ = handle.await;
+                }
+                res
             });
+            overlay_udp.send_end();
             let status_str = match outcome.status {
                 ExecutorStatus::Completed => "completed",
                 ExecutorStatus::NeedsConfirmation => "needs_confirmation",
@@ -323,4 +443,141 @@ impl McpBackend for SidecarMcpBackend {
             "ax_tree": ax_tree,
         })
     }
+}
+
+fn serialize_overlay_command(task_id: &str, cmd: &skydive_proto::CommandBody) -> Option<Value> {
+    use skydive_proto::CommandBody;
+    match cmd {
+        CommandBody::Move { point } => Some(json!({
+            "task_id": task_id, "kind": "move", "x": point.x, "y": point.y
+        })),
+        CommandBody::Click { point: Some(p), .. } => Some(json!({
+            "task_id": task_id, "kind": "click", "x": p.x, "y": p.y
+        })),
+        CommandBody::Drag { from, to } => Some(json!({
+            "task_id": task_id, "kind": "drag", "x": to.x, "y": to.y, "x0": from.x, "y0": from.y
+        })),
+        CommandBody::Label { title, at } => Some(json!({
+            "task_id": task_id, "kind": "label", "label": title,
+            "x": at.map(|p| p.x), "y": at.map(|p| p.y)
+        })),
+        CommandBody::Box { rect, color } => Some(json!({
+            "task_id": task_id, "kind": "box",
+            "x0": rect.x1, "y0": rect.y1,
+            "x1": rect.x2, "y1": rect.y2,
+            "color": color
+        })),
+        CommandBody::Circle { center, radius, color } => Some(json!({
+            "task_id": task_id, "kind": "circle",
+            "x": center.x, "y": center.y, "radius": radius, "color": color
+        })),
+        CommandBody::Arrow { from, to, color } => Some(json!({
+            "task_id": task_id, "kind": "arrow",
+            "x0": from.x, "y0": from.y, "x1": to.x, "y1": to.y, "color": color
+        })),
+        CommandBody::OpenApp { target } => Some(json!({
+            "task_id": task_id, "kind": "status", "label": format!("Opening {target}...")
+        })),
+        CommandBody::FocusApp { title } => Some(json!({
+            "task_id": task_id, "kind": "status", "label": format!("Focusing {title}...")
+        })),
+        CommandBody::OpenUri { uri } => Some(json!({
+            "task_id": task_id, "kind": "status", "label": format!("Opening {uri}...")
+        })),
+        CommandBody::Text { .. } => Some(json!({
+            "task_id": task_id, "kind": "status", "label": "Typing..."
+        })),
+        CommandBody::Clear => Some(json!({
+            "task_id": task_id, "kind": "clear"
+        })),
+        CommandBody::Done { summary } => Some(json!({
+            "task_id": task_id, "kind": "done", "label": summary
+        })),
+        _ => None,
+    }
+}
+
+/// Non-blocking UDP forwarder to the sibling `skydive-desktop --overlay-daemon` process.
+#[derive(Clone)]
+struct OverlayUdpForwarder {
+    socket: Option<Arc<std::net::UdpSocket>>,
+    target: String,
+}
+
+impl OverlayUdpForwarder {
+    fn new() -> Self {
+        if std::env::var("SKYDIVE_NO_OVERLAY").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+            return Self {
+                socket: None,
+                target: String::new(),
+            };
+        }
+        let target = std::env::var("SKYDIVE_OVERLAY_ADDR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "127.0.0.1:19425".to_owned());
+        ensure_overlay_daemon_spawned(&target);
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0")
+            .ok()
+            .map(|s| {
+                let _ = s.set_nonblocking(true);
+                Arc::new(s)
+            });
+        Self { socket, target }
+    }
+
+    fn send_json(&self, val: &Value) {
+        if let Some(sock) = &self.socket
+            && let Ok(bytes) = serde_json::to_vec(val)
+        {
+            let _ = sock.send_to(&bytes, &self.target);
+        }
+    }
+
+    fn send_start(&self, goal: &str) {
+        self.send_json(&json!({ "event": "start", "goal": goal }));
+    }
+
+    fn send_command(&self, cmd: &skydive_proto::CommandBody) {
+        self.send_json(&json!({ "event": "cmd", "command": cmd }));
+    }
+
+    fn send_end(&self) {
+        self.send_json(&json!({ "event": "end" }));
+    }
+}
+
+fn ensure_overlay_daemon_spawned(target_addr: &str) {
+    // If binding the daemon port fails, a daemon is already listening on it.
+    let Ok(probe) = std::net::UdpSocket::bind(target_addr) else {
+        return;
+    };
+    drop(probe);
+
+    let bin_name = if cfg!(target_os = "windows") {
+        "skydive-desktop.exe"
+    } else {
+        "skydive-desktop"
+    };
+    let candidate = std::env::var("SKYDIVE_DESKTOP_PATH")
+        .ok()
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|dir| dir.join(bin_name)))
+        });
+    let Some(desktop_bin) = candidate.filter(|p| p.is_file()) else {
+        return;
+    };
+    let port = target_addr
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .unwrap_or(19425);
+    let _ = std::process::Command::new(desktop_bin)
+        .args(["--overlay-daemon", "--overlay-port", &port.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }

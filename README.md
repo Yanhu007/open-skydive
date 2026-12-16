@@ -192,6 +192,7 @@ open-skydive/
 | Document | Purpose |
 | --- | --- |
 | [OpenAI Skydive Investigation](./docs/research/openai-skydive-investigation.md) | Upstream product analysis, official installer/binary inspection, and wire protocol findings |
+| [Fast-Loop Model Benchmark & Latency Roadmap](./docs/research/fast-loop-model-benchmark.md) | 9-model Copilot `/responses` TTFT benchmark, `gpt-6-sol` default selection, and `ws:/responses` roadmap |
 | [System Architecture & Core Engines](./docs/design/architecture.md) | Dual-plane topology, `SkyLink v1` rationale, five core engines, Guardian, and multi-DPI contracts |
 | [Wire Protocol, DSL & Host Integration](./docs/design/protocol-and-host-integration.md) | Streaming DSL grammar, `SkyLink v1` binary/JSON schemas, MCP tools, and Host RPC |
 | [Workspace Layout & Implementation Roadmap](./docs/design/implementation-roadmap.md) | Crate dependency graph, Phase 1 / Phase 2 milestones, and acceptance thresholds |

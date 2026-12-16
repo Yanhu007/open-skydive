@@ -14,7 +14,10 @@ use skydive_proto::{
 use skydive_transport::ClientTransport;
 use tokio::sync::Notify;
 
-use crate::capture::{build_cursor_crop_payload, build_screen_frame_payload, current_unix_ms};
+use crate::capture::{
+    CapturedRgbaFrame, build_cursor_crop_payload, build_screen_frame_payload, current_unix_ms,
+    diff_rgba_frame,
+};
 use crate::coordinates::{CoordinateMapper, magnetic_snap_logical};
 use crate::settlement::SettlementDetector;
 use crate::trace_log::{SessionTraceLogger, TraceRecord, sanitize_command_for_log};
@@ -85,11 +88,11 @@ impl Default for ExecutorConfig {
             display_id: 0,
             coord_mode: CoordMode::Normalized1000,
             snap_radius_px: 4.0,
-            initial_settle_wait_ms: 120,
+            initial_settle_wait_ms: 50,
             settle_poll_interval_ms: 33,
-            max_settle_wait_ms: 1_500,
+            max_settle_wait_ms: 800,
             expected_app: None,
-            max_frame_width: 1440,
+            max_frame_width: 1280,
         }
     }
 }
@@ -110,6 +113,7 @@ pub struct ClientExecutor {
     ax_wakeup: Arc<Notify>,
     last_cursor_logical: (f32, f32),
     trace_logger: Option<Arc<SessionTraceLogger>>,
+    last_opened_uri: Option<String>,
     command_observer: Option<CommandObserver>,
 }
 
@@ -143,6 +147,7 @@ impl ClientExecutor {
             ax_wakeup: Arc::new(Notify::new()),
             last_cursor_logical: (0.0, 0.0),
             trace_logger: None,
+            last_opened_uri: None,
             command_observer: None,
         }
     }
@@ -209,12 +214,14 @@ impl ClientExecutor {
             });
         }
 
+        transport.drain_stale_events();
         let mut latest_webp = self.capture_and_push_frame(transport);
+        let initial_text = self.enrich_goal_with_desktop_state(goal);
         if let Err(err) = transport
             .send_event(ClientEvent::InputTextAppend {
                 client_event_id: "exec-ev-1".to_owned(),
                 submission_id: "exec-sub-1".to_owned(),
-                text: goal.to_owned(),
+                text: initial_text,
                 mode,
                 steer: false,
             })
@@ -439,29 +446,36 @@ impl ClientExecutor {
                     }
                     failed_batch_seq = None;
                     if batch_results.is_empty() {
-                        if total_steps > 0 && consecutive_empty_turns < 1 {
+                        if consecutive_empty_turns < 2 {
                             consecutive_empty_turns += 1;
-                            let (settled_ms, webp) = self.wait_for_settlement(transport).await;
-                            if webp.is_some() {
-                                latest_webp = webp;
+                            if let Some(frame) = self.capture_and_push_frame(transport) {
+                                latest_webp = Some(frame);
                             }
+                            let reminder_id = format!("nudge-{turns}-{consecutive_empty_turns}");
+                            let reminder = "No action or `done` was emitted on the previous turn. \
+                                Inspect the current desktop screenshot: if any sub-goal of the user's request \
+                                is still incomplete, emit the next atomic DSL actions now; otherwise emit \
+                                `done \"<concise verified summary of all observed outcomes>\"`."
+                                .to_owned();
                             if transport
-                                .send_event(ClientEvent::ComputerCommandResults {
-                                    batch_seq: current_batch_seq,
-                                    settled_in_ms: settled_ms,
-                                    results: Vec::new(),
+                                .send_event(ClientEvent::InputTextAppend {
+                                    client_event_id: reminder_id.clone(),
+                                    submission_id: reminder_id,
+                                    text: reminder,
+                                    mode,
+                                    steer: true,
                                 })
                                 .await
-                                .is_err()
+                                .is_ok()
                             {
-                                break;
+                                continue;
                             }
-                            continue;
                         }
                         let _ = self.injector.release_all();
                         return self.finish_outcome(
-                            ExecutorStatus::Completed,
-                            "No further actions emitted by model.".to_owned(),
+                            ExecutorStatus::Failed,
+                            "Model stopped without emitting actions or an explicit done verification."
+                                .to_owned(),
                             total_steps,
                             started,
                             latest_webp,
@@ -606,6 +620,21 @@ impl ClientExecutor {
                 Ok(None)
             }
             CommandBody::Scroll { dy, dx } => {
+                // Ensure the cursor is inside the foreground window before scrolling so
+                // wheel events always land on the active window rather than an unfocused corner.
+                if let Some((l, t, r, b)) = frontmost_window_rect() {
+                    let (cx, cy) = self.last_cursor_logical;
+                    let inside = cx >= (l as f32)
+                        && cx <= (r as f32)
+                        && cy >= (t as f32)
+                        && cy <= (b as f32);
+                    if !inside {
+                        let mid_x = ((l + r) as f32) * 0.5;
+                        let mid_y = ((t + b) as f32) * 0.5;
+                        self.injector.move_cursor(mid_x, mid_y)?;
+                        self.last_cursor_logical = (mid_x, mid_y);
+                    }
+                }
                 self.injector.scroll(*dy, *dx)?;
                 Ok(None)
             }
@@ -614,20 +643,53 @@ impl ClientExecutor {
                 Ok(None)
             }
             CommandBody::Press { key } => {
-                self.injector.press_key(key)?;
+                if key.contains('+') {
+                    let parts: Vec<String> = key
+                        .split('+')
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    self.injector.hotkey(&parts)?;
+                } else {
+                    self.injector.press_key(key)?;
+                }
                 Ok(None)
             }
             CommandBody::Hotkey { keys } => {
                 self.injector.hotkey(keys)?;
                 // Give OS shell launchers (e.g. Win+R Run dialog) time to open & take focus
                 // before any immediately following `text` command in the same batch.
+                let is_win_run = keys.iter().any(|k| {
+                    matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "win" | "lwin" | "super" | "meta"
+                    )
+                }) && keys.iter().any(|k| k.eq_ignore_ascii_case("r"));
                 if keys.iter().any(|k| {
                     matches!(
                         k.to_ascii_lowercase().as_str(),
                         "win" | "lwin" | "super" | "meta"
                     )
                 }) {
-                    tokio::time::sleep(Duration::from_millis(220)).await;
+                    let deadline = Instant::now() + Duration::from_millis(300);
+                    let mut explorer_focused = false;
+                    while Instant::now() < deadline {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        if self
+                            .observe_frontmost_app()
+                            .is_some_and(|a| a.eq_ignore_ascii_case("explorer"))
+                        {
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                            explorer_focused = true;
+                            break;
+                        }
+                    }
+                    if is_win_run && !explorer_focused {
+                        return Err(PlatformError::InputInjection(
+                            "Win+R Run dialog did not take focus; use open_uri or open_app instead"
+                                .to_owned(),
+                        ));
+                    }
                 }
                 Ok(None)
             }
@@ -639,7 +701,57 @@ impl ClientExecutor {
                 Ok(None)
             }
             CommandBody::Sleep { ms } => {
-                tokio::time::sleep(Duration::from_millis(u64::from(*ms))).await;
+                let capped = u64::from((*ms).min(350));
+                if capped > 0 {
+                    tokio::time::sleep(Duration::from_millis(capped)).await;
+                }
+                Ok(None)
+            }
+            CommandBody::OpenApp { target } => {
+                let focus_hint = app_focus_title_hint(target);
+                if !focus_window_by_title(focus_hint) {
+                    launch_os_target(target, false)?;
+                    self.wait_for_window_and_focus(focus_hint, 900).await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+                Ok(None)
+            }
+            CommandBody::OpenUri { uri } => {
+                let normalized_uri = uri.trim().to_ascii_lowercase();
+                if self.last_opened_uri.as_deref() == Some(normalized_uri.as_str()) {
+                    return Err(PlatformError::InputInjection(format!(
+                        "`{uri}` was already opened; scroll, click, or inspect the visible page instead of repeating open_uri"
+                    )));
+                }
+                let hint = if normalized_uri.starts_with("ms-settings:") {
+                    "Settings"
+                } else {
+                    ""
+                };
+                launch_os_target(uri, true)?;
+                self.last_opened_uri = Some(normalized_uri);
+                if !hint.is_empty() {
+                    self.wait_for_window_and_focus(hint, 1_200).await;
+                } else {
+                    self.wait_for_foreground_change(700).await;
+                }
+                // Automatically attach a bounded UIA snapshot (including below-the-fold Text nodes)
+                // so the next model turn can read page values directly without extra scroll turns.
+                self.send_inspect_result(cmd_id, transport).await;
+                Ok(None)
+            }
+            CommandBody::FocusApp { title } => {
+                if !focus_window_by_title(title) {
+                    return Err(PlatformError::InputInjection(format!(
+                        "no visible window matching `{title}`"
+                    )));
+                }
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                Ok(None)
+            }
+            CommandBody::VerifyUia { expected } => {
+                self.verify_frontmost_uia(expected).await?;
                 Ok(None)
             }
             CommandBody::Inspect => {
@@ -737,21 +849,16 @@ impl ClientExecutor {
             .await;
         }
 
-        let mut latest_webp = None;
+        let mut latest_raw: Option<CapturedRgbaFrame> = None;
         let max_dur = Duration::from_millis(self.config.max_settle_wait_ms);
         let poll_dur = Duration::from_millis(self.config.settle_poll_interval_ms.max(1));
 
         while started.elapsed() < max_dur {
             if let Some(cap) = &self.capture
                 && let Ok(raw) = cap.capture_display(self.config.display_id)
-                && let Ok((payload, diff)) = build_screen_frame_payload(
-                    &raw,
-                    &mut self.settlement,
-                    self.config.max_frame_width,
-                )
             {
-                latest_webp = Some(payload.webp_bytes.clone());
-                transport.push_screen_frame(payload);
+                let diff = diff_rgba_frame(&raw, &mut self.settlement);
+                latest_raw = Some(raw);
                 if diff.settled {
                     break;
                 }
@@ -759,14 +866,94 @@ impl ClientExecutor {
             tokio::time::sleep(poll_dur).await;
         }
 
+        let latest_webp = latest_raw.and_then(|raw| {
+            let (payload, _) =
+                build_screen_frame_payload(&raw, &mut self.settlement, self.config.max_frame_width)
+                    .ok()?;
+            let webp = payload.webp_bytes.clone();
+            transport.push_screen_frame(payload);
+            Some(webp)
+        });
+
         let elapsed_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
         (elapsed_ms, latest_webp)
+    }
+
+    async fn wait_for_window_and_focus(&self, title_hint: &str, max_wait_ms: u64) {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(max_wait_ms) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if focus_window_by_title(title_hint) {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                return;
+            }
+        }
+    }
+
+    async fn wait_for_foreground_change(&self, max_wait_ms: u64) {
+        let before = self.observe_frontmost_app();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(max_wait_ms) {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let now = self.observe_frontmost_app();
+            if now != before && now.as_deref() != Some("unknown") {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                return;
+            }
+        }
+    }
+
+    async fn verify_frontmost_uia(&self, expected: &str) -> Result<(), PlatformError> {
+        let needle = normalize_verify_text(expected);
+        if needle.is_empty() {
+            return Ok(());
+        }
+        let Some(a11y) = &self.accessibility else {
+            return Err(PlatformError::Accessibility(
+                "no accessibility provider for verify_uia".to_owned(),
+            ));
+        };
+        for attempt in 0..3 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(70)).await;
+            }
+            if let Ok(snap) = a11y.inspect_frontmost() {
+                if let Some(focused) = &snap.focused_element {
+                    if normalize_verify_text(&focused.name).contains(&needle) {
+                        return Ok(());
+                    }
+                }
+                for node in &snap.interactive_nodes {
+                    if normalize_verify_text(&node.name).contains(&needle) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err(PlatformError::InputInjection(format!(
+            "verify_uia did not observe `{expected}` in frontmost window"
+        )))
     }
 
     fn observe_frontmost_app(&self) -> Option<String> {
         self.accessibility
             .as_ref()
             .and_then(|a11y| a11y.frontmost_app_name())
+    }
+
+    fn enrich_goal_with_desktop_state(&self, goal: &str) -> String {
+        let frontmost = self
+            .observe_frontmost_app()
+            .unwrap_or_else(|| "unknown".to_owned());
+        let visible = list_desktop_window_titles(8);
+        if visible.is_empty() {
+            goal.to_owned()
+        } else {
+            format!(
+                "{goal}\n[Desktop state: frontmost={frontmost} | visible_windows={}]",
+                visible.join(", ")
+            )
+        }
     }
 
     fn is_focused_password(&self) -> bool {
@@ -816,4 +1003,71 @@ impl ClientExecutor {
             trace_log_path,
         }
     }
+}
+
+fn normalize_verify_text(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(c, ',' | '\u{202a}'..='\u{202e}'))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn app_focus_title_hint(target: &str) -> &str {
+    match target.trim().to_ascii_lowercase().as_str() {
+        "calc" | "calc.exe" | "calculator" => "Calculator",
+        "notepad" | "notepad.exe" => "Notepad",
+        "settings" | "ms-settings:" => "Settings",
+        "mspaint" | "paint" => "Paint",
+        "explorer" | "explorer.exe" => "File Explorer",
+        _ => target.trim(),
+    }
+}
+
+fn launch_os_target(target: &str, _is_uri: bool) -> Result<(), PlatformError> {
+    let trimmed = target.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(['&', '|', ';', '`', '\r', '\n', '"', '<', '>'])
+    {
+        return Err(PlatformError::InputInjection(format!(
+            "rejected unsafe launch target `{trimmed}`"
+        )));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows::shell_open_target(trimmed)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err(PlatformError::Unsupported("open_app/open_uri"))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn focus_window_by_title(query: &str) -> bool {
+    crate::windows::focus_window_by_title(query)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn focus_window_by_title(_query: &str) -> bool {
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn list_desktop_window_titles(limit: usize) -> Vec<String> {
+    crate::windows::list_visible_window_titles(limit)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn list_desktop_window_titles(_limit: usize) -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(target_os = "windows")]
+fn frontmost_window_rect() -> Option<(i32, i32, i32, i32)> {
+    crate::windows::frontmost_window_rect()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn frontmost_window_rect() -> Option<(i32, i32, i32, i32)> {
+    None
 }

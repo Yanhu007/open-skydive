@@ -121,6 +121,71 @@ pub fn build_cursor_crop_payload(
     })
 }
 
+/// Fast RGBA-only dirty-tile diff for settlement polling without CPU WebP encoding overhead.
+pub fn diff_rgba_frame(
+    frame: &CapturedRgbaFrame,
+    detector: &mut SettlementDetector,
+) -> FrameDiffReport {
+    let (w, h, scaled) = downscale_rgba_if_needed(frame.width, frame.height, &frame.rgba, 320);
+    detector.push_rgba_frame(w as usize, h as usize, &scaled)
+}
+
+/// Masks pixels outside `focus_rect` (expanded by `margin_px`) to a uniform low-entropy color
+/// so WebP size drops sharply while preserving the exact `[0, 1000]` full-screen coordinate space.
+pub fn build_focused_screen_frame_payload(
+    frame: &CapturedRgbaFrame,
+    detector: &mut SettlementDetector,
+    max_width: u32,
+    focus_rect: Option<(i32, i32, i32, i32)>,
+) -> Result<(ScreenFramePayload, FrameDiffReport), PlatformError> {
+    let Some((left, top, right, bottom)) = focus_rect else {
+        return build_screen_frame_payload(frame, detector, max_width);
+    };
+    let (w, h, mut scaled) =
+        downscale_rgba_if_needed(frame.width, frame.height, &frame.rgba, max_width);
+    if frame.width > 0 && frame.height > 0 && w > 0 && h > 0 {
+        let sx = f64::from(w) / f64::from(frame.width);
+        let sy = f64::from(h) / f64::from(frame.height);
+        let margin = 24.0;
+        let x0 = ((f64::from(left) - margin) * sx).floor().max(0.0) as u32;
+        let y0 = ((f64::from(top) - margin) * sy).floor().max(0.0) as u32;
+        let x1 = ((f64::from(right) + margin) * sx).ceil().min(f64::from(w)) as u32;
+        let y1 = ((f64::from(bottom) + margin) * sy).ceil().min(f64::from(h)) as u32;
+        // Only apply mask when the foreground window is strictly smaller than full screen
+        // and covers a meaningful region (prevents masking maximized windows).
+        let area_ratio = f64::from(x1.saturating_sub(x0) * y1.saturating_sub(y0))
+            / f64::from(w.saturating_mul(h).max(1));
+        if area_ratio > 0.04 && area_ratio < 0.88 {
+            for py in 0..h {
+                let row_off = (py * w * 4) as usize;
+                let inside_y = py >= y0 && py < y1;
+                for px in 0..w {
+                    if !inside_y || px < x0 || px >= x1 {
+                        let idx = row_off + (px * 4) as usize;
+                        if idx + 3 < scaled.len() {
+                            scaled[idx] = 14;
+                            scaled[idx + 1] = 16;
+                            scaled[idx + 2] = 22;
+                            scaled[idx + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let diff = detector.push_rgba_frame(w as usize, h as usize, &scaled);
+    let webp_bytes = encode_rgba_to_webp(w, h, &scaled)?;
+    let payload = ScreenFramePayload {
+        capture_ntp_ms: frame.capture_ntp_ms,
+        display_id: frame.display_id,
+        width: u16::try_from(w).unwrap_or(u16::MAX),
+        height: u16::try_from(h).unwrap_or(u16::MAX),
+        dirty_grid_256bit: diff.dirty_grid_256bit,
+        webp_bytes,
+    };
+    Ok((payload, diff))
+}
+
 /// Computes `16x16` dirty-tile settlement diff and packages a captured frame into `ScreenFramePayload`.
 pub fn build_screen_frame_payload(
     frame: &CapturedRgbaFrame,

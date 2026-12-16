@@ -6,7 +6,7 @@
 use std::ptr::null_mut;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -27,6 +27,9 @@ struct ActiveHookState {
     detector: YieldDetector,
     on_action: YieldCallback,
     last_physical_pt: Option<(i32, i32)>,
+    last_injected_mouse_at: Option<Instant>,
+    consecutive_physical_moves: u8,
+    last_physical_move_at: Option<Instant>,
 }
 
 static HOOK_STATE: OnceLock<Mutex<Option<ActiveHookState>>> = OnceLock::new();
@@ -66,6 +69,9 @@ impl Win32PhysicalInputMonitor {
                 detector: YieldDetector::new(tag),
                 on_action: Arc::new(on_action),
                 last_physical_pt: None,
+                last_injected_mouse_at: None,
+                consecutive_physical_moves: 0,
+                last_physical_move_at: None,
             });
         }
 
@@ -147,8 +153,14 @@ const LLMHF_INJECTED: u32 = 0x0000_0001;
 /// Win32 `LLKHF_INJECTED` flag on `KBDLLHOOKSTRUCT.flags` indicating a software-injected key event.
 const LLKHF_INJECTED: u32 = 0x0000_0010;
 
-/// Minimum physical pointer movement (px) on `WM_MOUSEMOVE` to ignore optical sensor micro-jitter.
-const PHYSICAL_MOVE_DEADZONE_PX: i32 = 6;
+/// Minimum physical pointer movement (px) on `WM_MOUSEMOVE` to ignore optical sensor micro-jitter
+/// and virtual-display/remote cursor sync drift.
+const PHYSICAL_MOVE_DEADZONE_PX: i32 = 24;
+
+const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_RBUTTONDOWN: u32 = 0x0204;
+const WM_MBUTTONDOWN: u32 = 0x0207;
+const WM_MOUSEWHEEL: u32 = 0x020A;
 
 unsafe extern "system" fn low_level_mouse_proc(
     code: i32,
@@ -158,12 +170,14 @@ unsafe extern "system" fn low_level_mouse_proc(
     if code >= 0 && lparam != 0 {
         // SAFETY: Win32 guarantees `lparam` points to `MSLLHOOKSTRUCT` when `code >= 0`.
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
-        if (info.flags & LLMHF_INJECTED) == 0 {
-            let msg = u32::try_from(wparam).unwrap_or(0);
-            let should_yield = if msg == WM_MOUSEMOVE {
-                check_physical_move_exceeds_deadzone(info.pt.x, info.pt.y)
-            } else {
-                true
+        let msg = u32::try_from(wparam).unwrap_or(0);
+        if (info.flags & LLMHF_INJECTED) != 0 {
+            sync_injected_pointer_position(info.pt.x, info.pt.y);
+        } else {
+            let should_yield = match msg {
+                WM_MOUSEMOVE => check_physical_move_exceeds_deadzone(info.pt.x, info.pt.y),
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL => true,
+                _ => false,
             };
             if should_yield {
                 dispatch_raw_event(RawInputEvent::Pointer {
@@ -176,6 +190,17 @@ unsafe extern "system" fn low_level_mouse_proc(
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
 }
 
+fn sync_injected_pointer_position(x: i32, y: i32) {
+    let mut guard = hook_state_cell()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(state) = guard.as_mut() {
+        state.last_physical_pt = Some((x, y));
+        state.last_injected_mouse_at = Some(Instant::now());
+        state.consecutive_physical_moves = 0;
+    }
+}
+
 fn check_physical_move_exceeds_deadzone(x: i32, y: i32) -> bool {
     let mut guard = hook_state_cell()
         .lock()
@@ -183,17 +208,41 @@ fn check_physical_move_exceeds_deadzone(x: i32, y: i32) -> bool {
     let Some(state) = guard.as_mut() else {
         return false;
     };
+    let now = Instant::now();
+    // Ignore isolated cursor-sync rebounds emitted by remote/virtual display drivers right after
+    // synthetic mouse injection.
+    if state
+        .last_injected_mouse_at
+        .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(350))
+    {
+        state.last_physical_pt = Some((x, y));
+        state.consecutive_physical_moves = 0;
+        return false;
+    }
     match state.last_physical_pt {
         None => {
             state.last_physical_pt = Some((x, y));
+            state.last_physical_move_at = Some(now);
+            state.consecutive_physical_moves = 0;
             false
         }
         Some((px, py)) => {
             let dx = x.saturating_sub(px).abs();
             let dy = y.saturating_sub(py).abs();
             if dx >= PHYSICAL_MOVE_DEADZONE_PX || dy >= PHYSICAL_MOVE_DEADZONE_PX {
+                let is_continuous = state
+                    .last_physical_move_at
+                    .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(250));
+                state.consecutive_physical_moves = if is_continuous {
+                    state.consecutive_physical_moves.saturating_add(1)
+                } else {
+                    1
+                };
+                state.last_physical_move_at = Some(now);
                 state.last_physical_pt = Some((x, y));
-                true
+                // Require 2 consecutive physical move events to distinguish real human motion
+                // (125-1000 Hz) from a single isolated OS/RDP cursor jump.
+                state.consecutive_physical_moves >= 2
             } else {
                 false
             }

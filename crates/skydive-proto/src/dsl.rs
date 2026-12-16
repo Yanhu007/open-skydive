@@ -69,6 +69,26 @@ pub enum CommandBody {
         /// Wait duration in milliseconds.
         ms: u32,
     },
+    /// Launch or activate a desktop application directly via OS shell (`open_app "calc"`).
+    OpenApp {
+        /// Application executable, alias, or command target.
+        target: String,
+    },
+    /// Bring an existing visible window whose title matches `title` to the foreground.
+    FocusApp {
+        /// Case-insensitive window title substring.
+        title: String,
+    },
+    /// Open an OS URI or Settings deep-link directly (`open_uri "ms-settings:about"`).
+    OpenUri {
+        /// URI string to launch.
+        uri: String,
+    },
+    /// Fast local AX/UIA text assertion (`< 5 ms`) verifying `expected` appears in the frontmost app.
+    VerifyUia {
+        /// Expected substring to match in window title, focused element, or interactive nodes.
+        expected: String,
+    },
     /// Request immediate AX/UIA interactive element tree + 2x crop.
     Inspect,
     /// Pause and surface `GuardianCard` / Host approval before proceeding.
@@ -198,6 +218,18 @@ pub fn parse_dsl_line(raw_line: &str) -> Result<Option<CommandBody>, DslParseErr
         "hold" => parse_hold(rest)?,
         "release" => parse_no_args("release", rest, CommandBody::Release)?,
         "sleep" => parse_sleep(rest)?,
+        "open_app" => CommandBody::OpenApp {
+            target: parse_string_arg("open_app", rest)?,
+        },
+        "focus_app" => CommandBody::FocusApp {
+            title: parse_string_arg("focus_app", rest)?,
+        },
+        "open_uri" => CommandBody::OpenUri {
+            uri: parse_string_arg("open_uri", rest)?,
+        },
+        "verify_uia" => CommandBody::VerifyUia {
+            expected: parse_string_arg("verify_uia", rest)?,
+        },
         "inspect" => parse_no_args("inspect", rest, CommandBody::Inspect)?,
         "confirm" => CommandBody::Confirm {
             reason: parse_string_arg("confirm", rest)?,
@@ -252,6 +284,12 @@ pub fn format_dsl_line(cmd: &CommandBody) -> String {
         CommandBody::Hold { target } => format!("hold {target}"),
         CommandBody::Release => "release".to_owned(),
         CommandBody::Sleep { ms } => format!("sleep {ms}"),
+        CommandBody::OpenApp { target } => format!("open_app {}", quote_json_string(target)),
+        CommandBody::FocusApp { title } => format!("focus_app {}", quote_json_string(title)),
+        CommandBody::OpenUri { uri } => format!("open_uri {}", quote_json_string(uri)),
+        CommandBody::VerifyUia { expected } => {
+            format!("verify_uia {}", quote_json_string(expected))
+        }
         CommandBody::Inspect => "inspect".to_owned(),
         CommandBody::Confirm { reason } => format!("confirm {}", quote_json_string(reason)),
         CommandBody::Done { summary } => format!("done {}", quote_json_string(summary)),

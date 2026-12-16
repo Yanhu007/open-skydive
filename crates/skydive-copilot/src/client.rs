@@ -3,13 +3,17 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures_util::StreamExt as _;
+use futures_util::{SinkExt as _, StreamExt as _};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use skydive_proto::{CommandBody, DslLineStream, DslParseError};
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::net::TcpStream;
+use tokio::sync::{Mutex, mpsc};
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
-use crate::auth::{AuthError, TokenProvider};
+use crate::auth::{AuthError, CopilotAuthToken, TokenProvider};
 use crate::kv_cache::{ConversationPrefix, TemporalVisionBundle};
 use crate::sse::{ResponseUsage, SseEventParser, SseResponseEvent};
 
@@ -54,15 +58,31 @@ pub enum StreamedTurnItem {
     },
 }
 
-/// Warm HTTP/2 client for GitHub Copilot `POST /responses`.
-#[derive(Debug, Clone)]
+struct PersistentWs {
+    stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    endpoint: String,
+    profile_generation: u64,
+}
+
+/// Warm HTTP/2 + persistent WebSocket (`ws:/responses`) client for GitHub Copilot `/responses`.
+#[derive(Clone)]
 pub struct CopilotResponsesClient {
     http: reqwest::Client,
     token_provider: Arc<dyn TokenProvider>,
+    ws: Arc<Mutex<Option<PersistentWs>>>,
+    prefer_ws: bool,
+}
+
+impl std::fmt::Debug for CopilotResponsesClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CopilotResponsesClient")
+            .field("prefer_ws", &self.prefer_ws)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CopilotResponsesClient {
-    /// Constructs a warm HTTP/2 client backed by `token_provider`.
+    /// Constructs a warm HTTP/2 + persistent `ws:/responses` client backed by `token_provider`.
     pub fn new(token_provider: Arc<dyn TokenProvider>) -> Result<Self, CopilotClientError> {
         let http = reqwest::Client::builder()
             .http2_adaptive_window(true)
@@ -70,15 +90,21 @@ impl CopilotResponsesClient {
             .http2_keep_alive_timeout(Duration::from_secs(10))
             .pool_idle_timeout(Duration::from_secs(90))
             .build()?;
+        let prefer_ws = std::env::var("SKYDIVE_TRANSPORT")
+            .map(|v| !v.eq_ignore_ascii_case("http"))
+            .unwrap_or(true);
         Ok(Self {
             http,
             token_provider,
+            ws: Arc::new(Mutex::new(None)),
+            prefer_ws,
         })
     }
 
     /// Streams one `/responses` turn, parsing each `\n`-terminated DSL line immediately into `tx`.
     ///
-    /// Performs a single retry on transient HTTP/2 errors ONLY if no command has been emitted yet.
+    /// Uses a persistent `wss://.../responses` connection when enabled, transparently falling back
+    /// to warm HTTP/2 POST SSE if WebSocket connect/send fails before any command is emitted.
     pub async fn stream_turn(
         &self,
         prefix: &ConversationPrefix,
@@ -87,6 +113,19 @@ impl CopilotResponsesClient {
     ) -> Result<(), CopilotClientError> {
         let (payload, has_vision) = prefix.build_responses_payload(tail);
         let mut emitted_any = false;
+
+        if self.prefer_ws {
+            match self
+                .stream_via_ws(&payload, has_vision, &tx, &mut emitted_any)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(err) if !emitted_any => {
+                    tracing::warn!(error = %err, "ws:/responses failed before first command; falling back to HTTP/2 SSE");
+                }
+                Err(err) => return Err(err),
+            }
+        }
 
         for attempt in 0..2 {
             match self
@@ -100,6 +139,198 @@ impl CopilotResponsesClient {
                 Err(err) => return Err(err),
             }
         }
+        Ok(())
+    }
+
+    async fn connect_ws(
+        auth: &CopilotAuthToken,
+        has_vision: bool,
+    ) -> Result<PersistentWs, CopilotClientError> {
+        let base = auth.endpoint().trim_end_matches('/');
+        let ws_base = if let Some(rest) = base.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = base.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            base.to_owned()
+        };
+        let url = format!("{ws_base}/responses");
+        let mut req = url
+            .into_client_request()
+            .map_err(|e| CopilotClientError::StreamError(format!("invalid ws url: {e}")))?;
+        let headers = req.headers_mut();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", auth.bearer_secret()))
+                .map_err(|e| CopilotClientError::StreamError(e.to_string()))?,
+        );
+        headers.insert(
+            HeaderName::from_static("editor-version"),
+            HeaderValue::from_static("vscode/1.100.0"),
+        );
+        headers.insert(
+            HeaderName::from_static("copilot-integration-id"),
+            HeaderValue::from_static("vscode-chat"),
+        );
+        if has_vision {
+            headers.insert(
+                HeaderName::from_static("copilot-vision-request"),
+                HeaderValue::from_static("true"),
+            );
+        }
+
+        let (stream, _resp) = connect_async(req)
+            .await
+            .map_err(|e| CopilotClientError::StreamError(format!("ws connect failed: {e}")))?;
+        Ok(PersistentWs {
+            stream,
+            endpoint: auth.endpoint().to_owned(),
+            profile_generation: auth.profile_generation(),
+        })
+    }
+
+    async fn stream_via_ws(
+        &self,
+        payload: &serde_json::Value,
+        has_vision: bool,
+        tx: &mpsc::Sender<StreamedTurnItem>,
+        emitted_any: &mut bool,
+    ) -> Result<(), CopilotClientError> {
+        let auth = self.token_provider.acquire_for_request().await?;
+        let mut guard = self.ws.lock().await;
+        let need_reconnect = guard.as_ref().is_none_or(|c| {
+            c.endpoint != auth.endpoint() || c.profile_generation != auth.profile_generation()
+        });
+        if need_reconnect {
+            *guard = Some(Self::connect_ws(&auth, has_vision).await?);
+        }
+
+        let mut ws_payload = payload.clone();
+        if let Some(obj) = ws_payload.as_object_mut() {
+            obj.remove("stream");
+            obj.insert(
+                "type".to_owned(),
+                serde_json::Value::String("response.create".to_owned()),
+            );
+        }
+        let wire_text = ws_payload.to_string();
+
+        let started = Instant::now();
+        let conn = guard.as_mut().expect("ws connection initialized");
+        if let Err(err) = conn.stream.send(WsMessage::Text(wire_text.into())).await {
+            *guard = None;
+            return Err(CopilotClientError::StreamError(format!(
+                "ws send failed: {err}"
+            )));
+        }
+
+        let mut dsl = DslLineStream::new();
+        let mut ttft_ms: Option<u64> = None;
+        let mut usage = ResponseUsage::default();
+
+        while let Some(frame) = conn.stream.next().await {
+            let msg = match frame {
+                Ok(m) => m,
+                Err(err) => {
+                    *guard = None;
+                    return Err(CopilotClientError::StreamError(format!(
+                        "ws recv failed: {err}"
+                    )));
+                }
+            };
+            match msg {
+                WsMessage::Text(txt) => {
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(txt.as_str()) else {
+                        continue;
+                    };
+                    let ev_type = val.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+                    match ev_type {
+                        "response.output_text.delta" => {
+                            if let Some(delta) =
+                                val.get("delta").and_then(serde_json::Value::as_str)
+                            {
+                                if ttft_ms.is_none() {
+                                    ttft_ms = Some(
+                                        u64::try_from(started.elapsed().as_millis())
+                                            .unwrap_or(u64::MAX),
+                                    );
+                                }
+                                for parsed in dsl.push_chunk(delta) {
+                                    *emitted_any = true;
+                                    let item = match parsed {
+                                        Ok(cmd) => StreamedTurnItem::Command(cmd),
+                                        Err(e) => StreamedTurnItem::ParseError(e),
+                                    };
+                                    if tx.send(item).await.is_err() {
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                        "response.completed" | "response.done" => {
+                            if let Some(u) = val
+                                .get("response")
+                                .and_then(|r| r.get("usage"))
+                                .or_else(|| val.get("usage"))
+                            {
+                                usage.input_tokens = u
+                                    .get("input_tokens")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .unwrap_or(0);
+                                usage.cached_input_tokens = u
+                                    .get("input_tokens_details")
+                                    .and_then(|d| d.get("cached_tokens"))
+                                    .and_then(serde_json::Value::as_u64)
+                                    .unwrap_or(0);
+                                usage.output_tokens = u
+                                    .get("output_tokens")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .unwrap_or(0);
+                            }
+                            break;
+                        }
+                        "error" | "response.failed" => {
+                            let message = val
+                                .get("error")
+                                .and_then(|e| e.get("message"))
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("upstream ws:/responses error")
+                                .to_owned();
+                            *guard = None;
+                            return Err(CopilotClientError::StreamError(message));
+                        }
+                        _ => {}
+                    }
+                }
+                WsMessage::Close(_) => {
+                    *guard = None;
+                    return Err(CopilotClientError::StreamError(
+                        "ws closed before response.completed".to_owned(),
+                    ));
+                }
+                WsMessage::Ping(data) => {
+                    let _ = conn.stream.send(WsMessage::Pong(data)).await;
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(tail_cmd) = dsl.finish() {
+            *emitted_any = true;
+            let item = match tail_cmd {
+                Ok(cmd) => StreamedTurnItem::Command(cmd),
+                Err(e) => StreamedTurnItem::ParseError(e),
+            };
+            let _ = tx.send(item).await;
+        }
+
+        let _ = tx
+            .send(StreamedTurnItem::Completed {
+                ttft_ms: ttft_ms.unwrap_or(0),
+                usage,
+            })
+            .await;
+
         Ok(())
     }
 

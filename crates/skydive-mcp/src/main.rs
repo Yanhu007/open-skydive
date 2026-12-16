@@ -3,8 +3,8 @@
 //! magic-tagged `InputInjector`, and `< 5 ms` physical input yield monitor.
 
 use std::io::{self, BufRead as _, Write as _};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 use skydive_copilot::{CopilotResponsesClient, StaticTokenProvider};
 use skydive_mcp::{JsonRpcRequest, McpDispatcher, SidecarMcpBackend};
@@ -22,6 +22,7 @@ fn main() -> io::Result<()> {
         .enable_all()
         .build()?;
 
+    let mut token_provider: Option<Arc<StaticTokenProvider>> = None;
     let runner: Arc<dyn TurnRunner> = if let Ok(token) = std::env::var("SKYDIVE_COPILOT_TOKEN") {
         let provider = Arc::new(StaticTokenProvider::from_lease(HostAuthLease {
             bearer_token: token,
@@ -29,6 +30,7 @@ fn main() -> io::Result<()> {
             expires_at_unix_ms: u64::MAX,
             endpoint: std::env::var("SKYDIVE_COPILOT_ENDPOINT").ok(),
         }));
+        token_provider = Some(Arc::clone(&provider));
         match CopilotResponsesClient::new(provider) {
             Ok(client) => Arc::new(CopilotTurnRunner::new(client)),
             Err(_) => Arc::new(ScriptedTurnRunner::default()),
@@ -50,11 +52,21 @@ fn main() -> io::Result<()> {
         backend = backend.with_live_executor(inj, map);
     }
 
+    let stdout = Arc::new(Mutex::new(io::stdout()));
+    let stdout_for_pip = Arc::clone(&stdout);
+    backend = backend.with_activity_frame_sink(Arc::new(move |notif| {
+        if let Ok(line) = serde_json::to_string(&notif)
+            && let Ok(mut out) = stdout_for_pip.lock()
+        {
+            let _ = writeln!(out, "{line}");
+            let _ = out.flush();
+        }
+    }));
+
     let _yield_monitor = start_yield_monitor(tag, backend.human_interrupt_flag(), dry_run);
     let dispatcher = McpDispatcher::new(backend);
 
     let stdin = io::stdin();
-    let mut stdout = io::stdout().lock();
 
     for line in stdin.lock().lines() {
         let line = line?;
@@ -65,10 +77,48 @@ fn main() -> io::Result<()> {
         let Ok(req) = serde_json::from_str::<JsonRpcRequest>(trimmed) else {
             continue;
         };
+        if req.method == "host/update_auth" {
+            if let Some(provider) = &token_provider
+                && let Some(token) = req.params.get("bearer_token").and_then(|v| v.as_str())
+            {
+                let endpoint = req
+                    .params
+                    .get("endpoint")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                let generation = req
+                    .params
+                    .get("profile_generation")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(1);
+                provider.update_lease(HostAuthLease {
+                    bearer_token: token.to_owned(),
+                    profile_generation: generation,
+                    expires_at_unix_ms: u64::MAX,
+                    endpoint,
+                });
+            }
+            if let Some(id) = req.id {
+                let ack = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "ok": true }
+                });
+                if let Ok(out_line) = serde_json::to_string(&ack)
+                    && let Ok(mut out) = stdout.lock()
+                {
+                    writeln!(out, "{out_line}")?;
+                    out.flush()?;
+                }
+            }
+            continue;
+        }
         if let Some(resp) = dispatcher.handle(req) {
-            let out = serde_json::to_string(&resp)?;
-            writeln!(stdout, "{out}")?;
-            stdout.flush()?;
+            let out_line = serde_json::to_string(&resp)?;
+            if let Ok(mut out) = stdout.lock() {
+                writeln!(out, "{out_line}")?;
+                out.flush()?;
+            }
         }
     }
     Ok(())
@@ -86,8 +136,13 @@ fn build_native_providers(tag: SyntheticEventTag, dry_run: bool) -> NativeProvid
     use skydive_platform::DisplayTopologyProvider as _;
 
     skydive_platform::windows::enable_per_monitor_dpi_v2();
+    let raw_capture: Arc<dyn ScreenCaptureProvider> =
+        Arc::new(skydive_platform::windows_dxgi::DxgiD3d11Capture::new());
     let capture: Arc<dyn ScreenCaptureProvider> =
-        Arc::new(skydive_platform::windows_capture::Win32DesktopCapture::new());
+        match skydive_platform::PersistentCaptureRing::start(Arc::clone(&raw_capture), 0, 30) {
+            Ok(ring) => Arc::new(ring),
+            Err(_) => raw_capture,
+        };
     let a11y: Arc<dyn AccessibilityProvider> =
         Arc::new(skydive_platform::windows_accessibility::Win32AccessibilityProvider::new());
     if dry_run {
@@ -136,8 +191,10 @@ fn start_yield_monitor(
     if dry_run {
         return None;
     }
-    skydive_platform::windows_hook::Win32PhysicalInputMonitor::start(tag, move |_action| {
-        flag.store(true, Ordering::Release);
+    skydive_platform::windows_hook::Win32PhysicalInputMonitor::start(tag, move |action| {
+        if action != skydive_platform::YieldAction::IgnoreSynthetic {
+            flag.store(true, Ordering::Release);
+        }
     })
     .ok()
 }

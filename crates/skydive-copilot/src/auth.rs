@@ -14,7 +14,7 @@ use thiserror::Error;
 /// Default GitHub Copilot API base URL.
 pub const DEFAULT_COPILOT_API_BASE: &str = "https://api.githubcopilot.com";
 
-/// Default model identifier (`gpt-6.1-terra`).
+/// Default model identifier (`gpt-6.1-terra`, purpose-built for visual grounding and Computer Use).
 pub const DEFAULT_COPILOT_MODEL: &str = "gpt-6.1-terra";
 
 /// Authentication errors returned by [`TokenProvider`] implementations.
@@ -95,14 +95,19 @@ pub trait TokenProvider: Send + Sync + fmt::Debug {
 /// In-memory static token provider (useful for standalone mode and tests).
 #[derive(Clone)]
 pub struct StaticTokenProvider {
-    token: CopilotAuthToken,
+    token: Arc<std::sync::RwLock<CopilotAuthToken>>,
     revoked_through: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for StaticTokenProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let token = self
+            .token
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         f.debug_struct("StaticTokenProvider")
-            .field("token", &self.token)
+            .field("token", &token)
             .field(
                 "revoked_through",
                 &self.revoked_through.load(Ordering::Relaxed),
@@ -115,20 +120,37 @@ impl StaticTokenProvider {
     /// Creates a provider from a `HostAuthLease`.
     pub fn from_lease(lease: HostAuthLease) -> Self {
         Self {
-            token: CopilotAuthToken::new(
+            token: Arc::new(std::sync::RwLock::new(CopilotAuthToken::new(
                 lease.bearer_token,
                 lease.profile_generation,
                 lease.endpoint,
-            ),
+            ))),
             revoked_through: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Replaces the in-memory bearer token lease for subsequent `/responses` requests.
+    pub fn update_lease(&self, lease: HostAuthLease) {
+        let mut guard = self
+            .token
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = CopilotAuthToken::new(
+            lease.bearer_token,
+            lease.profile_generation,
+            lease.endpoint,
+        );
     }
 }
 
 impl TokenProvider for StaticTokenProvider {
     fn acquire_for_request(&self) -> AuthFuture<'_> {
         let revoked = self.revoked_through.load(Ordering::Acquire);
-        let token = self.token.clone();
+        let token = self
+            .token
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         Box::pin(async move {
             if token.profile_generation() <= revoked && revoked > 0 {
                 return Err(AuthError::Revoked(revoked));
