@@ -45,6 +45,11 @@ class TestOSWorldAdapter(unittest.TestCase):
             dsl_command_to_pyautogui({"kind": "done", "summary": "ok"}),
             "DONE",
         )
+        # Multi-line text must split on newlines into write + press('enter') for X11 reliability.
+        self.assertEqual(
+            dsl_command_to_pyautogui({"kind": "text", "content": "line1\nline2"}),
+            "pyautogui.write('line1', interval=0.01); pyautogui.press('enter'); pyautogui.write('line2', interval=0.01)",
+        )
         # Overlay annotations must return None (no OS mutation).
         self.assertIsNone(
             dsl_command_to_pyautogui({"kind": "circle", "center": {"x": 100, "y": 100}, "radius": 20})

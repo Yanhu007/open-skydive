@@ -125,7 +125,7 @@ fn parse_cli_options() -> CliOptions {
     let mut goal = None;
     let mut exit_on_done = false;
     let mut record_video = false;
-    let mut max_steps = 12u32;
+    let mut max_steps = 30u32;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -142,7 +142,7 @@ fn parse_cli_options() -> CliOptions {
                 i += 1;
             }
             "--max-steps" if i + 1 < args.len() => {
-                max_steps = args[i + 1].parse().unwrap_or(12);
+                max_steps = args[i + 1].parse().unwrap_or(30);
                 i += 2;
             }
             _ => i += 1,
