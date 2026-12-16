@@ -203,6 +203,7 @@ class OpenSkydiveOSWorldAgent:
         self._ws: Any = None
         self._step_seq = 0
         self._goal_submitted = False
+        self._pending_batch_error: Optional[str] = None
         self.last_safety_events: List[Dict[str, Any]] = []
 
     def reset(self, _logger: Any = None) -> None:
@@ -218,6 +219,7 @@ class OpenSkydiveOSWorldAgent:
             self._ws = None
         self._step_seq = 0
         self._goal_submitted = False
+        self._pending_batch_error = None
 
     def _ensure_connected(self) -> None:
         if self._ws is not None:
@@ -262,19 +264,22 @@ class OpenSkydiveOSWorldAgent:
                 )
             )
         else:
+            prev_err = self._pending_batch_error
+            self._pending_batch_error = None
+            res_entry: Dict[str, Any] = {
+                "command_id": f"cmd-{self._step_seq - 1}",
+                "ok": prev_err is None,
+                "timing": {"queued_ms": 0, "exec_ms": 10},
+            }
+            if prev_err is not None:
+                res_entry["error"] = prev_err
             self._ws.send(
                 SkyLinkV1Codec.encode_control_json(
                     {
                         "type": "computer.command.results",
                         "batch_seq": self._step_seq - 1,
                         "settled_in_ms": 100,
-                        "results": [
-                            {
-                                "command_id": f"cmd-{self._step_seq - 1}",
-                                "ok": True,
-                                "timing": {"queued_ms": 0, "exec_ms": 10},
-                            }
-                        ],
+                        "results": [res_entry],
                     }
                 )
             )
@@ -282,6 +287,7 @@ class OpenSkydiveOSWorldAgent:
         actions: List[str] = []
         raw_commands: List[Dict[str, Any]] = []
         self.last_safety_events = []
+        batch_aborted = False
         while True:
             raw = self._ws.recv()
             if not isinstance(raw, (bytes, bytearray)):
@@ -293,14 +299,24 @@ class OpenSkydiveOSWorldAgent:
             ev_type = ev.get("type")
             if ev_type == "computer.commands":
                 for upd in ev.get("updates", []):
+                    if batch_aborted:
+                        continue
                     cmd = upd.get("command")
                     if upd.get("op") == "ready" and isinstance(cmd, dict):
                         raw_commands.append(cmd)
-                        act = dsl_command_to_pyautogui(
-                            cmd, self.screen_width, self.screen_height
-                        )
-                        if act is not None:
-                            actions.append(act)
+                        try:
+                            act = dsl_command_to_pyautogui(
+                                cmd, self.screen_width, self.screen_height
+                            )
+                            if act is not None:
+                                actions.append(act)
+                        except ValueError as exc:
+                            # Abort remaining commands in this batch and report OOB error on next turn
+                            # so skydive-server escalates reasoning effort instead of crashing the task.
+                            self._pending_batch_error = (
+                                f"{exc}; emit STRICTLY normalized [0, 1000] coordinates"
+                            )
+                            batch_aborted = True
             elif ev_type == "computer.safety.finished":
                 self.last_safety_events.append(ev)
                 if (

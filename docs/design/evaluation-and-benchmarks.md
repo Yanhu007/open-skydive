@@ -123,3 +123,9 @@ Code Change
 | **G2. L2 Local 15-Task Suite (`eval-waa --live --record-video`)** | All 15 deterministic tasks with active CJK IME (Calculator, CJK UTF-8, JSON, files, CSV, Markdown, sort) | **15 / 15 (`100.0% Pass@1`)** | Avg `5.07` steps, `11.0 s/task`, verified via JSONL traces + visual frame inspection of `replay.html` |
 | **G2. macOS Pure-GUI & Active-IME Suite (`--suite macos-gui --live --record-video`)** | 5 GUI-only tasks (Calculator mouse clicks, TextEdit ASCII & CJK save, Finder folder, System Settings) | **5 / 5 (`100.0% Pass@1`)** | Avg `16.0` steps, `23.4 s/task`, automatic JSONL `TraceAuditReport` `5/5 PASS` (`oob=0`, `errors=0`, `leaks=0`) + `replay.html` retained |
 | **Desktop Shell Live GUI (`skydive-desktop --record-video`)** | Floating HUD pill + full-screen click-through virtual cursor + Spotlight -> Calculator | **PASS** | `NSWindowSharingNone` (`sharing=0`), `NSApplicationActivationPolicyAccessory` (zero menu-bar theft), visual frame verified |
+
+### 5.3 Linux (`Ubuntu 22.04` KVM Docker, Official `OSWorld-Verified`) Baseline
+
+| Suite | Scope | Result | Key Metrics |
+| --- | --- | --- | --- |
+| **G3. `OSWorld-Verified` (`test_small.json` full)** | All 39 tasks across 10 domains (`OpenSkydiveOSWorldAgent` + `skydive-server` on Azure `Standard_D8s_v5` KVM) | **`56.37%` avg score** (`62.8%` on 35 runnable tasks; **`81.8%` across 22 single-app tasks**) | `vs_code` 3/3 (100%), `gimp` 2/2 (100%), `thunderbird` 2/2 (100%), `libreoffice_writer` 1.999/2 (99.9%), `vlc` 1.987/2 (99.3%), `chrome` 3/4 (75%), `libreoffice_calc` 2/3 (66.7%), `libreoffice_impress` 1/2 (50%), `os` 1/2 (50%), `multi_apps` 4/17 (4 external setup unavailable); `0` OOB crashes after adapter recovery fix |
