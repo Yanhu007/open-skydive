@@ -248,6 +248,7 @@ fn main() {
 
             #[cfg(target_os = "macos")]
             {
+                skydive_platform::macos::set_accessory_activation_policy();
                 if let Some(hud) = app.get_webview_window("hud") {
                     if let Ok(Some(mon)) = hud.primary_monitor() {
                         let scale = mon.scale_factor().max(1.0);

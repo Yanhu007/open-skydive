@@ -115,6 +115,18 @@ impl CopilotResponsesClient {
 
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(
+            HeaderName::from_static("editor-version"),
+            HeaderValue::from_static("vscode/1.100.0"),
+        );
+        headers.insert(
+            HeaderName::from_static("editor-plugin-version"),
+            HeaderValue::from_static("open-skydive/0.1.0"),
+        );
+        headers.insert(
+            HeaderName::from_static("copilot-integration-id"),
+            HeaderValue::from_static("vscode-chat"),
+        );
         let bearer = format!("Bearer {}", auth.bearer_secret());
         if let Ok(val) = HeaderValue::from_str(&bearer) {
             headers.insert(AUTHORIZATION, val);
