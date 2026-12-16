@@ -15,8 +15,8 @@ use skydive_transport::ClientTransport;
 use tokio::sync::Notify;
 
 use crate::capture::{
-    CapturedRgbaFrame, build_cursor_crop_payload, build_screen_frame_payload, current_unix_ms,
-    diff_rgba_frame,
+    CapturedRgbaFrame, build_cursor_crop_payload, build_focused_screen_frame_payload,
+    build_screen_frame_payload, current_unix_ms, diff_rgba_frame,
 };
 use crate::coordinates::{CoordinateMapper, magnetic_snap_logical};
 use crate::settlement::SettlementDetector;
@@ -831,10 +831,15 @@ impl ClientExecutor {
             tokio::time::sleep(poll_dur).await;
         }
 
+        let focus_rect = current_focus_window_rect();
         let latest_webp = latest_raw.and_then(|raw| {
-            let (payload, _) =
-                build_screen_frame_payload(&raw, &mut self.settlement, self.config.max_frame_width)
-                    .ok()?;
+            let (payload, _) = build_focused_screen_frame_payload(
+                &raw,
+                &mut self.settlement,
+                self.config.max_frame_width,
+                focus_rect,
+            )
+            .ok()?;
             let webp = payload.webp_bytes.clone();
             transport.push_screen_frame(payload);
             Some(webp)
@@ -1000,4 +1005,14 @@ fn focus_window_by_title(query: &str) -> bool {
 #[cfg(not(target_os = "windows"))]
 fn focus_window_by_title(_query: &str) -> bool {
     false
+}
+
+#[cfg(target_os = "windows")]
+fn current_focus_window_rect() -> Option<(i32, i32, i32, i32)> {
+    crate::windows::frontmost_window_rect()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn current_focus_window_rect() -> Option<(i32, i32, i32, i32)> {
+    None
 }

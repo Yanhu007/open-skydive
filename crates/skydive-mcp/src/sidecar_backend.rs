@@ -322,6 +322,19 @@ impl McpBackend for SidecarMcpBackend {
             if let Ok(logger) = skydive_platform::SessionTraceLogger::create_default(&task_id) {
                 executor = executor.with_trace_logger(Arc::new(logger));
             }
+            if let Some(sink) = &self.activity_frame_sink {
+                let overlay_sink = Arc::clone(sink);
+                let tid = task_id.clone();
+                executor = executor.with_command_observer(Arc::new(move |cmd| {
+                    if let Some(params) = serialize_overlay_command(&tid, cmd) {
+                        overlay_sink(json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/skydive/overlay_command",
+                            "params": params,
+                        }));
+                    }
+                }));
+            }
             let transport = Arc::clone(&self.transport);
             let pip_stop = Arc::new(AtomicBool::new(false));
             let pip_handle = self.spawn_pip_frame_streamer(task_id.clone(), Arc::clone(&pip_stop));
@@ -424,5 +437,57 @@ impl McpBackend for SidecarMcpBackend {
             "screenshot_webp_base64": screenshot_webp_base64,
             "ax_tree": ax_tree,
         })
+    }
+}
+
+fn serialize_overlay_command(task_id: &str, cmd: &skydive_proto::CommandBody) -> Option<Value> {
+    use skydive_proto::CommandBody;
+    match cmd {
+        CommandBody::Move { point } => Some(json!({
+            "task_id": task_id, "kind": "move", "x": point.x, "y": point.y
+        })),
+        CommandBody::Click { point: Some(p), .. } => Some(json!({
+            "task_id": task_id, "kind": "click", "x": p.x, "y": p.y
+        })),
+        CommandBody::Drag { from, to } => Some(json!({
+            "task_id": task_id, "kind": "drag", "x": to.x, "y": to.y, "x0": from.x, "y0": from.y
+        })),
+        CommandBody::Label { title, at } => Some(json!({
+            "task_id": task_id, "kind": "label", "label": title,
+            "x": at.map(|p| p.x), "y": at.map(|p| p.y)
+        })),
+        CommandBody::Box { rect, color } => Some(json!({
+            "task_id": task_id, "kind": "box",
+            "x0": rect.x1, "y0": rect.y1,
+            "x1": rect.x2, "y1": rect.y2,
+            "color": color
+        })),
+        CommandBody::Circle { center, radius, color } => Some(json!({
+            "task_id": task_id, "kind": "circle",
+            "x": center.x, "y": center.y, "radius": radius, "color": color
+        })),
+        CommandBody::Arrow { from, to, color } => Some(json!({
+            "task_id": task_id, "kind": "arrow",
+            "x0": from.x, "y0": from.y, "x1": to.x, "y1": to.y, "color": color
+        })),
+        CommandBody::OpenApp { target } => Some(json!({
+            "task_id": task_id, "kind": "status", "label": format!("Opening {target}...")
+        })),
+        CommandBody::FocusApp { title } => Some(json!({
+            "task_id": task_id, "kind": "status", "label": format!("Focusing {title}...")
+        })),
+        CommandBody::OpenUri { uri } => Some(json!({
+            "task_id": task_id, "kind": "status", "label": format!("Opening {uri}...")
+        })),
+        CommandBody::Text { .. } => Some(json!({
+            "task_id": task_id, "kind": "status", "label": "Typing..."
+        })),
+        CommandBody::Clear => Some(json!({
+            "task_id": task_id, "kind": "clear"
+        })),
+        CommandBody::Done { summary } => Some(json!({
+            "task_id": task_id, "kind": "done", "label": summary
+        })),
+        _ => None,
     }
 }

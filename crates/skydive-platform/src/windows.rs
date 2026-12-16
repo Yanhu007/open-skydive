@@ -532,3 +532,25 @@ pub fn shell_open_target(target: &str) -> Result<(), PlatformError> {
     }
     Ok(())
 }
+
+/// Returns the bounding rectangle `(left, top, right, bottom)` in screen pixels of the current
+/// foreground window when it is a normal visible desktop window.
+pub fn frontmost_window_rect() -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect, IsIconic};
+
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() || unsafe { IsIconic(hwnd).as_bool() } {
+        return None;
+    }
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &raw mut rect) }.is_err() {
+        return None;
+    }
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w < 120 || h < 80 {
+        return None;
+    }
+    Some((rect.left, rect.top, rect.right, rect.bottom))
+}
