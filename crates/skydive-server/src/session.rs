@@ -190,6 +190,7 @@ impl SessionActor {
                         if errors.is_empty() {
                             prefix.reset_effort();
                         } else {
+                            self.goal_completed = false;
                             prefix.escalate_effort();
                         }
                     }
