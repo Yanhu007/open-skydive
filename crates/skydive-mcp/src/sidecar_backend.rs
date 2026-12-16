@@ -322,19 +322,23 @@ impl McpBackend for SidecarMcpBackend {
             if let Ok(logger) = skydive_platform::SessionTraceLogger::create_default(&task_id) {
                 executor = executor.with_trace_logger(Arc::new(logger));
             }
-            if let Some(sink) = &self.activity_frame_sink {
-                let overlay_sink = Arc::clone(sink);
-                let tid = task_id.clone();
-                executor = executor.with_command_observer(Arc::new(move |cmd| {
-                    if let Some(params) = serialize_overlay_command(&tid, cmd) {
-                        overlay_sink(json!({
-                            "jsonrpc": "2.0",
-                            "method": "notifications/skydive/overlay_command",
-                            "params": params,
-                        }));
-                    }
-                }));
-            }
+            let overlay_udp = OverlayUdpForwarder::new();
+            overlay_udp.send_start(&args.goal);
+            let overlay_for_cmd = overlay_udp.clone();
+            let sink_for_cmd = self.activity_frame_sink.clone();
+            let tid = task_id.clone();
+            executor = executor.with_command_observer(Arc::new(move |cmd| {
+                overlay_for_cmd.send_command(cmd);
+                if let Some(sink) = &sink_for_cmd
+                    && let Some(params) = serialize_overlay_command(&tid, cmd)
+                {
+                    sink(json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/skydive/overlay_command",
+                        "params": params,
+                    }));
+                }
+            }));
             let transport = Arc::clone(&self.transport);
             let pip_stop = Arc::new(AtomicBool::new(false));
             let pip_handle = self.spawn_pip_frame_streamer(task_id.clone(), Arc::clone(&pip_stop));
@@ -349,6 +353,7 @@ impl McpBackend for SidecarMcpBackend {
                 }
                 res
             });
+            overlay_udp.send_end();
             let status_str = match outcome.status {
                 ExecutorStatus::Completed => "completed",
                 ExecutorStatus::NeedsConfirmation => "needs_confirmation",
@@ -490,4 +495,89 @@ fn serialize_overlay_command(task_id: &str, cmd: &skydive_proto::CommandBody) ->
         })),
         _ => None,
     }
+}
+
+/// Non-blocking UDP forwarder to the sibling `skydive-desktop --overlay-daemon` process.
+#[derive(Clone)]
+struct OverlayUdpForwarder {
+    socket: Option<Arc<std::net::UdpSocket>>,
+    target: String,
+}
+
+impl OverlayUdpForwarder {
+    fn new() -> Self {
+        if std::env::var("SKYDIVE_NO_OVERLAY").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+            return Self {
+                socket: None,
+                target: String::new(),
+            };
+        }
+        let target = std::env::var("SKYDIVE_OVERLAY_ADDR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "127.0.0.1:19425".to_owned());
+        ensure_overlay_daemon_spawned(&target);
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0")
+            .ok()
+            .map(|s| {
+                let _ = s.set_nonblocking(true);
+                Arc::new(s)
+            });
+        Self { socket, target }
+    }
+
+    fn send_json(&self, val: &Value) {
+        if let Some(sock) = &self.socket
+            && let Ok(bytes) = serde_json::to_vec(val)
+        {
+            let _ = sock.send_to(&bytes, &self.target);
+        }
+    }
+
+    fn send_start(&self, goal: &str) {
+        self.send_json(&json!({ "event": "start", "goal": goal }));
+    }
+
+    fn send_command(&self, cmd: &skydive_proto::CommandBody) {
+        self.send_json(&json!({ "event": "cmd", "command": cmd }));
+    }
+
+    fn send_end(&self) {
+        self.send_json(&json!({ "event": "end" }));
+    }
+}
+
+fn ensure_overlay_daemon_spawned(target_addr: &str) {
+    // If binding the daemon port fails, a daemon is already listening on it.
+    let Ok(probe) = std::net::UdpSocket::bind(target_addr) else {
+        return;
+    };
+    drop(probe);
+
+    let bin_name = if cfg!(target_os = "windows") {
+        "skydive-desktop.exe"
+    } else {
+        "skydive-desktop"
+    };
+    let candidate = std::env::var("SKYDIVE_DESKTOP_PATH")
+        .ok()
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|dir| dir.join(bin_name)))
+        });
+    let Some(desktop_bin) = candidate.filter(|p| p.is_file()) else {
+        return;
+    };
+    let port = target_addr
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .unwrap_or(19425);
+    let _ = std::process::Command::new(desktop_bin)
+        .args(["--overlay-daemon", "--overlay-port", &port.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }
