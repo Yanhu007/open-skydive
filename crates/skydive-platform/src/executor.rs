@@ -644,6 +644,12 @@ impl ClientExecutor {
                 self.injector.hotkey(keys)?;
                 // Give OS shell launchers (e.g. Win+R Run dialog) time to open & take focus
                 // before any immediately following `text` command in the same batch.
+                let is_win_run = keys.iter().any(|k| {
+                    matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "win" | "lwin" | "super" | "meta"
+                    )
+                }) && keys.iter().any(|k| k.eq_ignore_ascii_case("r"));
                 if keys.iter().any(|k| {
                     matches!(
                         k.to_ascii_lowercase().as_str(),
@@ -651,6 +657,7 @@ impl ClientExecutor {
                     )
                 }) {
                     let deadline = Instant::now() + Duration::from_millis(300);
+                    let mut explorer_focused = false;
                     while Instant::now() < deadline {
                         tokio::time::sleep(Duration::from_millis(30)).await;
                         if self
@@ -658,8 +665,15 @@ impl ClientExecutor {
                             .is_some_and(|a| a.eq_ignore_ascii_case("explorer"))
                         {
                             tokio::time::sleep(Duration::from_millis(40)).await;
+                            explorer_focused = true;
                             break;
                         }
+                    }
+                    if is_win_run && !explorer_focused {
+                        return Err(PlatformError::InputInjection(
+                            "Win+R Run dialog did not take focus; use open_uri or open_app instead"
+                                .to_owned(),
+                        ));
                     }
                 }
                 Ok(None)
