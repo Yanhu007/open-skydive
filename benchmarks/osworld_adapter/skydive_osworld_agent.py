@@ -161,7 +161,17 @@ def dsl_command_to_pyautogui(
 
     if kind == "text":
         content = str(cmd.get("content", ""))
-        return f"pyautogui.write({content!r}, interval=0.01)"
+        normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+        if "\n" not in normalized:
+            return f"pyautogui.write({normalized!r}, interval=0.01)"
+        parts: List[str] = []
+        lines = normalized.split("\n")
+        for idx, line in enumerate(lines):
+            if line:
+                parts.append(f"pyautogui.write({line!r}, interval=0.01)")
+            if idx < len(lines) - 1:
+                parts.append("pyautogui.press('enter')")
+        return "; ".join(parts) if parts else None
 
     if kind == "press":
         key = _map_key(str(cmd.get("key", "")))

@@ -98,7 +98,7 @@ pub struct WaaTaskSpec {
 }
 
 const fn default_max_steps() -> u32 {
-    12
+    30
 }
 
 /// Automatic JSONL trace-log audit summary enforcing zero OOB coordinates,
