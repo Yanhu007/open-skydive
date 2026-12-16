@@ -136,8 +136,13 @@ fn build_native_providers(tag: SyntheticEventTag, dry_run: bool) -> NativeProvid
     use skydive_platform::DisplayTopologyProvider as _;
 
     skydive_platform::windows::enable_per_monitor_dpi_v2();
-    let capture: Arc<dyn ScreenCaptureProvider> =
+    let raw_capture: Arc<dyn ScreenCaptureProvider> =
         Arc::new(skydive_platform::windows_capture::Win32DesktopCapture::new());
+    let capture: Arc<dyn ScreenCaptureProvider> =
+        match skydive_platform::PersistentCaptureRing::start(Arc::clone(&raw_capture), 0, 15) {
+            Ok(ring) => Arc::new(ring),
+            Err(_) => raw_capture,
+        };
     let a11y: Arc<dyn AccessibilityProvider> =
         Arc::new(skydive_platform::windows_accessibility::Win32AccessibilityProvider::new());
     if dry_run {

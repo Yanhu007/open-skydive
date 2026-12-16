@@ -16,6 +16,7 @@ serde_json.workspace = true
 skydive-proto.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 tracing.workspace = true
 
 [lints]
