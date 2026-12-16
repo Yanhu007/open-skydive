@@ -249,16 +249,8 @@ impl ConversationPrefix {
             ReasoningEffort::Medium => "medium",
         };
 
-        let effective_model = if self.effort != ReasoningEffort::Minimal
-            && self.model == crate::auth::DEFAULT_COPILOT_MODEL
-        {
-            crate::auth::ESCALATION_COPILOT_MODEL
-        } else {
-            self.model.as_str()
-        };
-
         let payload = json!({
-            "model": effective_model,
+            "model": self.model,
             "stream": true,
             "prompt_cache_key": "open-skydive-v1",
             "reasoning": { "effort": effort_str },
