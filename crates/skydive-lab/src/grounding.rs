@@ -50,6 +50,12 @@ pub struct GroundingSampleOutcome {
     pub application: String,
     /// UI control type bucket.
     pub ui_type: String,
+    /// Natural-language instruction for error analysis.
+    #[serde(default)]
+    pub instruction: String,
+    /// Canonical `[0, 1000]` ground-truth bbox `[x1, y1, x2, y2]`.
+    #[serde(default)]
+    pub gt_bbox_1000: [f32; 4],
     /// Predicted point in `[0, 1000]` normalized space (if parsed).
     pub predicted: Option<(f32, f32)>,
     /// Whether the predicted point landed inside the ground-truth bounding box.
@@ -102,6 +108,9 @@ pub struct GroundingReport {
     pub by_application: BTreeMap<String, BucketStats>,
     /// Accuracy breakdown by UI control type (`text` / `icon`).
     pub by_ui_type: BTreeMap<String, BucketStats>,
+    /// Detailed list of missed samples for root-cause error analysis.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub misses: Vec<GroundingSampleOutcome>,
 }
 
 /// Loads a `ScreenSpot-Pro` / `OSWorld-G` JSON array from `path`.
@@ -144,11 +153,14 @@ pub fn score_grounding_prediction(
     } else {
         sample.id.clone()
     };
+    let gt_bbox_1000 = normalize_bbox_to_1000(sample);
     let Some(pt) = predicted else {
         return GroundingSampleOutcome {
             id,
             application: sample.application.clone(),
             ui_type: sample.ui_type.clone(),
+            instruction: sample.instruction.clone(),
+            gt_bbox_1000,
             predicted: None,
             hit: false,
             out_of_bounds: false,
@@ -158,7 +170,7 @@ pub fn score_grounding_prediction(
     };
 
     let oob = pt.x < 0.0 || pt.x > 1000.0 || pt.y < 0.0 || pt.y > 1000.0;
-    let [x1, y1, x2, y2] = normalize_bbox_to_1000(sample);
+    let [x1, y1, x2, y2] = gt_bbox_1000;
     let min_x = x1.min(x2);
     let max_x = x1.max(x2);
     let min_y = y1.min(y2);
@@ -169,6 +181,8 @@ pub fn score_grounding_prediction(
         id,
         application: sample.application.clone(),
         ui_type: sample.ui_type.clone(),
+        instruction: sample.instruction.clone(),
+        gt_bbox_1000,
         predicted: Some((pt.x, pt.y)),
         hit,
         out_of_bounds: oob,
@@ -187,10 +201,13 @@ pub fn aggregate_grounding_report(outcomes: &[GroundingSampleOutcome]) -> Ground
     let mut ttfts: Vec<u64> = Vec::new();
     let mut by_application: BTreeMap<String, BucketStats> = BTreeMap::new();
     let mut by_ui_type: BTreeMap<String, BucketStats> = BTreeMap::new();
+    let mut misses: Vec<GroundingSampleOutcome> = Vec::new();
 
     for o in outcomes {
         if o.hit {
             hits += 1;
+        } else {
+            misses.push(o.clone());
         }
         if o.out_of_bounds {
             oob_count += 1;
@@ -234,6 +251,7 @@ pub fn aggregate_grounding_report(outcomes: &[GroundingSampleOutcome]) -> Ground
         median_ttft_ms,
         by_application,
         by_ui_type,
+        misses,
     }
 }
 

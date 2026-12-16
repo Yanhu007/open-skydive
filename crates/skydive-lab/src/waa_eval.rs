@@ -101,6 +101,76 @@ const fn default_max_steps() -> u32 {
     12
 }
 
+/// Automatic JSONL trace-log audit summary enforcing zero OOB coordinates,
+/// zero secret leakage, and loop/error visibility.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TraceAuditReport {
+    /// Total command events recorded in the trace.
+    pub command_events: usize,
+    /// Commands whose `normalized_point` fell outside `[0, 1000]`.
+    pub oob_coords: usize,
+    /// Commands recorded with `ok == false`.
+    pub command_errors: usize,
+    /// Longest run of identical consecutive DSL commands.
+    pub max_consecutive_repeats: usize,
+    /// Raw credential/token patterns detected in trace lines (must be 0).
+    pub secret_leaks: usize,
+    /// Overall audit pass (`oob_coords == 0 && secret_leaks == 0`).
+    pub audit_passed: bool,
+}
+
+/// Audits a sanitized JSONL session trace file on disk.
+pub fn audit_trace_jsonl(path: &Path) -> TraceAuditReport {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return TraceAuditReport::default();
+    };
+    let mut report = TraceAuditReport::default();
+    let mut prev_dsl: Option<String> = None;
+    let mut current_run = 0usize;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains("gho_") || trimmed.contains("ghu_") || trimmed.contains("Bearer ") {
+            report.secret_leaks += 1;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        if val.get("event").and_then(serde_json::Value::as_str) != Some("command") {
+            continue;
+        }
+        report.command_events += 1;
+        if val.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+            report.command_errors += 1;
+        }
+        if let Some(arr) = val
+            .get("normalized_point")
+            .and_then(serde_json::Value::as_array)
+            && arr.len() == 2
+            && let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64())
+            && (!(0.0..=1000.0).contains(&x) || !(0.0..=1000.0).contains(&y))
+        {
+            report.oob_coords += 1;
+        }
+        if let Some(dsl) = val.get("dsl").and_then(serde_json::Value::as_str) {
+            if prev_dsl.as_deref() == Some(dsl) {
+                current_run += 1;
+            } else {
+                current_run = 1;
+                prev_dsl = Some(dsl.to_owned());
+            }
+            if current_run > report.max_consecutive_repeats {
+                report.max_consecutive_repeats = current_run;
+            }
+        }
+    }
+    report.audit_passed = report.oob_coords == 0 && report.secret_leaks == 0;
+    report
+}
+
 /// Evaluation outcome for one [`WaaTaskSpec`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WaaTaskOutcome {
@@ -121,6 +191,9 @@ pub struct WaaTaskOutcome {
     /// Path to sanitized JSONL trace log, if written.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace_log_path: Option<String>,
+    /// Automatic JSONL trace audit summary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_audit: Option<TraceAuditReport>,
     /// Path to self-contained `replay.html`, if `--record-video` was enabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replay_html: Option<String>,
@@ -271,6 +344,7 @@ pub async fn run_waa_task_with_options(
             steps_executed: 0,
             duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             trace_log_path: None,
+            trace_audit: None,
             replay_html: None,
         };
     }
@@ -319,6 +393,11 @@ pub async fn run_waa_task_with_options(
         }
     });
 
+    let trace_audit = exec_outcome
+        .trace_log_path
+        .as_deref()
+        .map(|p| audit_trace_jsonl(Path::new(p)));
+
     WaaTaskOutcome {
         id: spec.id.clone(),
         domain: spec.domain.clone(),
@@ -328,6 +407,7 @@ pub async fn run_waa_task_with_options(
         steps_executed: exec_outcome.steps_executed,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         trace_log_path: exec_outcome.trace_log_path,
+        trace_audit,
         replay_html,
     }
 }
@@ -597,6 +677,83 @@ pub fn builtin_waa_starter_tasks(workspace_tmp: &Path) -> Vec<WaaTaskSpec> {
     ]
 }
 
+/// Built-in 5-task macOS Pure-GUI & Active-IME deterministic suite (G2).
+///
+/// The GUI-only constraint lives strictly inside each test task's `goal` prompt and is never
+/// injected into `open-skydive`'s production system prompt.
+pub fn builtin_macos_gui_tasks(workspace_tmp: &Path) -> Vec<WaaTaskSpec> {
+    let p = |name: &str| workspace_tmp.join(name).display().to_string();
+    let dir_str = workspace_tmp.display().to_string();
+    vec![
+        WaaTaskSpec {
+            id: "mac-gui-01-calc-mouse".to_owned(),
+            domain: "calculator".to_owned(),
+            goal: "GUI-only test (do NOT use Terminal): Open or focus macOS Calculator via Spotlight, press Escape to clear, then use mouse clicks on the Calculator buttons to compute 7 * 8, and verify 56 is displayed.".to_owned(),
+            max_steps: 10,
+            setup: Vec::new(),
+            evaluator: TaskEvaluator::SummaryContains {
+                needle: "56".to_owned(),
+            },
+        },
+        WaaTaskSpec {
+            id: "mac-gui-02-textedit-ascii".to_owned(),
+            domain: "textedit".to_owned(),
+            goal: format!(
+                "GUI-only test (do NOT use Terminal): Open macOS TextEdit via Spotlight, create a new document (Cmd+N), convert to plain text (Cmd+Shift+T, and confirm OK if a dialog appears) before typing, type the exact text `open-skydive-gui-ok` into the document, and save it to {} (using Cmd+S and Cmd+Shift+G Go to Folder).",
+                p("gui_ascii.txt")
+            ),
+            max_steps: 16,
+            setup: vec![
+                SetupAction::CreateDir { path: dir_str.clone() },
+                SetupAction::RemoveFile { path: p("gui_ascii.txt") },
+            ],
+            evaluator: TaskEvaluator::FileContains {
+                path: p("gui_ascii.txt"),
+                needle: "open-skydive-gui-ok".to_owned(),
+            },
+        },
+        WaaTaskSpec {
+            id: "mac-gui-03-textedit-cjk".to_owned(),
+            domain: "textedit".to_owned(),
+            goal: format!(
+                "GUI-only test (do NOT use Terminal): In macOS TextEdit, create a new plain text document (Cmd+N, Cmd+Shift+T if rich text), type `你好macOS2026`, and save it to {} (using Cmd+S and Cmd+Shift+G).",
+                p("gui_cjk.txt")
+            ),
+            max_steps: 12,
+            setup: vec![
+                SetupAction::CreateDir { path: dir_str.clone() },
+                SetupAction::RemoveFile { path: p("gui_cjk.txt") },
+            ],
+            evaluator: TaskEvaluator::FileContains {
+                path: p("gui_cjk.txt"),
+                needle: "你好macOS2026".to_owned(),
+            },
+        },
+        WaaTaskSpec {
+            id: "mac-gui-04-finder-folder".to_owned(),
+            domain: "finder".to_owned(),
+            goal: format!(
+                "GUI-only test (do NOT use Terminal): Open or focus Finder, press Cmd+Shift+G to go to {dir_str}, create a new folder via Cmd+Shift+N, name it `gui_folder`, and press Return."
+            ),
+            max_steps: 10,
+            setup: vec![SetupAction::CreateDir { path: dir_str.clone() }],
+            evaluator: TaskEvaluator::FileExists {
+                path: p("gui_folder"),
+            },
+        },
+        WaaTaskSpec {
+            id: "mac-gui-05-settings-about".to_owned(),
+            domain: "system_settings".to_owned(),
+            goal: "GUI-only test (do NOT use Terminal): Open macOS System Settings via Spotlight, verify the System Settings window is visible on screen, and summarize the active settings pane.".to_owned(),
+            max_steps: 8,
+            setup: Vec::new(),
+            evaluator: TaskEvaluator::SummaryContains {
+                needle: "Settings".to_owned(),
+            },
+        },
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use skydive_platform::{DisplayInfo, PlatformError, SyntheticEventTag};
@@ -701,5 +858,37 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), 15);
+    }
+
+    #[test]
+    fn builtin_macos_gui_suite_and_trace_auditor_validate_oob_and_leaks() {
+        let tasks = builtin_macos_gui_tasks(Path::new("/tmp/skydive-mac-gui-check"));
+        assert_eq!(tasks.len(), 5);
+
+        let dir = std::env::temp_dir().join(format!(
+            "skydive-audit-test-{}",
+            skydive_platform::current_unix_ms()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let log_path = dir.join("trace.jsonl");
+        let content = concat!(
+            r#"{"event":"command","dsl":"click left 500,500","normalized_point":[500.0,500.0],"ok":true}"#,
+            "\n",
+            r#"{"event":"command","dsl":"click left 1200,500","normalized_point":[1200.0,500.0],"ok":false}"#,
+            "\n",
+            r#"{"event":"command","dsl":"press Return","ok":true}"#,
+            "\n",
+            r#"{"event":"command","dsl":"press Return","ok":true}"#,
+            "\n",
+        );
+        fs::write(&log_path, content).unwrap();
+        let audit = audit_trace_jsonl(&log_path);
+        assert_eq!(audit.command_events, 4);
+        assert_eq!(audit.oob_coords, 1);
+        assert_eq!(audit.command_errors, 1);
+        assert_eq!(audit.max_consecutive_repeats, 2);
+        assert_eq!(audit.secret_leaks, 0);
+        assert!(!audit.audit_passed);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
