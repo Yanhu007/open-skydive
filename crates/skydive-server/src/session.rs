@@ -346,6 +346,10 @@ impl SessionActor {
                         saw_local_verify = false;
                     }
                     if matches!(cmd, CommandBody::Inspect) {
+                        // Throttle redundant `inspect` emissions within the same streamed turn.
+                        if saw_inspect {
+                            continue;
+                        }
                         saw_inspect = true;
                         // Hard guard: suppress consecutive inspect-only loops after 2 turns.
                         if self.consecutive_inspect_turns >= 2 {

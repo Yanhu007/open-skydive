@@ -620,6 +620,21 @@ impl ClientExecutor {
                 Ok(None)
             }
             CommandBody::Scroll { dy, dx } => {
+                // Ensure the cursor is inside the foreground window before scrolling so
+                // wheel events always land on the active window rather than an unfocused corner.
+                if let Some((l, t, r, b)) = frontmost_window_rect() {
+                    let (cx, cy) = self.last_cursor_logical;
+                    let inside = cx >= (l as f32)
+                        && cx <= (r as f32)
+                        && cy >= (t as f32)
+                        && cy <= (b as f32);
+                    if !inside {
+                        let mid_x = ((l + r) as f32) * 0.5;
+                        let mid_y = ((t + b) as f32) * 0.5;
+                        self.injector.move_cursor(mid_x, mid_y)?;
+                        self.last_cursor_logical = (mid_x, mid_y);
+                    }
+                }
                 self.injector.scroll(*dy, *dx)?;
                 Ok(None)
             }
@@ -1042,4 +1057,14 @@ fn list_desktop_window_titles(limit: usize) -> Vec<String> {
 #[cfg(not(target_os = "windows"))]
 fn list_desktop_window_titles(_limit: usize) -> Vec<String> {
     Vec::new()
+}
+
+#[cfg(target_os = "windows")]
+fn frontmost_window_rect() -> Option<(i32, i32, i32, i32)> {
+    crate::windows::frontmost_window_rect()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn frontmost_window_rect() -> Option<(i32, i32, i32, i32)> {
+    None
 }
