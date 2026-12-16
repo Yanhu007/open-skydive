@@ -33,7 +33,7 @@ use crate::traits::{AccessibilityProvider, AccessibilitySnapshot, PlatformError}
 const ES_PASSWORD_STYLE: i32 = 0x0020;
 
 /// Maximum interactive child nodes collected per `inspect_frontmost` call.
-const MAX_INSPECT_NODES: usize = 64;
+const MAX_INSPECT_NODES: usize = 96;
 
 /// Low-latency Windows accessibility provider backed by `IUIAutomation` COM with Win32 fallback.
 #[derive(Debug, Default, Clone, Copy)]
@@ -157,6 +157,7 @@ fn uia_inspect_window(fg: HWND) -> (Option<InteractiveNode>, Vec<InteractiveNode
         };
         let len = arr.Length().unwrap_or(0).clamp(0, 512);
         let mut nodes = Vec::new();
+        let mut seen_texts = std::collections::HashSet::new();
         for i in 0..len {
             if nodes.len() >= MAX_INSPECT_NODES {
                 break;
@@ -165,6 +166,9 @@ fn uia_inspect_window(fg: HWND) -> (Option<InteractiveNode>, Vec<InteractiveNode
                 && let Some(node) = uia_elem_to_node(&el)
                 && (!node.name.is_empty() || node.is_password)
             {
+                if node.role == "Text" && !seen_texts.insert(node.name.clone()) {
+                    continue;
+                }
                 nodes.push(node);
             }
         }
@@ -175,13 +179,16 @@ fn uia_inspect_window(fg: HWND) -> (Option<InteractiveNode>, Vec<InteractiveNode
 fn uia_elem_to_node(el: &IUIAutomationElement) -> Option<InteractiveNode> {
     // SAFETY: All calls are standard read-only `IUIAutomationElement` property getters.
     unsafe {
+        let ctrl_type = el.CurrentControlType().ok()?;
+        let is_text = ctrl_type.0 == UIA_TextControlTypeId.0;
         let rect = el.CurrentBoundingRectangle().ok()?;
         let width = u32::try_from(rect.right.saturating_sub(rect.left)).unwrap_or(0);
         let height = u32::try_from(rect.bottom.saturating_sub(rect.top)).unwrap_or(0);
-        if width == 0 || height == 0 {
+        // Allow off-screen/below-the-fold read-only `Text` nodes so scrollable pages (Settings,
+        // documents, dialogs) expose their full text via UIA without redundant scroll turns.
+        if (width == 0 || height == 0) && !is_text {
             return None;
         }
-        let ctrl_type = el.CurrentControlType().ok()?;
         let role = control_type_name(ctrl_type.0).to_owned();
         let name = el
             .CurrentName()

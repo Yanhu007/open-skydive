@@ -736,6 +736,9 @@ impl ClientExecutor {
                 } else {
                     self.wait_for_foreground_change(700).await;
                 }
+                // Automatically attach a bounded UIA snapshot (including below-the-fold Text nodes)
+                // so the next model turn can read page values directly without extra scroll turns.
+                self.send_inspect_result(cmd_id, transport).await;
                 Ok(None)
             }
             CommandBody::FocusApp { title } => {
