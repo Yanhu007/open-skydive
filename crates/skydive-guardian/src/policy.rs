@@ -252,6 +252,7 @@ const fn is_non_mutating_command(command: &CommandBody) -> bool {
         command,
         CommandBody::Move { .. }
             | CommandBody::Sleep { .. }
+            | CommandBody::VerifyUia { .. }
             | CommandBody::Inspect
             | CommandBody::Done { .. }
             | CommandBody::Label { .. }

@@ -14,7 +14,10 @@ use skydive_proto::{
 use skydive_transport::ClientTransport;
 use tokio::sync::Notify;
 
-use crate::capture::{build_cursor_crop_payload, build_screen_frame_payload, current_unix_ms};
+use crate::capture::{
+    CapturedRgbaFrame, build_cursor_crop_payload, build_screen_frame_payload, current_unix_ms,
+    diff_rgba_frame,
+};
 use crate::coordinates::{CoordinateMapper, magnetic_snap_logical};
 use crate::settlement::SettlementDetector;
 use crate::trace_log::{SessionTraceLogger, TraceRecord, sanitize_command_for_log};
@@ -85,11 +88,11 @@ impl Default for ExecutorConfig {
             display_id: 0,
             coord_mode: CoordMode::Normalized1000,
             snap_radius_px: 4.0,
-            initial_settle_wait_ms: 120,
+            initial_settle_wait_ms: 50,
             settle_poll_interval_ms: 33,
-            max_settle_wait_ms: 1_500,
+            max_settle_wait_ms: 800,
             expected_app: None,
-            max_frame_width: 1440,
+            max_frame_width: 1280,
         }
     }
 }
@@ -621,7 +624,16 @@ impl ClientExecutor {
                 Ok(None)
             }
             CommandBody::Press { key } => {
-                self.injector.press_key(key)?;
+                if key.contains('+') {
+                    let parts: Vec<String> = key
+                        .split('+')
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    self.injector.hotkey(&parts)?;
+                } else {
+                    self.injector.press_key(key)?;
+                }
                 Ok(None)
             }
             CommandBody::Hotkey { keys } => {
@@ -634,7 +646,7 @@ impl ClientExecutor {
                         "win" | "lwin" | "super" | "meta"
                     )
                 }) {
-                    tokio::time::sleep(Duration::from_millis(220)).await;
+                    tokio::time::sleep(Duration::from_millis(80)).await;
                 }
                 Ok(None)
             }
@@ -646,7 +658,47 @@ impl ClientExecutor {
                 Ok(None)
             }
             CommandBody::Sleep { ms } => {
-                tokio::time::sleep(Duration::from_millis(u64::from(*ms))).await;
+                let capped = u64::from((*ms).min(350));
+                if capped > 0 {
+                    tokio::time::sleep(Duration::from_millis(capped)).await;
+                }
+                Ok(None)
+            }
+            CommandBody::OpenApp { target } => {
+                let focus_hint = app_focus_title_hint(target);
+                if !focus_window_by_title(focus_hint) {
+                    launch_os_target(target, false)?;
+                    self.wait_for_window_and_focus(focus_hint, 900).await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+                Ok(None)
+            }
+            CommandBody::OpenUri { uri } => {
+                launch_os_target(uri, true)?;
+                let hint = if uri.to_ascii_lowercase().starts_with("ms-settings:") {
+                    "Settings"
+                } else {
+                    ""
+                };
+                if hint.is_empty() {
+                    self.wait_for_foreground_change(700).await;
+                } else {
+                    self.wait_for_window_and_focus(hint, 1_000).await;
+                }
+                Ok(None)
+            }
+            CommandBody::FocusApp { title } => {
+                if !focus_window_by_title(title) {
+                    return Err(PlatformError::InputInjection(format!(
+                        "no visible window matching `{title}`"
+                    )));
+                }
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                Ok(None)
+            }
+            CommandBody::VerifyUia { expected } => {
+                self.verify_frontmost_uia(expected).await?;
                 Ok(None)
             }
             CommandBody::Inspect => {
@@ -744,21 +796,16 @@ impl ClientExecutor {
             .await;
         }
 
-        let mut latest_webp = None;
+        let mut latest_raw: Option<CapturedRgbaFrame> = None;
         let max_dur = Duration::from_millis(self.config.max_settle_wait_ms);
         let poll_dur = Duration::from_millis(self.config.settle_poll_interval_ms.max(1));
 
         while started.elapsed() < max_dur {
             if let Some(cap) = &self.capture
                 && let Ok(raw) = cap.capture_display(self.config.display_id)
-                && let Ok((payload, diff)) = build_screen_frame_payload(
-                    &raw,
-                    &mut self.settlement,
-                    self.config.max_frame_width,
-                )
             {
-                latest_webp = Some(payload.webp_bytes.clone());
-                transport.push_screen_frame(payload);
+                let diff = diff_rgba_frame(&raw, &mut self.settlement);
+                latest_raw = Some(raw);
                 if diff.settled {
                     break;
                 }
@@ -766,8 +813,73 @@ impl ClientExecutor {
             tokio::time::sleep(poll_dur).await;
         }
 
+        let latest_webp = latest_raw.and_then(|raw| {
+            let (payload, _) =
+                build_screen_frame_payload(&raw, &mut self.settlement, self.config.max_frame_width)
+                    .ok()?;
+            let webp = payload.webp_bytes.clone();
+            transport.push_screen_frame(payload);
+            Some(webp)
+        });
+
         let elapsed_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
         (elapsed_ms, latest_webp)
+    }
+
+    async fn wait_for_window_and_focus(&self, title_hint: &str, max_wait_ms: u64) {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(max_wait_ms) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if focus_window_by_title(title_hint) {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                return;
+            }
+        }
+    }
+
+    async fn wait_for_foreground_change(&self, max_wait_ms: u64) {
+        let before = self.observe_frontmost_app();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(max_wait_ms) {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let now = self.observe_frontmost_app();
+            if now != before && now.as_deref() != Some("unknown") {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                return;
+            }
+        }
+    }
+
+    async fn verify_frontmost_uia(&self, expected: &str) -> Result<(), PlatformError> {
+        let needle = normalize_verify_text(expected);
+        if needle.is_empty() {
+            return Ok(());
+        }
+        let Some(a11y) = &self.accessibility else {
+            return Err(PlatformError::Accessibility(
+                "no accessibility provider for verify_uia".to_owned(),
+            ));
+        };
+        for attempt in 0..3 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(70)).await;
+            }
+            if let Ok(snap) = a11y.inspect_frontmost() {
+                if let Some(focused) = &snap.focused_element {
+                    if normalize_verify_text(&focused.name).contains(&needle) {
+                        return Ok(());
+                    }
+                }
+                for node in &snap.interactive_nodes {
+                    if normalize_verify_text(&node.name).contains(&needle) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err(PlatformError::InputInjection(format!(
+            "verify_uia did not observe `{expected}` in frontmost window"
+        )))
     }
 
     fn observe_frontmost_app(&self) -> Option<String> {
@@ -823,4 +935,66 @@ impl ClientExecutor {
             trace_log_path,
         }
     }
+}
+
+fn normalize_verify_text(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(c, ',' | '\u{202a}'..='\u{202e}'))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn app_focus_title_hint(target: &str) -> &str {
+    match target.trim().to_ascii_lowercase().as_str() {
+        "calc" | "calc.exe" | "calculator" => "Calculator",
+        "notepad" | "notepad.exe" => "Notepad",
+        "settings" | "ms-settings:" => "Settings",
+        "mspaint" | "paint" => "Paint",
+        "explorer" | "explorer.exe" => "File Explorer",
+        _ => target.trim(),
+    }
+}
+
+fn launch_os_target(target: &str, is_uri: bool) -> Result<(), PlatformError> {
+    let trimmed = target.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(['&', '|', ';', '`', '\r', '\n', '"', '<', '>'])
+    {
+        return Err(PlatformError::InputInjection(format!(
+            "rejected unsafe launch target `{trimmed}`"
+        )));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if is_uri || trimmed.contains(':') {
+            std::process::Command::new("explorer.exe")
+                .arg(trimmed)
+                .spawn()
+                .map_err(|e| PlatformError::InputInjection(format!("open `{trimmed}` failed: {e}")))?;
+            return Ok(());
+        }
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| PlatformError::InputInjection(format!("open `{trimmed}` failed: {e}")))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = is_uri;
+        Err(PlatformError::Unsupported("open_app/open_uri"))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn focus_window_by_title(query: &str) -> bool {
+    crate::windows::focus_window_by_title(query)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn focus_window_by_title(_query: &str) -> bool {
+    false
 }

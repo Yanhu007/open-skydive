@@ -121,6 +121,15 @@ pub fn build_cursor_crop_payload(
     })
 }
 
+/// Fast RGBA-only dirty-tile diff for settlement polling without CPU WebP encoding overhead.
+pub fn diff_rgba_frame(
+    frame: &CapturedRgbaFrame,
+    detector: &mut SettlementDetector,
+) -> FrameDiffReport {
+    let (w, h, scaled) = downscale_rgba_if_needed(frame.width, frame.height, &frame.rgba, 320);
+    detector.push_rgba_frame(w as usize, h as usize, &scaled)
+}
+
 /// Computes `16x16` dirty-tile settlement diff and packages a captured frame into `ScreenFramePayload`.
 pub fn build_screen_frame_payload(
     frame: &CapturedRgbaFrame,

@@ -37,7 +37,10 @@ impl SessionConfig {
         Self {
             session_id: session_id.into(),
             server_mode: ServerMode::Sidecar,
-            model: DEFAULT_COPILOT_MODEL.to_owned(),
+            model: std::env::var("SKYDIVE_MODEL")
+                .ok()
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_COPILOT_MODEL.to_owned()),
             capabilities: SessionCapabilities {
                 supports_shm_frames: true,
                 ..SessionCapabilities::default()
@@ -299,6 +302,7 @@ impl SessionActor {
         let mut saw_inspect = false;
         let mut saw_non_inspect = false;
         let mut saw_mutating_action = false;
+        let mut saw_local_verify = false;
 
         while let Some(item) = rx.recv().await {
             match item {
@@ -308,9 +312,15 @@ impl SessionActor {
                             Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
                     }
                     // Hard guard: never accept a speculative `done` in the same turn as mutating
-                    // desktop actions; require a post-action observation turn to visually verify.
-                    if matches!(cmd, CommandBody::Done { .. }) && saw_mutating_action {
+                    // desktop actions unless preceded by an explicit local `verify_uia` assertion.
+                    if matches!(cmd, CommandBody::Done { .. })
+                        && saw_mutating_action
+                        && !saw_local_verify
+                    {
                         continue;
+                    }
+                    if matches!(cmd, CommandBody::VerifyUia { .. }) {
+                        saw_local_verify = true;
                     }
                     if matches!(
                         cmd,
@@ -319,8 +329,12 @@ impl SessionActor {
                             | CommandBody::Text { .. }
                             | CommandBody::Press { .. }
                             | CommandBody::Hotkey { .. }
+                            | CommandBody::OpenApp { .. }
+                            | CommandBody::FocusApp { .. }
+                            | CommandBody::OpenUri { .. }
                     ) {
                         saw_mutating_action = true;
+                        saw_local_verify = false;
                     }
                     if matches!(cmd, CommandBody::Inspect) {
                         saw_inspect = true;

@@ -32,7 +32,7 @@ pub mod windows_hook;
 
 pub use capture::{
     CapturedRgbaFrame, build_cursor_crop_payload, build_screen_frame_payload, current_unix_ms,
-    downscale_rgba_if_needed, encode_rgba_to_webp,
+    diff_rgba_frame, downscale_rgba_if_needed, encode_rgba_to_webp,
 };
 pub use capture_ring::PersistentCaptureRing;
 pub use coordinates::{
