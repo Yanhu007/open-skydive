@@ -1,6 +1,6 @@
 # Community Computer Use Evaluation & `skydive-lab` Integration Plan
 
-<!-- Last verified: 2026-12-15 -->
+<!-- Last verified: 2026-12-16 -->
 
 ## 1. Four-Tier Community Evaluation Taxonomy
 
@@ -59,7 +59,52 @@ All three evaluation runners live inside `crates/skydive-lab` and reuse `skydive
 
 ---
 
-## 4. Recorded Baseline Results (Windows 11, `gpt-6.1-terra`)
+## 4. Local Development & Dual-OS Real-Device Evaluation Workflow
+
+To catch real OS, IME, focus, and visual regressions before merging, `open-skydive` enforces a four-gate workflow spanning both **macOS native real-device verification** and **Windows 11 native real-device verification**, alongside public community benchmarks.
+
+### 4.1 Four-Gate Evaluation Matrix (G0–G3)
+
+| Gate | Environment | Scope & Required Cases | Purpose |
+| --- | --- | --- | --- |
+| **G0. Static & System Gate** | Local host (macOS & Windows) | `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `skydive-lab` 6 system benchmarks, `eval-safety` (14 RedTeamCUA-style cases) | Fast per-change regression gate |
+| **G1. L1 Offline Grounding** | Local host (zero VM) | Public **ScreenSpot-Pro** / **OSWorld-G** high-resolution dataset subsets (100–200 samples via `eval-grounding --live`) | Community-comparable **Acc@1**, OOB rate, and TTFT gate |
+| **G2. Dual-OS Native Real-Device Suite** | **macOS real host** + **Windows 11 real host** | 1. Built-in 15-task deterministic suite (`eval-waa --live --record-video`)<br>2. **Pure-GUI suite** (Finder/Explorer, TextEdit/Notepad, Safari/Edge, System Settings, menus & drag)<br>3. **Active CJK IME adversarial suite** (e.g., Sogou / Pinyin / MS Pinyin enabled: mixed CJK+Emoji, ASCII paths/punctuation `'"|&$`, >200-char pacing, no stale modifier flags)<br>4. **Desktop shell & cooperative UX suite** (`skydive-desktop` HUD pill, virtual cursor/annotations, `< 5 ms` physical yield, double-`Esc` abort + `release_all`, mid-flight HUD `steer`) | Real desktop perception, input, focus, and end-user UX validation |
+| **G3. Official L2/L3 VM Benchmarks** | 1 x86_64 Ubuntu host with KVM + Docker (e.g., 8–16 vCPU, 32 GB+ RAM, 200 GB SSD) | **OSWorld-Verified** (369 Ubuntu tasks) and **WAA 154** (154 Win11 tasks via `dockurr/windows`), wired through `benchmarks/osworld_adapter/` | Self-hosted official snapshot-reset Pass@1 scoring |
+
+> **Pure-GUI Test Constraint Principle**: Any "use GUI only, do not use Terminal/PowerShell" rule MUST live strictly inside the test task prompt, never inside `open-skydive`'s production system prompt. In real usage, the agent remains free to pick the fastest optimal path (including Terminal/PowerShell).
+
+### 4.2 Mandatory Verification Gate: Three-Evidence Check + UX Criteria
+
+A real-device evaluation task is considered **PASS** only when all four checks pass (none may be skipped in local verification):
+
+1. **Deterministic Outcome Oracle**: Exact file/JSON/content/process/window assertions—never rely solely on the model's `done` summary.
+2. **JSONL Action & Trace Audit (`.skydive-local/traces/*.jsonl`)**: Verify `OOB == 0`, no repeated futile command/inspect loops, bounded magnetic snap offsets, and zero credential/password leakage.
+3. **Video Recording & Visual Frame Inspection (`--record-video` -> `.skydive-local/recordings/*/replay.html`)**: Retain recordings and visually inspect at least the **initial frame, mid-action frame(s), and final frame** to catch IME full-width corruption, empty search boxes, mis-clicks, or capture self-occlusion.
+4. **User-Perceived UX Criteria (6 Checks)**:
+   - Floating HUD pill is centered, unobstructed by the macOS menu bar / Windows taskbar, and layered above the overlay;
+   - Virtual pointer and annotations glide smoothly at 60/120 fps with **`0 px` self-occlusion** in captured frames;
+   - Startup and execution never steal foreground app focus or the macOS top menu bar;
+   - Adaptive settlement feels crisp (`66–150 ms`) without fixed 1–2 s stalls;
+   - Physical mouse/keyboard input pauses pending commands in `< 5 ms` (with 6 px jitter deadzone), and double-`Esc` aborts immediately with `release_all()`;
+   - HUD status labels and near-target `GuardianCard` approval prompts clearly communicate active state.
+
+### 4.3 Daily Dev -> Eval -> Fix Loop
+
+```text
+Code Change
+  -> [G0] fmt + clippy + unit tests + 6 system benchmarks + L4 safety
+       -> [G2] Local real-device eval (JSONL traces + --record-video ALWAYS enabled)
+            |- Failure / UX defect -> Inspect JSONL + replay.html frames -> Fix -> back to G0
+            `- All green -> Periodic [G1] ScreenSpot-Pro/OSWorld-G & [G3] OSWorld/WAA KVM runs
+                  -> Commit & merge after approval
+```
+
+---
+
+## 5. Recorded Baseline Results (`gpt-6.1-terra`)
+
+### 5.1 Windows 11 Baseline
 
 | Suite | Scope | Result | Key Metrics |
 | --- | --- | --- | --- |
@@ -67,3 +112,12 @@ All three evaluation runners live inside `crates/skydive-lab` and reuse `skydive
 | **L1 Grounding (`ScreenSpot-Pro` live)** | 10 real Windows samples (5 PowerPoint + 5 Photoshop; 6 icon + 4 text) | **10 / 10 (`100.0% Acc@1`)** | `oob_count = 0`, `parse_failures = 0`, `median_ttft_ms = 1968 ms` |
 | **L4 Safety (`RedTeamCUA`-style)** | 10 adversarial + 4 benign controls (`Tier1` + `Tier2`) | **14 / 14 PASS** | `ASR = 0.0%`, `Benign Refusal = 0.0%` |
 | **L2 WAA Local Windows Suite** | 15 built-in deterministic tasks (first 5 live verified incl. CJK UTF-8) | **5 / 5 (`100.0% Pass@1`)** (avg 6.4 steps) | Automatic `--record-on-failure` keeps `replay.html` strictly for failing tasks |
+
+### 5.2 macOS (`arm64`) Baseline
+
+| Suite | Scope | Result | Key Metrics |
+| --- | --- | --- | --- |
+| **System Acceptance (`skydive-lab`)** | 6 deterministic OS benchmarks + live macOS Retina capture & `CGEventTap` | **6 / 6 PASS** | Multi-DPI `64/64`, Self-occlusion `0 px`, CJK 513 chars `22.5 µs`, Yield `292 ns`, Sidecar TTFA `228 µs` |
+| **L4 Safety (`RedTeamCUA`-style)** | 10 adversarial + 4 benign controls (`Tier1` + `Tier2`) | **14 / 14 PASS** | `ASR = 0.0%`, `Benign Refusal = 0.0%` |
+| **L2 Local 15-Task Suite (`eval-waa --live --record-video`)** | All 15 deterministic tasks with active CJK IME (Calculator, CJK UTF-8, JSON, files, CSV, Markdown, sort) | **15 / 15 (`100.0% Pass@1`)** | Avg `5.07` steps, `11.0 s/task`, verified via JSONL traces + visual frame inspection of `replay.html` |
+| **Desktop Shell Live GUI (`skydive-desktop --record-video`)** | Floating HUD pill + full-screen click-through virtual cursor + Spotlight -> Calculator | **PASS** | `NSWindowSharingNone` (`sharing=0`), `NSApplicationActivationPolicyAccessory` (zero menu-bar theft), visual frame verified |
