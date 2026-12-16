@@ -158,8 +158,12 @@ unsafe extern "system" fn low_level_mouse_proc(
     if code >= 0 && lparam != 0 {
         // SAFETY: Win32 guarantees `lparam` points to `MSLLHOOKSTRUCT` when `code >= 0`.
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
-        if (info.flags & LLMHF_INJECTED) == 0 {
-            let msg = u32::try_from(wparam).unwrap_or(0);
+        let msg = u32::try_from(wparam).unwrap_or(0);
+        if (info.flags & LLMHF_INJECTED) != 0 {
+            if msg == WM_MOUSEMOVE {
+                sync_injected_pointer_position(info.pt.x, info.pt.y);
+            }
+        } else {
             let should_yield = if msg == WM_MOUSEMOVE {
                 check_physical_move_exceeds_deadzone(info.pt.x, info.pt.y)
             } else {
@@ -174,6 +178,15 @@ unsafe extern "system" fn low_level_mouse_proc(
     }
     // SAFETY: Always chain to the next hook in the OS hook chain.
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+fn sync_injected_pointer_position(x: i32, y: i32) {
+    let mut guard = hook_state_cell()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(state) = guard.as_mut() {
+        state.last_physical_pt = Some((x, y));
+    }
 }
 
 fn check_physical_move_exceeds_deadzone(x: i32, y: i32) -> bool {
