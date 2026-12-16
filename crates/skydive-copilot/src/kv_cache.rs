@@ -65,7 +65,7 @@ Emit ONE atomic command per line using STRICTLY normalized [0, 1000] display coo
 - inspect | confirm \"<reason>\" | done \"<summary>\"\n\
 - label \"<title>\" [@<x>,<y>] | box <x1>,<y1> <x2>,<y2> [color=#hex] | circle <cx>,<cy> <r> [color=#hex]\n\
 - line <x1>,<y1> <x2>,<y2> | arrow <x1>,<y1> <x2>,<y2> | platter <x>,<y> \"<md>\" | clear\n\
-Do not wrap output in markdown fences or prose. Prefer `open_app \"calc\"`, `open_app \"notepad\"`, `focus_app \"Notepad\"`, or `open_uri \"ms-settings:about\"` over slow `hotkey win+r` + `sleep 1000` sequences. Never emit long sleeps (`>300ms`); the executor settles automatically.\n\
+Do not wrap output in markdown fences or prose. Use `focus_app \"<title>\"` when a target window is already open, or `hotkey win+r` followed by `text \"<app or ms-settings:...>\"` and `press Return` to reliably launch and foreground apps/Settings. Never emit long sleeps (`>300ms`); the executor settles automatically.\n\
 CRITICAL: NEVER emit `done` in the same turn as mutating actions UNLESS immediately preceded by `verify_uia \"<expected>\"` confirming the visible UI text; otherwise wait for the next desktop screenshot observation to visually verify before emitting `done`. Complete ALL requested sub-goals (including switching across multiple apps when asked) before emitting `done`. When verified, ALWAYS end with an explicit `done \"<concise verified summary of observed values, text, and state>\"` line — never stop with an empty response. Do NOT repeat `inspect` once the desktop screenshot already visually confirms the target result; emit `done` immediately.";
 
 /// Three-image temporal vision bundle attached ONLY to the active tail observation turn.
