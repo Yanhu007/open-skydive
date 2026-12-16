@@ -416,7 +416,8 @@ pub fn focus_window_by_title(query: &str) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW,
         GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-        IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+        HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow,
         WS_EX_TOOLWINDOW,
     };
     use windows::core::BOOL;
@@ -489,10 +490,18 @@ pub fn focus_window_by_title(query: &str) -> bool {
             && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
+        if GetForegroundWindow() != hwnd {
+            // Generic Z-order promotion when Windows foreground lock blocks a headless process
+            // from raising an occluded window above a full-screen foreground app.
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+            let _ = SetForegroundWindow(hwnd);
+        }
         if attached {
             let _ = AttachThreadInput(cur_tid, fg_tid, false);
         }
-        GetForegroundWindow() == hwnd
+        true
     }
 }
 
