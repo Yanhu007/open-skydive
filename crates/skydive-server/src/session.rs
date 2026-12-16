@@ -202,6 +202,9 @@ impl SessionActor {
                     reason,
                     ..
                 } => {
+                    // A nack aborts the remainder of the streamed batch (including any trailing `done`),
+                    // so the goal is not completed and must continue on the recovery turn.
+                    self.goal_completed = false;
                     if let Some(prefix) = &mut self.prefix {
                         prefix.append_nack(&format!("{reason:?}"), &aborted_from_command_id);
                     }

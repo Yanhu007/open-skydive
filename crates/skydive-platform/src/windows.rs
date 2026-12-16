@@ -554,3 +554,58 @@ pub fn frontmost_window_rect() -> Option<(i32, i32, i32, i32)> {
     }
     Some((rect.left, rect.top, rect.right, rect.bottom))
 }
+
+/// Lists up to `limit` visible top-level desktop window titles (`< 2 ms`, excludes tool/tiny windows).
+pub fn list_visible_window_titles(limit: usize) -> Vec<String> {
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+        GetWindowTextW, IsWindowVisible, WS_EX_TOOLWINDOW,
+    };
+    use windows::core::BOOL;
+
+    struct CollectState {
+        titles: Vec<String>,
+        limit: usize,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = unsafe { &mut *(lparam.0 as *mut CollectState) };
+        if state.titles.len() >= state.limit {
+            return BOOL(0);
+        }
+        if unsafe { !IsWindowVisible(hwnd).as_bool() } {
+            return BOOL(1);
+        }
+        let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &raw mut rect) }.is_ok() {
+            if (rect.right - rect.left) < 120 || (rect.bottom - rect.top) < 80 {
+                return BOOL(1);
+            }
+        }
+        let len = unsafe { GetWindowTextLengthW(hwnd) };
+        if len <= 0 {
+            return BOOL(1);
+        }
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+        if copied > 0 {
+            let title = String::from_utf16_lossy(&buf[..copied as usize]).trim().to_owned();
+            if !title.is_empty() && !state.titles.contains(&title) {
+                state.titles.push(title.chars().take(48).collect());
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut state = CollectState {
+        titles: Vec::with_capacity(limit),
+        limit,
+    };
+    let _ = unsafe { EnumWindows(Some(enum_proc), LPARAM((&raw mut state) as isize)) };
+    state.titles
+}

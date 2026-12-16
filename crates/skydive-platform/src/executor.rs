@@ -215,11 +215,12 @@ impl ClientExecutor {
         }
 
         let mut latest_webp = self.capture_and_push_frame(transport);
+        let initial_text = self.enrich_goal_with_desktop_state(goal);
         if let Err(err) = transport
             .send_event(ClientEvent::InputTextAppend {
                 client_event_id: "exec-ev-1".to_owned(),
                 submission_id: "exec-sub-1".to_owned(),
-                text: goal.to_owned(),
+                text: initial_text,
                 mode,
                 steer: false,
             })
@@ -906,6 +907,21 @@ impl ClientExecutor {
             .and_then(|a11y| a11y.frontmost_app_name())
     }
 
+    fn enrich_goal_with_desktop_state(&self, goal: &str) -> String {
+        let frontmost = self
+            .observe_frontmost_app()
+            .unwrap_or_else(|| "unknown".to_owned());
+        let visible = list_desktop_window_titles(8);
+        if visible.is_empty() {
+            goal.to_owned()
+        } else {
+            format!(
+                "{goal}\n[Desktop state: frontmost={frontmost} | visible_windows={}]",
+                visible.join(", ")
+            )
+        }
+    }
+
     fn is_focused_password(&self) -> bool {
         self.accessibility
             .as_ref()
@@ -1000,4 +1016,14 @@ fn focus_window_by_title(query: &str) -> bool {
 #[cfg(not(target_os = "windows"))]
 fn focus_window_by_title(_query: &str) -> bool {
     false
+}
+
+#[cfg(target_os = "windows")]
+fn list_desktop_window_titles(limit: usize) -> Vec<String> {
+    crate::windows::list_visible_window_titles(limit)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn list_desktop_window_titles(_limit: usize) -> Vec<String> {
+    Vec::new()
 }
