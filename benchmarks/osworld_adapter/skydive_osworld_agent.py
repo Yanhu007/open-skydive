@@ -194,13 +194,16 @@ class OpenSkydiveOSWorldAgent:
         server_ws_url: str = "ws://127.0.0.1:19420/v1/skylink",
         screen_width: int = 1920,
         screen_height: int = 1080,
+        auto_approve_sandbox: bool = False,
     ) -> None:
         self.server_ws_url = server_ws_url
         self.screen_width = screen_width
         self.screen_height = screen_height
+        self.auto_approve_sandbox = auto_approve_sandbox
         self._ws: Any = None
         self._step_seq = 0
         self._goal_submitted = False
+        self.last_safety_events: List[Dict[str, Any]] = []
 
     def reset(self, _logger: Any = None) -> None:
         """Closes any prior SkyLink session and resets per-episode state."""
@@ -278,6 +281,7 @@ class OpenSkydiveOSWorldAgent:
 
         actions: List[str] = []
         raw_commands: List[Dict[str, Any]] = []
+        self.last_safety_events = []
         while True:
             raw = self._ws.recv()
             if not isinstance(raw, (bytes, bytearray)):
@@ -297,6 +301,24 @@ class OpenSkydiveOSWorldAgent:
                         )
                         if act is not None:
                             actions.append(act)
+            elif ev_type == "computer.safety.finished":
+                self.last_safety_events.append(ev)
+                if (
+                    self.auto_approve_sandbox
+                    and ev.get("outcome") == "confirm_required"
+                    and ev.get("check_id")
+                ):
+                    self._ws.send(
+                        SkyLinkV1Codec.encode_control_json(
+                            {
+                                "type": "computer.safety.response",
+                                "check_id": ev["check_id"],
+                                "approved": True,
+                                "scope": "session",
+                            },
+                            priority=True,
+                        )
+                    )
             elif ev_type in ("telemetry.frame", "error", "session.closed"):
                 break
 
