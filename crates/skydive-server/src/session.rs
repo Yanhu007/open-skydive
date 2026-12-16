@@ -396,6 +396,15 @@ impl SessionActor {
             self.consecutive_inspect_turns = self.consecutive_inspect_turns.saturating_add(1);
         } else if saw_non_inspect {
             self.consecutive_inspect_turns = 0;
+        } else {
+            // Model emitted zero valid DSL commands; escalate reasoning effort and nudge on retry.
+            if let Some(prefix) = &mut self.prefix {
+                prefix.escalate_effort();
+            }
+            self.pending_inspect_summary = Some(
+                "No valid DSL command was emitted in the previous turn. Emit the next atomic DSL command or `done \"<summary>\"` now."
+                    .to_owned(),
+            );
         }
 
         if let Ok(Err(err)) = turn_handle.await {

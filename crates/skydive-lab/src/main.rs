@@ -14,7 +14,8 @@ use skydive_lab::grounding::{
 };
 use skydive_lab::safety_eval::{builtin_safety_corpus, evaluate_safety_corpus, load_safety_corpus};
 use skydive_lab::waa_eval::{
-    aggregate_waa_report, builtin_waa_starter_tasks, load_waa_tasks, run_waa_task_with_options,
+    aggregate_waa_report, builtin_macos_gui_tasks, builtin_waa_starter_tasks, load_waa_tasks,
+    run_waa_task_with_options,
 };
 use skydive_lab::{
     run_cjk_emoji_encoding_benchmark, run_human_yield_benchmark, run_local_sidecar_ttfa_benchmark,
@@ -41,6 +42,7 @@ async fn main() {
 #[allow(clippy::too_many_lines)]
 async fn run_eval_waa(args: &[String]) {
     let mut tasks_path: Option<PathBuf> = None;
+    let mut suite = "waa".to_owned();
     let mut live = false;
     let mut record_video = false;
     let mut record_on_failure = false;
@@ -51,6 +53,10 @@ async fn run_eval_waa(args: &[String]) {
         match args[i].as_str() {
             "--tasks" if i + 1 < args.len() => {
                 tasks_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--suite" if i + 1 < args.len() => {
+                suite.clone_from(&args[i + 1]);
                 i += 2;
             }
             "--limit" if i + 1 < args.len() => {
@@ -74,7 +80,11 @@ async fn run_eval_waa(args: &[String]) {
         }
     }
 
-    let tmp_dir = std::env::temp_dir().join("skydive-waa-eval");
+    let tmp_dir = if suite == "macos-gui" {
+        std::env::temp_dir().join("skydive-mac-gui-eval")
+    } else {
+        std::env::temp_dir().join("skydive-waa-eval")
+    };
     let specs = if let Some(path) = tasks_path {
         match load_waa_tasks(&path) {
             Ok(s) => s,
@@ -83,6 +93,8 @@ async fn run_eval_waa(args: &[String]) {
                 std::process::exit(1);
             }
         }
+    } else if suite == "macos-gui" {
+        builtin_macos_gui_tasks(&tmp_dir)
     } else {
         builtin_waa_starter_tasks(&tmp_dir)
     };

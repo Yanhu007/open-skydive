@@ -233,6 +233,7 @@ impl ClientExecutor {
 
         let mut total_steps = 0usize;
         let mut turns = 0u32;
+        let mut consecutive_empty_turns = 0u32;
         let mut batch_results: Vec<CommandExecutionResult> = Vec::new();
         let mut current_batch_seq: u64 = 0;
         let mut nacked_current_batch = false;
@@ -438,6 +439,25 @@ impl ClientExecutor {
                     }
                     failed_batch_seq = None;
                     if batch_results.is_empty() {
+                        if total_steps > 0 && consecutive_empty_turns < 1 {
+                            consecutive_empty_turns += 1;
+                            let (settled_ms, webp) = self.wait_for_settlement(transport).await;
+                            if webp.is_some() {
+                                latest_webp = webp;
+                            }
+                            if transport
+                                .send_event(ClientEvent::ComputerCommandResults {
+                                    batch_seq: current_batch_seq,
+                                    settled_in_ms: settled_ms,
+                                    results: Vec::new(),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
                         let _ = self.injector.release_all();
                         return self.finish_outcome(
                             ExecutorStatus::Completed,
@@ -449,6 +469,7 @@ impl ClientExecutor {
                             trace,
                         );
                     }
+                    consecutive_empty_turns = 0;
                     let (settled_ms, webp) = self.wait_for_settlement(transport).await;
                     if webp.is_some() {
                         latest_webp = webp;
