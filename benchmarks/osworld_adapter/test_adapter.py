@@ -5,6 +5,7 @@ import unittest
 from skydive_osworld_agent import (
     FRAME_CONTROL_JSON,
     FRAME_SCREEN_WEBP,
+    OpenSkydiveOSWorldAgent,
     SkyLinkV1Codec,
     dsl_command_to_pyautogui,
 )
@@ -53,6 +54,79 @@ class TestOSWorldAdapter(unittest.TestCase):
             dsl_command_to_pyautogui(
                 {"kind": "click", "button": "left", "point": {"x": 1062, "y": 881}}
             )
+
+    def test_agent_recovers_from_oob_batch_without_crashing(self) -> None:
+        class FakeWs:
+            def __init__(self) -> None:
+                self.sent = []
+                self.incoming = [
+                    SkyLinkV1Codec.encode_control_json(
+                        {
+                            "type": "computer.commands",
+                            "batch_seq": 1,
+                            "updates": [
+                                {
+                                    "id": "cmd-1",
+                                    "op": "ready",
+                                    "command": {
+                                        "kind": "click",
+                                        "button": "left",
+                                        "point": {"x": 1528, "y": 673},
+                                    },
+                                },
+                                {
+                                    "id": "cmd-2",
+                                    "op": "ready",
+                                    "command": {"kind": "text", "content": "should-not-run"},
+                                },
+                            ],
+                        }
+                    ),
+                    SkyLinkV1Codec.encode_control_json({"type": "telemetry.frame", "frame_id": 1}),
+                    SkyLinkV1Codec.encode_control_json(
+                        {
+                            "type": "computer.commands",
+                            "batch_seq": 2,
+                            "updates": [
+                                {
+                                    "id": "cmd-3",
+                                    "op": "ready",
+                                    "command": {"kind": "done", "summary": "recovered"},
+                                }
+                            ],
+                        }
+                    ),
+                    SkyLinkV1Codec.encode_control_json({"type": "telemetry.frame", "frame_id": 2}),
+                ]
+
+            def send(self, data: bytes) -> None:
+                self.sent.append(data)
+
+            def recv(self) -> bytes:
+                return self.incoming.pop(0)
+
+            def close(self) -> None:
+                pass
+
+        agent = OpenSkydiveOSWorldAgent()
+        fake = FakeWs()
+        agent._ws = fake
+
+        _, actions1 = agent.predict("test goal", {"screenshot": b"RIFF\x00\x00\x00\x00WEBP"})
+        self.assertEqual(actions1, ["WAIT"])
+        self.assertIsNotNone(agent._pending_batch_error)
+
+        _, actions2 = agent.predict("test goal", {"screenshot": b"RIFF\x00\x00\x00\x00WEBP"})
+        self.assertEqual(actions2, ["DONE"])
+        self.assertIsNone(agent._pending_batch_error)
+        # Verify the second turn reported ok=False with an OOB error message.
+        last_ctrl = [
+            SkyLinkV1Codec.decode_envelope(m)[2].decode("utf-8")
+            for m in fake.sent
+            if SkyLinkV1Codec.decode_envelope(m)[0] == FRAME_CONTROL_JSON
+        ][-1]
+        self.assertIn('"ok":false', last_ctrl)
+        self.assertIn("normalized [0, 1000]", last_ctrl)
 
 
 if __name__ == "__main__":
