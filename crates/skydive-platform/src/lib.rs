@@ -26,6 +26,8 @@ pub mod windows_accessibility;
 #[cfg(target_os = "windows")]
 pub mod windows_capture;
 #[cfg(target_os = "windows")]
+pub mod windows_dxgi;
+#[cfg(target_os = "windows")]
 pub mod windows_clipboard;
 #[cfg(target_os = "windows")]
 pub mod windows_hook;
