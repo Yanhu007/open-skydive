@@ -316,6 +316,9 @@ fn main() {
                 if let Some(hud) = app.get_webview_window("hud") {
                     let _ = hud.hide();
                 }
+                if let Some(overlay) = app.get_webview_window("overlay") {
+                    let _ = overlay.hide();
+                }
                 let app_handle = app.handle().clone();
                 let port = opts.overlay_port;
                 std::thread::spawn(move || {
@@ -599,19 +602,47 @@ fn run_overlay_udp_daemon(app: tauri::AppHandle, port: u16) {
     let Ok(sock) = std::net::UdpSocket::bind(("127.0.0.1", port)) else {
         return;
     };
+    // Poll every 1s so an abruptly terminated host cannot leave the HUD/cursor stuck on screen.
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(1)));
     let mut buf = [0u8; 65_535];
+    let mut visible = false;
+    let mut last_packet_at = Instant::now();
     loop {
-        let Ok((n, _peer)) = sock.recv_from(&mut buf) else {
-            continue;
+        let n = match sock.recv_from(&mut buf) {
+            Ok((n, _peer)) => n,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if visible && last_packet_at.elapsed() >= Duration::from_secs(15) {
+                    let _ = app.emit(UI_EVENT_NAME, DesktopUiEvent::ClearOverlay);
+                    if let Some(hud) = app.get_webview_window("hud") {
+                        let _ = hud.hide();
+                    }
+                    if let Some(overlay) = app.get_webview_window("overlay") {
+                        let _ = overlay.hide();
+                    }
+                    visible = false;
+                }
+                continue;
+            }
+            Err(_) => continue,
         };
         let Ok(pkt) = serde_json::from_slice::<OverlayDaemonPacket>(&buf[..n]) else {
             continue;
         };
+        last_packet_at = Instant::now();
         match pkt {
             OverlayDaemonPacket::Start { goal } => {
+                if let Some(overlay) = app.get_webview_window("overlay") {
+                    let _ = overlay.show();
+                }
                 if let Some(hud) = app.get_webview_window("hud") {
                     let _ = hud.show();
                 }
+                visible = true;
                 let _ = app.emit(UI_EVENT_NAME, DesktopUiEvent::ClearOverlay);
                 let _ = app.emit(
                     UI_EVENT_NAME,
@@ -628,6 +659,10 @@ fn run_overlay_udp_daemon(app: tauri::AppHandle, port: u16) {
                 if let Some(hud) = app.get_webview_window("hud") {
                     let _ = hud.hide();
                 }
+                if let Some(overlay) = app.get_webview_window("overlay") {
+                    let _ = overlay.hide();
+                }
+                visible = false;
             }
             OverlayDaemonPacket::Cmd { command } => match &command {
                 CommandBody::Move { point } => {
