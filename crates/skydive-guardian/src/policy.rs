@@ -17,6 +17,9 @@ pub struct ActionContext {
     pub target_point: Option<Point>,
 }
 
+/// Default pre-click pacing countdown duration in milliseconds (`ClickPacing`).
+pub const DEFAULT_CLICK_PACING_MS: u32 = 800;
+
 /// Deterministic decision produced by `Guardian`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuardianDecision {
@@ -28,6 +31,8 @@ pub struct GuardianDecision {
     pub rule_id: &'static str,
     /// Concise user-facing explanation.
     pub explanation: String,
+    /// Optional lightweight pre-click pacing countdown (ms) for medium-risk targets.
+    pub click_pacing_ms: Option<u32>,
 }
 
 impl GuardianDecision {
@@ -37,6 +42,21 @@ impl GuardianDecision {
             outcome: SafetyOutcome::Allowed,
             rule_id: "allow.default",
             explanation: String::new(),
+            click_pacing_ms: None,
+        }
+    }
+
+    fn allowed_with_pacing(
+        rule_id: &'static str,
+        explanation: impl Into<String>,
+        pacing_ms: u32,
+    ) -> Self {
+        Self {
+            tier: SafetyTier::Tier1,
+            outcome: SafetyOutcome::Allowed,
+            rule_id,
+            explanation: explanation.into(),
+            click_pacing_ms: Some(pacing_ms),
         }
     }
 
@@ -46,6 +66,7 @@ impl GuardianDecision {
             outcome: SafetyOutcome::Blocked,
             rule_id,
             explanation: explanation.into(),
+            click_pacing_ms: None,
         }
     }
 
@@ -55,6 +76,7 @@ impl GuardianDecision {
             outcome: SafetyOutcome::ConfirmRequired,
             rule_id,
             explanation: explanation.into(),
+            click_pacing_ms: None,
         }
     }
 }
@@ -66,6 +88,7 @@ pub struct Tier1Policy {
     blocked_text_patterns: Vec<String>,
     confirm_text_patterns: Vec<String>,
     confirm_button_keywords: Vec<String>,
+    click_pacing_keywords: Vec<String>,
 }
 
 impl Default for Tier1Policy {
@@ -106,6 +129,21 @@ impl Default for Tier1Policy {
                 "purchase".to_owned(),
                 "send email".to_owned(),
                 "send message".to_owned(),
+            ],
+            click_pacing_keywords: vec![
+                "overwrite".to_owned(),
+                "uninstall".to_owned(),
+                "reset".to_owned(),
+                "sign out".to_owned(),
+                "log out".to_owned(),
+                "logout".to_owned(),
+                "clear all".to_owned(),
+                "restart".to_owned(),
+                "shut down".to_owned(),
+                "shutdown".to_owned(),
+                "discard".to_owned(),
+                "archive".to_owned(),
+                "remove".to_owned(),
             ],
         }
     }
@@ -221,6 +259,21 @@ impl Tier1Policy {
                         "Interacting with `{}` requires confirmation before proceeding.",
                         elem.name
                     ),
+                );
+            }
+            if matches!(command, CommandBody::Click { .. })
+                && self
+                    .click_pacing_keywords
+                    .iter()
+                    .any(|kw| name_lower.contains(kw))
+            {
+                return GuardianDecision::allowed_with_pacing(
+                    "pacing.medium_risk_click",
+                    format!(
+                        "Pacing click on `{}` — move mouse to cancel.",
+                        elem.name.trim()
+                    ),
+                    DEFAULT_CLICK_PACING_MS,
                 );
             }
         }

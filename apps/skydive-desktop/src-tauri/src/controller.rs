@@ -46,6 +46,16 @@ pub enum DesktopUiEvent {
         /// Human-readable policy explanation.
         explanation: String,
     },
+    /// Displays a lightweight near-cursor `ClickPacing` countdown ring before committing a
+    /// medium-risk click (physical pointer movement or `Esc` cancels immediately).
+    ClickPacing {
+        /// Target normalized point.
+        point: Point,
+        /// Concise target control label.
+        label: String,
+        /// Countdown duration in milliseconds.
+        duration_ms: u32,
+    },
     /// Reflects a human-priority pause or double-`Esc` hard stop in the HUD.
     HumanYield {
         /// `true` if hard-aborted via double-`Esc`; `false` if paused.

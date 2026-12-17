@@ -172,10 +172,10 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
   - [x] On macOS (`crates/skydive-platform/src/macos_accessibility.rs`), set `AXManualAccessibility` / `AXEnhancedUserInterface` on target Electron/Chromium apps (`VS Code`, `Chrome`, `Slack`, etc.) prior to `inspect` so lazy AX trees are exposed.
   - [x] Implement shared cross-platform 9-pass AX/UIA compaction pipeline (`crates/skydive-proto/src/ax_compactor.rs`: prune invisible/offscreen, flatten redundant layout containers, normalize roles, associate labels with controls, compact links to Markdown, deduplicate, deterministic order).
   - [x] Compute incremental AX/UIA diffs (`AxDiffTracker` wired into `SessionActor`) against the previous turn snapshot to cut prompt token overhead while keeping KV-cache stability.
-- [ ] **10.3 Real-Desktop OS Input Guards & Lightweight `ClickPacing`**
-  - [ ] Add macOS system-level `IsSecureEventInputEnabled()` check (`SecureInputFocus`) alongside existing `AXSecureTextField` / UIA `IsPassword` / `ES_PASSWORD` checks.
-  - [ ] Add macOS `PeriodSubstitutionGuard` (guard against double-space-to-period and smart-quote substitution during synthetic text entry) and verify Windows IME/auto-correction edge cases.
-  - [ ] Implement lightweight **`ClickPacing`** near-cursor countdown ring/pill for medium-risk actions (cancels immediately on physical pointer motion or `Esc`), complementing full `GuardianCard` approval cards.
+- [x] **10.3 Real-Desktop OS Input Guards & Lightweight `ClickPacing`**
+  - [x] Add macOS system-level `IsSecureEventInputEnabled()` check (`SecureInputFocus`) alongside existing `AXSecureTextField` / UIA `IsPassword` / `ES_PASSWORD` checks (`crates/skydive-platform/src/input_guards.rs`, `traits.rs`, `executor.rs`).
+  - [x] Add macOS RAII `PeriodSubstitutionGuard` (suspends/restores `NSAutomaticPeriod/Quote/DashSubstitutionEnabled` during synthetic text entry) and verify Windows IME/auto-correction preservation (`crates/skydive-platform/src/input_guards.rs`, `macos.rs`).
+  - [x] Implement lightweight **`ClickPacing`** near-cursor countdown ring/pill for medium-risk actions (cancels immediately on physical pointer motion or `Esc`), complementing full `GuardianCard` approval cards (`crates/skydive-guardian/src/policy.rs`, `crates/skydive-platform/src/executor.rs`, `apps/skydive-desktop/src/overlay.js`).
 - [ ] **10.4 12-Stage End-to-End Latency Telemetry (`AVASTiming`-style) & `ws:/responses` Pre-Warming**
   - [ ] Extend `ServerEvent::TelemetryFrame` and JSONL traces with fine-grained stage spans anchored to `capture_ntp_ms` (`capture` -> `encode` -> `queue` -> `transport` -> `first_token` -> `between_tokens` -> `line_ready` -> `wait_to_inject` -> `exec` -> `settle`).
   - [ ] Add eager `ws:/responses` connection pre-warming and idle WebSocket keepalive (`Ping`/health probe) with fast zero-command fallback on server-side expiration.

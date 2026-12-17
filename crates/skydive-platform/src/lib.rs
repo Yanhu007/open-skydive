@@ -6,6 +6,7 @@ pub mod capture;
 pub mod capture_ring;
 pub mod coordinates;
 pub mod executor;
+pub mod input_guards;
 #[cfg(target_os = "macos")]
 pub mod macos;
 #[cfg(target_os = "macos")]
@@ -44,7 +45,12 @@ pub use coordinates::{
     magnetic_snap_logical,
 };
 pub use executor::{
-    ClientExecutor, CommandObserver, ExecutorConfig, ExecutorOutcome, ExecutorStatus,
+    ClickPacingObserver, ClientExecutor, CommandObserver, ExecutorConfig, ExecutorOutcome,
+    ExecutorStatus,
+};
+pub use input_guards::{
+    DEFAULT_CLICK_PACING_MS, PeriodSubstitutionGuard, is_click_pacing_target,
+    is_os_secure_input_enabled, needs_period_substitution_guard,
 };
 pub use magic_tag::{
     BASE_MAGIC_TAG, DOUBLE_ESC_WINDOW, RawInputEvent, SyntheticEventTag, YieldAction, YieldDetector,
@@ -602,5 +608,227 @@ mod tests {
         let outcome = exec_task.await.unwrap();
         assert_eq!(outcome.status, ExecutorStatus::Completed);
         assert_eq!(*clicks.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn click_pacing_cancels_on_human_interrupt_and_secure_input_blocks_text() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use skydive_proto::{
+            ClientEvent, CommandBody, CommandUpdate, CommandUpdateOp, ExecutionMode, MouseButton,
+            ServerEvent,
+        };
+        use skydive_transport::in_memory_pair;
+
+        struct MockA11y {
+            secure_pw: bool,
+        }
+        impl AccessibilityProvider for MockA11y {
+            fn element_at_point(
+                &self,
+                _x: f32,
+                _y: f32,
+            ) -> Result<Option<InteractiveNode>, PlatformError> {
+                Ok(Some(InteractiveNode {
+                    role: "Button".to_owned(),
+                    name: "Sign Out".to_owned(),
+                    bounds: RectPx {
+                        x: 450,
+                        y: 450,
+                        width: 100,
+                        height: 30,
+                    },
+                    enabled: true,
+                    is_password: false,
+                }))
+            }
+            fn inspect_frontmost(&self) -> Result<AccessibilitySnapshot, PlatformError> {
+                Ok(AccessibilitySnapshot::default())
+            }
+            fn is_focused_password(&self) -> bool {
+                self.secure_pw
+            }
+        }
+
+        struct MockInj {
+            clicks: Arc<Mutex<usize>>,
+            texts: Arc<Mutex<usize>>,
+        }
+        impl InputInjector for MockInj {
+            fn event_tag(&self) -> SyntheticEventTag {
+                SyntheticEventTag::from_nonce(2)
+            }
+            fn move_cursor(&self, _x: f32, _y: f32) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn click(
+                &self,
+                _button: MouseButton,
+                _at: Option<(f32, f32)>,
+            ) -> Result<(), PlatformError> {
+                *self.clicks.lock().unwrap() += 1;
+                Ok(())
+            }
+            fn scroll(&self, _dy: i32, _dx: i32) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn inject_unicode_text(&self, _text: &str) -> Result<(), PlatformError> {
+                *self.texts.lock().unwrap() += 1;
+                Ok(())
+            }
+            fn press_key(&self, _key: &str) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn hotkey(&self, _keys: &[String]) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn release_all(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
+        }
+
+        let clicks = Arc::new(Mutex::new(0usize));
+        let texts = Arc::new(Mutex::new(0usize));
+        let human_flag = Arc::new(AtomicBool::new(false));
+        let pacing_seen = Arc::new(AtomicBool::new(false));
+
+        let mapper = CoordinateMapper::new(vec![DisplayInfo {
+            id: 0,
+            origin_x: 0,
+            origin_y: 0,
+            logical_width: 1000,
+            logical_height: 1000,
+            scale_factor: 1.0,
+            is_primary: true,
+        }]);
+        let (mut client, mut server) = in_memory_pair(16);
+
+        let flag_for_obs = Arc::clone(&human_flag);
+        let seen_for_obs = Arc::clone(&pacing_seen);
+        let flag_for_exec = Arc::clone(&human_flag);
+        let clicks_for_exec = Arc::clone(&clicks);
+        let texts_for_exec = Arc::clone(&texts);
+
+        let exec_task = tokio::spawn(async move {
+            let cfg = ExecutorConfig {
+                click_pacing_enabled: true,
+                click_pacing_ms: 150,
+                ..ExecutorConfig::default()
+            };
+            let mut exec = ClientExecutor::new(
+                cfg,
+                mapper,
+                Arc::new(MockInj {
+                    clicks: clicks_for_exec,
+                    texts: texts_for_exec,
+                }),
+                Some(Arc::new(MockA11y { secure_pw: true })),
+                None,
+            )
+            .with_human_interrupt_flag(flag_for_exec)
+            .with_click_pacing_observer(Arc::new(move |_pt, _label, _ms| {
+                seen_for_obs.store(true, Ordering::Release);
+                // Simulate user moving mouse during countdown -> must abort before click!
+                flag_for_obs.store(true, Ordering::Release);
+            }));
+            exec.run_goal(&mut client, "Test guards", ExecutionMode::Act, 5)
+                .await
+        });
+
+        assert!(matches!(
+            server.recv_event().await,
+            Some(ClientEvent::InputTextAppend { .. })
+        ));
+
+        // 1. Send text while secure password input is active -> must fail without calling inject_unicode_text.
+        server
+            .send_event(ServerEvent::ComputerCommands {
+                batch_seq: 1,
+                updates: vec![CommandUpdate {
+                    op: CommandUpdateOp::Ready,
+                    id: "c-text".to_owned(),
+                    input_video_capture_ntp_ms: 1,
+                    frame_generation: 1,
+                    command: Some(CommandBody::Text {
+                        content: "secret".to_owned(),
+                    }),
+                }],
+            })
+            .await
+            .unwrap();
+        server
+            .send_event(ServerEvent::TelemetryFrame {
+                frame_id: 1,
+                capture_to_first_action_ms: 1,
+                ttft_ms: 1,
+                cached_input_tokens: 0,
+                input_tokens: 1,
+                output_tokens: 1,
+            })
+            .await
+            .unwrap();
+        let res1 = server.recv_event().await;
+        assert!(matches!(
+            res1,
+            Some(ClientEvent::ComputerCommandResults { ref results, .. }) if !results[0].ok
+        ));
+        assert_eq!(*texts.lock().unwrap(), 0);
+
+        // 2. Send medium-risk click on "Sign Out" -> ClickPacing triggers & cancels on human interrupt!
+        server
+            .send_event(ServerEvent::ComputerCommands {
+                batch_seq: 2,
+                updates: vec![CommandUpdate {
+                    op: CommandUpdateOp::Ready,
+                    id: "c-click".to_owned(),
+                    input_video_capture_ntp_ms: 2,
+                    frame_generation: 1,
+                    command: Some(CommandBody::Click {
+                        button: MouseButton::Left,
+                        point: Some(Point::new(500.0, 465.0)),
+                    }),
+                }],
+            })
+            .await
+            .unwrap();
+        server
+            .send_event(ServerEvent::TelemetryFrame {
+                frame_id: 2,
+                capture_to_first_action_ms: 1,
+                ttft_ms: 1,
+                cached_input_tokens: 0,
+                input_tokens: 1,
+                output_tokens: 1,
+            })
+            .await
+            .unwrap();
+        let res2 = server.recv_event().await;
+        assert!(matches!(
+            res2,
+            Some(ClientEvent::ComputerCommandResults { ref results, .. }) if !results[0].ok
+        ));
+        assert!(pacing_seen.load(Ordering::Acquire));
+        assert_eq!(*clicks.lock().unwrap(), 0);
+
+        // End cleanly
+        server
+            .send_event(ServerEvent::ComputerCommands {
+                batch_seq: 3,
+                updates: vec![CommandUpdate {
+                    op: CommandUpdateOp::Ready,
+                    id: "c-done".to_owned(),
+                    input_video_capture_ntp_ms: 3,
+                    frame_generation: 1,
+                    command: Some(CommandBody::Done {
+                        summary: "Verified".to_owned(),
+                    }),
+                }],
+            })
+            .await
+            .unwrap();
+        let outcome = exec_task.await.unwrap();
+        assert_eq!(outcome.status, ExecutorStatus::Completed);
     }
 }

@@ -92,6 +92,12 @@ pub trait AccessibilityProvider: Send + Sync {
             .and_then(|s| s.focused_element)
             .is_some_and(|el| el.is_password)
     }
+
+    /// Returns `true` when either OS-wide Secure Input (`IsSecureEventInputEnabled()` on macOS)
+    /// or a focused password input (`AXSecureTextField` / UIA `IsPassword` / `ES_PASSWORD`) is active.
+    fn is_secure_input_active(&self) -> bool {
+        crate::input_guards::is_os_secure_input_enabled() || self.is_focused_password()
+    }
 }
 
 /// Abstraction over live multi-monitor display topology discovery.

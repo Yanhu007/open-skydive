@@ -458,6 +458,12 @@ impl InputInjector for MacOsInputInjector {
         if text.is_empty() {
             return Ok(());
         }
+        if crate::input_guards::is_os_secure_input_enabled() {
+            return Err(PlatformError::InputInjection(
+                "blocked text injection while macOS Secure Input is active".to_owned(),
+            ));
+        }
+        let _period_guard = crate::input_guards::PeriodSubstitutionGuard::enter_for_text(text);
         let src = create_event_source();
         let mut buf = String::new();
 

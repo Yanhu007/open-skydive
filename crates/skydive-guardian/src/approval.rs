@@ -89,6 +89,7 @@ impl GuardianEngine {
                     explanation: format!(
                         "First-time automated control of `{app}` requires approval."
                     ),
+                    click_pacing_ms: None,
                 };
             }
         }

@@ -5,6 +5,7 @@
   const state = {
     cursor: { x: 500, y: 500, vx: 0, vy: 0, targetX: 500, targetY: 500, visible: true, speed: "balanced" },
     annotations: [],
+    clickPacing: null,
     nextAnnotationId: 1,
     activeCheckId: null,
   };
@@ -108,6 +109,36 @@
       drawAnnotation(item, now);
     }
 
+    if (state.clickPacing) {
+      const elapsed = now - state.clickPacing.startedAt;
+      const frac = Math.min(1, Math.max(0, elapsed / state.clickPacing.durationMs));
+      if (frac >= 1) {
+        state.clickPacing = null;
+      } else {
+        const cx = toPxX(state.clickPacing.x);
+        const cy = toPxY(state.clickPacing.y);
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(cx, cy, 22, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * (1 - frac));
+        ctx.strokeStyle = "#F59E0B";
+        ctx.lineWidth = 3.5;
+        ctx.shadowColor = "#F59E0B";
+        ctx.shadowBlur = 12;
+        ctx.stroke();
+        const badgeText = `${state.clickPacing.label || "Confirm"} · move to cancel`;
+        ctx.font = "600 12px -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif";
+        const tw = ctx.measureText(badgeText).width;
+        ctx.fillStyle = "rgba(15, 23, 42, 0.92)";
+        ctx.fillRect(cx + 26, cy - 13, tw + 16, 26);
+        ctx.strokeStyle = "#F59E0B";
+        ctx.lineWidth = 1.25;
+        ctx.strokeRect(cx + 26, cy - 13, tw + 16, 26);
+        ctx.fillStyle = "#FEF3C7";
+        ctx.fillText(badgeText, cx + 34, cy + 4);
+        ctx.restore();
+      }
+    }
+
     if (state.cursor.visible) {
       // Critically damped spring physics for 60/120fps virtual cursor glide.
       const stiffness =
@@ -187,8 +218,18 @@
       guardianCard.style.top = `${Math.min(window.innerHeight - 140, Math.max(64, toPxY(y ?? 300)))}px`;
       guardianCard.classList.remove("hidden");
     },
+    showClickPacing(x, y, label, durationMs) {
+      state.clickPacing = {
+        x,
+        y,
+        label: label || "",
+        durationMs: Math.max(150, durationMs || 800),
+        startedAt: performance.now(),
+      };
+    },
     clear() {
       state.annotations.length = 0;
+      state.clickPacing = null;
       state.activeCheckId = null;
       guardianCard.classList.add("hidden");
     },
@@ -206,6 +247,8 @@
         window.__SKYDIVE_OVERLAY__.clear();
       } else if (ev.kind === "guardian_prompt") {
         window.__SKYDIVE_OVERLAY__.showGuardianCard(ev.check_id, ev.explanation);
+      } else if (ev.kind === "click_pacing" && ev.point) {
+        window.__SKYDIVE_OVERLAY__.showClickPacing(ev.point.x, ev.point.y, ev.label, ev.duration_ms);
       }
     });
   }

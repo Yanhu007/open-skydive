@@ -151,4 +151,33 @@ mod tests {
         assert_eq!(d2.outcome, SafetyOutcome::Allowed);
         assert!(chk2.is_none());
     }
+
+    #[test]
+    fn medium_risk_click_advises_click_pacing_without_blocking() {
+        let policy = Tier1Policy::new();
+        let ctx = ActionContext {
+            target_app: Some("Settings".to_owned()),
+            target_element: Some(InteractiveNode {
+                role: "Button".to_owned(),
+                name: "Reset to Defaults".to_owned(),
+                bounds: RectPx {
+                    x: 200,
+                    y: 300,
+                    width: 120,
+                    height: 32,
+                },
+                enabled: true,
+                is_password: false,
+            }),
+            ..ActionContext::default()
+        };
+        let click = CommandBody::Click {
+            button: MouseButton::Left,
+            point: Some(Point::new(250.0, 315.0)),
+        };
+        let decision = policy.evaluate(&click, &ctx);
+        assert_eq!(decision.outcome, SafetyOutcome::Allowed);
+        assert_eq!(decision.rule_id, "pacing.medium_risk_click");
+        assert!(decision.click_pacing_ms.is_some_and(|ms| ms >= 500));
+    }
 }

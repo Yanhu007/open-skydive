@@ -30,6 +30,7 @@ impl Tier2SafetyClassifier for HeuristicTier2Classifier {
                     outcome: SafetyOutcome::Blocked,
                     rule_id: "tier2.remote_script_exec",
                     explanation: "Piping remote script directly into shell is blocked.".to_owned(),
+                    click_pacing_ms: None,
                 }
             }
             CommandBody::Click { .. }
@@ -44,6 +45,7 @@ impl Tier2SafetyClassifier for HeuristicTier2Classifier {
                     rule_id: "tier2.checkout_interaction",
                     explanation: "Interaction inside a checkout window requires confirmation."
                         .to_owned(),
+                    click_pacing_ms: None,
                 }
             }
             _ => GuardianDecision {
@@ -51,6 +53,7 @@ impl Tier2SafetyClassifier for HeuristicTier2Classifier {
                 outcome: SafetyOutcome::Allowed,
                 rule_id: "tier2.allow",
                 explanation: String::new(),
+                click_pacing_ms: None,
             },
         };
         Box::pin(async move { decision })

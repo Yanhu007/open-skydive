@@ -83,6 +83,10 @@ pub struct ExecutorConfig {
     /// When `true` and multiple displays exist, compose secondary displays as a compact right-hand
     /// thumbnail strip alongside the full-resolution active display (`MultiDisplayComposition`).
     pub multi_display_composition: bool,
+    /// Enables lightweight pre-click `ClickPacing` countdown on medium-risk UI controls.
+    pub click_pacing_enabled: bool,
+    /// Countdown duration in milliseconds for `ClickPacing` before committing a medium-risk click.
+    pub click_pacing_ms: u32,
 }
 
 impl Default for ExecutorConfig {
@@ -97,6 +101,8 @@ impl Default for ExecutorConfig {
             expected_app: None,
             max_frame_width: 1280,
             multi_display_composition: true,
+            click_pacing_enabled: true,
+            click_pacing_ms: crate::input_guards::DEFAULT_CLICK_PACING_MS,
         }
     }
 }
@@ -104,6 +110,9 @@ impl Default for ExecutorConfig {
 /// Callback invoked right before each command executes (used by desktop overlays to animate
 /// the virtual cursor and annotations in real time).
 pub type CommandObserver = Arc<dyn Fn(&CommandBody) + Send + Sync>;
+
+/// Callback invoked when lightweight `ClickPacing` begins a pre-click countdown near a target.
+pub type ClickPacingObserver = Arc<dyn Fn(Point, &str, u32) + Send + Sync>;
 
 /// Multi-step client execution engine for `open-skydive`.
 pub struct ClientExecutor {
@@ -121,6 +130,7 @@ pub struct ClientExecutor {
     trace_logger: Option<Arc<SessionTraceLogger>>,
     last_opened_uri: Option<String>,
     command_observer: Option<CommandObserver>,
+    click_pacing_observer: Option<ClickPacingObserver>,
 }
 
 impl std::fmt::Debug for ClientExecutor {
@@ -159,7 +169,15 @@ impl ClientExecutor {
             trace_logger: None,
             last_opened_uri: None,
             command_observer: None,
+            click_pacing_observer: None,
         }
+    }
+
+    /// Attaches a callback invoked whenever lightweight `ClickPacing` begins a pre-click countdown.
+    #[must_use]
+    pub fn with_click_pacing_observer(mut self, observer: ClickPacingObserver) -> Self {
+        self.click_pacing_observer = Some(observer);
+        self
     }
 
     /// Attaches an externally shared [`DisplayFrameFence`] (for example from [`crate::LiveCoordinateMapper::fence`]).
@@ -677,23 +695,59 @@ impl ClientExecutor {
                 };
 
                 let mut snapped_out = None;
+                let mut hit_node = None;
                 let final_logical = if let Some((gx, gy)) = target_logical {
                     if let Some(a11y) = &self.accessibility
                         && let Ok(Some(node)) = a11y.element_at_point(gx, gy)
-                        && let Some((sx, sy)) =
-                            magnetic_snap_logical(gx, gy, &node, self.config.snap_radius_px)
                     {
-                        snapped_out =
-                            self.mapper
-                                .from_global_logical(self.config.display_id, sx, sy);
-                        self.last_cursor_logical = (sx, sy);
-                        Some((sx, sy))
+                        let snapped =
+                            magnetic_snap_logical(gx, gy, &node, self.config.snap_radius_px);
+                        hit_node = Some(node);
+                        if let Some((sx, sy)) = snapped {
+                            snapped_out =
+                                self.mapper
+                                    .from_global_logical(self.config.display_id, sx, sy);
+                            self.last_cursor_logical = (sx, sy);
+                            Some((sx, sy))
+                        } else {
+                            Some((gx, gy))
+                        }
                     } else {
                         Some((gx, gy))
                     }
                 } else {
                     None
                 };
+
+                if self.config.click_pacing_enabled
+                    && self.config.click_pacing_ms > 0
+                    && let Some(node) = &hit_node
+                    && crate::input_guards::is_click_pacing_target(&node.name)
+                {
+                    let norm_pt = point.unwrap_or_else(|| {
+                        self.mapper
+                            .from_global_logical(
+                                self.config.display_id,
+                                self.last_cursor_logical.0,
+                                self.last_cursor_logical.1,
+                            )
+                            .unwrap_or(Point::new(500.0, 500.0))
+                    });
+                    if let Some(obs) = &self.click_pacing_observer {
+                        obs(norm_pt, &node.name, self.config.click_pacing_ms);
+                    }
+                    let deadline = Instant::now()
+                        + Duration::from_millis(u64::from(self.config.click_pacing_ms));
+                    while Instant::now() < deadline {
+                        if self.human_interrupted.load(Ordering::Acquire) {
+                            return Err(PlatformError::InputInjection(format!(
+                                "click pacing on `{}` cancelled by physical human input",
+                                node.name
+                            )));
+                        }
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                }
 
                 self.injector.click(*button, final_logical)?;
                 Ok(snapped_out)
@@ -726,6 +780,14 @@ impl ClientExecutor {
                 Ok(None)
             }
             CommandBody::Text { content } => {
+                if self.is_secure_input_active() {
+                    return Err(PlatformError::InputInjection(
+                        "blocked text injection: OS secure input or password field is active"
+                            .to_owned(),
+                    ));
+                }
+                let _period_guard =
+                    crate::input_guards::PeriodSubstitutionGuard::enter_for_text(content);
                 self.injector.inject_unicode_text(content)?;
                 Ok(None)
             }
@@ -1124,6 +1186,14 @@ impl ClientExecutor {
         self.accessibility
             .as_ref()
             .is_some_and(|a11y| a11y.is_focused_password())
+    }
+
+    fn is_secure_input_active(&self) -> bool {
+        crate::input_guards::is_os_secure_input_enabled()
+            || self
+                .accessibility
+                .as_ref()
+                .is_some_and(|a11y| a11y.is_secure_input_active())
     }
 
     #[allow(clippy::too_many_arguments)]
