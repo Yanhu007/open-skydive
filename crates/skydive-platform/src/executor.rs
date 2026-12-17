@@ -1200,9 +1200,9 @@ impl ClientExecutor {
                 "no accessibility provider for verify_uia".to_owned(),
             ));
         };
-        for attempt in 0..3 {
+        for attempt in 0..5 {
             if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(70)).await;
+                tokio::time::sleep(Duration::from_millis(80)).await;
             }
             if let Ok(snap) = a11y.inspect_frontmost() {
                 if let Some(focused) = &snap.focused_element {

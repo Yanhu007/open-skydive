@@ -11,11 +11,12 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
-    IUIAutomationValuePattern, TreeScope_Descendants, UIA_ButtonControlTypeId,
-    UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_EditControlTypeId,
-    UIA_HyperlinkControlTypeId, UIA_InvokePatternId, UIA_ListItemControlTypeId,
-    UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_TabItemControlTypeId,
-    UIA_TextControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
+    IUIAutomationTextPattern, IUIAutomationValuePattern, TreeScope_Descendants,
+    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
+    UIA_EditControlTypeId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
+    UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TextPatternId, UIA_TreeItemControlTypeId,
+    UIA_ValuePatternId,
 };
 use windows::core::BSTR;
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
@@ -195,23 +196,32 @@ fn uia_inspect_window(fg: HWND) -> (Option<InteractiveNode>, Vec<InteractiveNode
     };
     // SAFETY: Read-only UIA COM queries on the foreground HWND.
     unsafe {
-        let focused = uia
-            .GetFocusedElement()
-            .ok()
-            .and_then(|el| uia_elem_to_node(&el));
+        let focused_el = uia.GetFocusedElement().ok();
+        let focused = focused_el.as_ref().and_then(uia_elem_to_node);
 
-        let Ok(root) = uia.ElementFromHandle(WinHwnd(fg)) else {
-            return (focused, Vec::new());
-        };
-        let Ok(true_cond) = uia.CreateTrueCondition() else {
-            return (focused, Vec::new());
-        };
-        let Ok(arr) = root.FindAll(TreeScope_Descendants, &true_cond) else {
-            return (focused, Vec::new());
-        };
-        let len = arr.Length().unwrap_or(0).clamp(0, 512);
         let mut nodes = Vec::new();
         let mut seen_texts = std::collections::HashSet::new();
+
+        // Extract live document/terminal buffer text via `IUIAutomationTextPattern` /
+        // `IUIAutomationValuePattern` on the focused non-password control (covers WindowsTerminal,
+        // Notepad/RichEdit, code editors, and document panes whose buffer is not exposed as child `Text` nodes).
+        if let Some(el) = &focused_el
+            && let Some(text_node) = extract_element_document_text_node(el)
+            && seen_texts.insert(text_node.name.clone())
+        {
+            nodes.push(text_node);
+        }
+
+        let Ok(root) = uia.ElementFromHandle(WinHwnd(fg)) else {
+            return (focused, nodes);
+        };
+        let Ok(true_cond) = uia.CreateTrueCondition() else {
+            return (focused, nodes);
+        };
+        let Ok(arr) = root.FindAll(TreeScope_Descendants, &true_cond) else {
+            return (focused, nodes);
+        };
+        let len = arr.Length().unwrap_or(0).clamp(0, 512);
         for i in 0..len {
             if nodes.len() >= MAX_INSPECT_NODES {
                 break;
@@ -228,6 +238,67 @@ fn uia_inspect_window(fg: HWND) -> (Option<InteractiveNode>, Vec<InteractiveNode
         }
         (focused, nodes)
     }
+}
+
+/// Extracts up to the trailing `2048` characters from a non-password control exposing
+/// `IUIAutomationTextPattern` (e.g., Windows Terminal, `RichEdit`, Word, browsers) or
+/// `IUIAutomationValuePattern` (e.g., Notepad, single/multi-line edits).
+fn extract_element_document_text_node(el: &IUIAutomationElement) -> Option<InteractiveNode> {
+    const MAX_TAIL_CHARS: usize = 2048;
+
+    // SAFETY: Read-only UIA COM property and pattern queries with explicit password guard.
+    unsafe {
+        if el
+            .CurrentIsPassword()
+            .is_ok_and(windows::core::BOOL::as_bool)
+        {
+            return None;
+        }
+        let raw_text = if let Ok(text_pat) =
+            el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            && let Ok(range) = text_pat.DocumentRange()
+            && let Ok(bstr) = range.GetText(-1)
+        {
+            bstr.to_string()
+        } else if let Ok(val_pat) =
+            el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            && let Ok(bstr) = val_pat.CurrentValue()
+        {
+            bstr.to_string()
+        } else {
+            return None;
+        };
+
+        let trimmed = raw_text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let tail = take_trailing_chars(trimmed, MAX_TAIL_CHARS);
+        let rect = el.CurrentBoundingRectangle().unwrap_or_default();
+        let width = u32::try_from(rect.right.saturating_sub(rect.left)).unwrap_or(0);
+        let height = u32::try_from(rect.bottom.saturating_sub(rect.top)).unwrap_or(0);
+
+        Some(InteractiveNode {
+            role: "Text".to_owned(),
+            name: tail,
+            bounds: RectPx {
+                x: rect.left,
+                y: rect.top,
+                width: width.max(1),
+                height: height.max(1),
+            },
+            enabled: true,
+            is_password: false,
+        })
+    }
+}
+
+fn take_trailing_chars(s: &str, max_chars: usize) -> String {
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s.to_owned();
+    }
+    s.chars().skip(total - max_chars).collect()
 }
 
 fn uia_elem_to_node(el: &IUIAutomationElement) -> Option<InteractiveNode> {
@@ -407,5 +478,19 @@ fn query_process_exe_name(hwnd: HWND) -> Option<String> {
         let exe = full.rsplit('\\').next().unwrap_or(&full);
         let stem = exe.strip_suffix(".exe").unwrap_or(exe);
         Some(stem.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn take_trailing_chars_preserves_unicode_and_caps_tail_length() {
+        assert_eq!(take_trailing_chars("short", 10), "short");
+        assert_eq!(
+            take_trailing_chars("历史输出\n你好Skydive2026", 13),
+            "你好Skydive2026"
+        );
     }
 }
