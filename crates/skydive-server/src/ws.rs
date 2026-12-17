@@ -57,6 +57,7 @@ async fn handle_skylink_socket(socket: WebSocket, state: AppState) {
         server_mode: ServerMode::Remote,
         model: DEFAULT_COPILOT_MODEL.to_owned(),
         capabilities: SessionCapabilities::default(),
+        enable_instant_router: false,
     };
 
     let (mut client_tx_rx, server_transport) = in_memory_pair(DEFAULT_CONTROL_CAPACITY);
