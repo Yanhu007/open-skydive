@@ -233,16 +233,6 @@ fn main() {
             }
             #[cfg(target_os = "windows")]
             {
-                if let Some(hud) = app.get_webview_window("hud") {
-                    if let Ok(Some(mon)) = hud.primary_monitor() {
-                        let sw = i32::try_from(mon.size().width).unwrap_or(1920);
-                        let x = ((sw - 620) / 2).max(16);
-                        let _ = hud.set_position(PhysicalPosition::new(x, 14));
-                    }
-                    if let Ok(hwnd) = hud.hwnd() {
-                        let _ = skydive_desktop::configure_hud_window(hwnd.0 as isize);
-                    }
-                }
                 if let Some(overlay) = app.get_webview_window("overlay") {
                     if let Ok(Some(mon)) = overlay.primary_monitor() {
                         let _ = overlay.set_position(PhysicalPosition::new(0, 0));
@@ -250,8 +240,32 @@ fn main() {
                             .set_size(PhysicalSize::new(mon.size().width, mon.size().height));
                     }
                     let _ = overlay.set_ignore_cursor_events(true);
+                    if !opts.overlay_daemon {
+                        // Must call Tauri `show()` so WebView2's `ICoreWebView2Controller::put_IsVisible(true)` fires.
+                        let _ = overlay.show();
+                    }
                     if let Ok(hwnd) = overlay.hwnd() {
                         let _ = skydive_desktop::configure_overlay_window(hwnd.0 as isize);
+                    }
+                }
+                if let Some(hud) = app.get_webview_window("hud") {
+                    if let Ok(Some(mon)) = hud.primary_monitor() {
+                        let scale = mon.scale_factor().max(1.0);
+                        let sw = f64::from(mon.size().width);
+                        #[allow(clippy::cast_possible_truncation)]
+                        let hud_w = (620.0 * scale).round() as i32;
+                        #[allow(clippy::cast_possible_truncation)]
+                        let x = ((sw as i32 - hud_w) / 2).max(16);
+                        #[allow(clippy::cast_possible_truncation)]
+                        let y = (14.0 * scale).round() as i32;
+                        let _ = hud.set_position(PhysicalPosition::new(x, y));
+                    }
+                    if !opts.overlay_daemon {
+                        // Must call Tauri `show()` so WebView2 actually renders the HUD pill.
+                        let _ = hud.show();
+                    }
+                    if let Ok(hwnd) = hud.hwnd() {
+                        let _ = skydive_desktop::configure_hud_window(hwnd.0 as isize);
                     }
                 }
                 skydive_platform::windows::restore_foreground_hwnd(prior_foreground_hwnd);
