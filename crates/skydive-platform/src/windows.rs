@@ -68,12 +68,59 @@ pub fn exclude_hwnd_from_capture(hwnd: isize) -> Result<(), PlatformError> {
     Ok(())
 }
 
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: HWND,
+        dw_attribute: u32,
+        pv_attribute: *const std::ffi::c_void,
+        cb_attribute: u32,
+    ) -> i32;
+}
+
+/// Strips non-client border/caption bits and disables Windows 11 DWM border & corner rounding
+/// so transparent HUD/overlay windows never render a faint rectangular frame around their bounds.
+#[allow(clippy::cast_possible_wrap)]
+fn strip_dwm_frame_and_border(raw_hwnd: HWND) {
+    const GWL_STYLE_IDX: i32 = -16;
+    const WS_CAPTION_MASK: isize = 0x00C4_0000; // WS_BORDER | WS_DLGFRAME | WS_THICKFRAME
+    const WS_EX_EDGE_MASK: isize = 0x0000_0300; // WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWCP_DONOTROUND: u32 = 1;
+    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+    // SAFETY: Caller supplies a valid top-level HWND owned by the current process.
+    unsafe {
+        let style = GetWindowLongPtrW(raw_hwnd, GWL_STYLE_IDX);
+        SetWindowLongPtrW(raw_hwnd, GWL_STYLE_IDX, style & !WS_CAPTION_MASK);
+        let ex_style = GetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE, ex_style & !WS_EX_EDGE_MASK);
+        let corner = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(
+            raw_hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            std::ptr::from_ref(&corner).cast(),
+            u32::try_from(size_of::<u32>()).unwrap_or(4),
+        );
+        let border = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            raw_hwnd,
+            DWMWA_BORDER_COLOR,
+            std::ptr::from_ref(&border).cast(),
+            u32::try_from(size_of::<u32>()).unwrap_or(4),
+        );
+    }
+}
+
 /// Applies non-activating topmost HUD styles (`WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`),
-/// excludes the HUD `HWND` from OS screen capture, and promotes it to topmost Z-order without stealing focus.
+/// removes Windows 11 DWM border/frame artifacts, excludes the HUD `HWND` from OS screen capture,
+/// and promotes it to topmost Z-order without stealing focus.
 #[allow(clippy::cast_possible_wrap)]
 pub fn apply_non_activating_hud_styles(hwnd: isize) -> Result<(), PlatformError> {
     let raw_hwnd = hwnd as HWND;
     let extra = (WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW) as isize;
+    strip_dwm_frame_and_border(raw_hwnd);
     // SAFETY: Caller supplies a valid top-level HWND owned by the current process.
     unsafe {
         let current = GetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE);
@@ -94,11 +141,13 @@ pub fn apply_non_activating_hud_styles(hwnd: isize) -> Result<(), PlatformError>
 
 /// Applies click-through full-screen overlay styles
 /// (`WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOPMOST`),
-/// excludes the overlay `HWND` from OS screen capture, and promotes it to topmost Z-order without stealing focus.
+/// removes Windows 11 DWM border/frame artifacts, excludes the overlay `HWND` from OS screen capture,
+/// and promotes it to topmost Z-order without stealing focus.
 #[allow(clippy::cast_possible_wrap)]
 pub fn apply_click_through_overlay_styles(hwnd: isize) -> Result<(), PlatformError> {
     let raw_hwnd = hwnd as HWND;
     let extra = (WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOPMOST) as isize;
+    strip_dwm_frame_and_border(raw_hwnd);
     // SAFETY: Caller supplies a valid top-level HWND owned by the current process.
     unsafe {
         let current = GetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE);

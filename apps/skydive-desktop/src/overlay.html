@@ -18,44 +18,75 @@
       }
       .guardian-card {
         position: fixed;
-        min-width: 260px;
-        max-width: 340px;
-        padding: 12px 14px;
-        border-radius: 12px;
-        background: rgba(15, 23, 42, 0.94);
-        border: 1px solid rgba(250, 204, 21, 0.55);
+        min-width: 280px;
+        max-width: 356px;
+        padding: 14px 16px;
+        border-radius: 16px;
+        background: linear-gradient(180deg, rgba(20, 25, 38, 0.96), rgba(11, 15, 24, 0.98));
+        border: 1px solid rgba(251, 191, 36, 0.45);
         color: #f8fafc;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-        font-size: 12px;
-        box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+        font-family: "Segoe UI Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-size: 12.5px;
+        line-height: 1.45;
+        box-shadow:
+          inset 0 1px 0 rgba(255, 255, 255, 0.1),
+          0 18px 42px rgba(0, 0, 0, 0.55);
         pointer-events: auto;
       }
       .guardian-card.hidden {
         display: none;
       }
+      .guardian-title {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        font-size: 12px;
+        font-weight: 650;
+        color: #fcd34d;
+        margin-bottom: 6px;
+        letter-spacing: 0.01em;
+      }
       .guardian-actions {
         display: flex;
-        gap: 6px;
-        margin-top: 10px;
+        gap: 7px;
+        margin-top: 12px;
       }
       .guardian-actions button {
         flex: 1;
-        height: 28px;
-        border-radius: 8px;
-        border: 1px solid rgba(148, 163, 184, 0.3);
-        background: rgba(30, 41, 59, 0.95);
-        color: #f8fafc;
+        height: 30px;
+        border-radius: 999px;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        background: rgba(255, 255, 255, 0.06);
+        color: #e2e8f0;
         cursor: pointer;
-        font-size: 11px;
+        font-family: inherit;
+        font-size: 11.5px;
+        font-weight: 600;
+        transition: background 120ms ease, border-color 120ms ease;
+      }
+      .guardian-actions button:hover {
+        background: rgba(255, 255, 255, 0.13);
+      }
+      .guardian-actions button#guardian-approve-once {
+        background: #38bdf8;
+        border-color: transparent;
+        color: #081220;
+      }
+      .guardian-actions button#guardian-approve-once:hover {
+        filter: brightness(1.08);
       }
     </style>
   </head>
   <body>
     <canvas id="overlay-canvas"></canvas>
     <aside id="guardian-card" class="guardian-card hidden" role="dialog" aria-label="Guardian Approval">
+      <div class="guardian-title">
+        <span>●</span>
+        <span>Action Approval</span>
+      </div>
       <div id="guardian-reason"></div>
       <div class="guardian-actions">
-        <button id="guardian-approve-once" type="button">Approve Once</button>
+        <button id="guardian-approve-once" type="button">Approve</button>
         <button id="guardian-approve-session" type="button">Session</button>
         <button id="guardian-cancel" type="button">Cancel</button>
       </div>

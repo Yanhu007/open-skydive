@@ -7,29 +7,102 @@
     <link rel="stylesheet" href="./hud.css" />
   </head>
   <body>
-    <main class="hud-pill" data-tauri-drag-region>
-      <div class="status-dot" id="status-dot" title="Session active"></div>
-      <span class="status-label" id="status-label">Ready</span>
-      <input
-        id="steer-input"
-        class="steer-input"
-        type="text"
-        placeholder="Goal or mid-flight steer (Enter)..."
-        autocomplete="off"
-      />
-      <select id="speed-select" class="speed-select" aria-label="Cursor speed">
-        <option value="deliberate">Deliberate</option>
-        <option value="balanced" selected>Balanced</option>
-        <option value="fast">Fast</option>
-      </select>
-      <button id="pause-btn" class="hud-btn" type="button">Pause</button>
-      <button id="stop-btn" class="hud-btn hud-btn-danger" type="button">Stop</button>
-    </main>
-    <section id="device-auth-banner" class="auth-banner hidden" aria-live="polite">
-      <span>Sign in with GitHub:</span>
-      <code id="device-user-code">----</code>
-      <button id="open-auth-url-btn" class="hud-btn" type="button">Open Verification</button>
-    </section>
+    <div class="hud-shell">
+      <main class="hud-pill" id="hud-pill" data-tauri-drag-region>
+        <div class="hud-drag-zone" data-tauri-drag-region title="Drag HUD">
+          <span class="status-ring" id="status-dot" data-state="ready" title="Ready"></span>
+          <span class="brand-mark" data-tauri-drag-region>Skydive</span>
+          <span class="status-divider" aria-hidden="true"></span>
+          <span class="status-label" id="status-label" data-tauri-drag-region>Ready</span>
+        </div>
+
+        <div class="composer-wrap">
+          <input
+            id="steer-input"
+            class="steer-input"
+            type="text"
+            placeholder="Ask Skydive or steer mid-flight..."
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button
+            id="send-btn"
+            class="icon-btn send-btn"
+            type="button"
+            title="Send (Enter)"
+            aria-label="Send instruction"
+          >
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M3 8.5L13 8.5M13 8.5L8.75 4.25M13 8.5L8.75 12.75"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+        </div>
+
+        <div class="hud-controls">
+          <button
+            id="speed-btn"
+            class="chip-btn speed-btn"
+            type="button"
+            data-speed="balanced"
+            title="Cursor speed: Balanced (click to cycle)"
+            aria-label="Cycle cursor speed"
+          >
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M9.2 1.8L3.8 8.9H7.8L6.8 14.2L12.2 7.1H8.2L9.2 1.8Z"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span id="speed-label">1×</span>
+          </button>
+
+          <button
+            id="pause-btn"
+            class="icon-btn"
+            type="button"
+            title="Pause / Resume"
+            aria-label="Pause session"
+          >
+            <svg id="pause-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="4" y="3.2" width="2.8" height="9.6" rx="1" fill="currentColor" />
+              <rect x="9.2" y="3.2" width="2.8" height="9.6" rx="1" fill="currentColor" />
+            </svg>
+            <svg id="play-icon" class="hidden" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M5 3.4L12.6 8L5 12.6V3.4Z" fill="currentColor" />
+            </svg>
+          </button>
+
+          <button
+            id="stop-btn"
+            class="icon-btn icon-btn-danger"
+            type="button"
+            title="Stop (or double-Esc)"
+            aria-label="Stop session"
+          >
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="3.5" y="3.5" width="9" height="9" rx="2" fill="currentColor" />
+            </svg>
+          </button>
+        </div>
+      </main>
+
+      <section id="device-auth-banner" class="auth-banner hidden" aria-live="polite">
+        <span class="auth-label">GitHub Sign-In</span>
+        <button id="copy-code-btn" class="auth-code-btn" type="button" title="Copy code">
+          <code id="device-user-code">----</code>
+        </button>
+        <button id="open-auth-url-btn" class="auth-action-btn" type="button">Open Verification</button>
+      </section>
+    </div>
     <script src="./hud.js"></script>
   </body>
 </html>
