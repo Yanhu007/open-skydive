@@ -96,7 +96,9 @@ async fn handle_skylink_socket(socket: WebSocket, state: AppState) {
                                 }
                             }
                             FrameType::ScreenFrameWebP => {
-                                if let Ok(frame) = ScreenFramePayload::decode(env.payload) {
+                                if let Ok(frame) =
+                                    ScreenFramePayload::decode_with_flags(env.payload, env.flags)
+                                {
                                     client_tx_rx.push_screen_frame(frame);
                                 }
                             }

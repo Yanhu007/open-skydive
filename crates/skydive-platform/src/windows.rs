@@ -416,8 +416,8 @@ pub fn focus_window_by_title(query: &str) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW,
         GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-        HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow,
+        HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow,
         WS_EX_TOOLWINDOW,
     };
     use windows::core::BOOL;
@@ -427,6 +427,7 @@ pub fn focus_window_by_title(query: &str) -> bool {
         found: Option<HWND>,
     }
 
+    #[allow(clippy::cast_sign_loss)]
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let state = unsafe { &mut *(lparam.0 as *mut SearchState) };
         if unsafe { !IsWindowVisible(hwnd).as_bool() } {
@@ -486,8 +487,8 @@ pub fn focus_window_by_title(query: &str) -> bool {
         } else {
             GetWindowThreadProcessId(fg, None)
         };
-        let attached = fg_tid != 0 && fg_tid != cur_tid
-            && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let attached =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
         if GetForegroundWindow() != hwnd {
@@ -578,6 +579,7 @@ pub fn list_visible_window_titles(limit: usize) -> Vec<String> {
         limit: usize,
     }
 
+    #[allow(clippy::cast_sign_loss)]
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let state = unsafe { &mut *(lparam.0 as *mut CollectState) };
         if state.titles.len() >= state.limit {
@@ -591,10 +593,10 @@ pub fn list_visible_window_titles(limit: usize) -> Vec<String> {
             return BOOL(1);
         }
         let mut rect = RECT::default();
-        if unsafe { GetWindowRect(hwnd, &raw mut rect) }.is_ok() {
-            if (rect.right - rect.left) < 120 || (rect.bottom - rect.top) < 80 {
-                return BOOL(1);
-            }
+        if unsafe { GetWindowRect(hwnd, &raw mut rect) }.is_ok()
+            && ((rect.right - rect.left) < 120 || (rect.bottom - rect.top) < 80)
+        {
+            return BOOL(1);
         }
         let len = unsafe { GetWindowTextLengthW(hwnd) };
         if len <= 0 {
@@ -603,7 +605,9 @@ pub fn list_visible_window_titles(limit: usize) -> Vec<String> {
         let mut buf = vec![0u16; (len as usize) + 1];
         let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
         if copied > 0 {
-            let title = String::from_utf16_lossy(&buf[..copied as usize]).trim().to_owned();
+            let title = String::from_utf16_lossy(&buf[..copied as usize])
+                .trim()
+                .to_owned();
             if !title.is_empty() && !state.titles.contains(&title) {
                 state.titles.push(title.chars().take(48).collect());
             }

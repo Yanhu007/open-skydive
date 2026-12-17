@@ -1,24 +1,34 @@
 //! Zero-IO wire types: streaming single-line action DSL, `SkyLink v1` binary framing,
 //! control event schemas, and bidirectional Host RPC contracts.
 
+pub mod ax_compactor;
 pub mod dsl;
 pub mod events;
 pub mod frame;
 pub mod host_rpc;
 pub mod types;
 
+pub use ax_compactor::{
+    AxDiffTracker, AxTreeDiff, MAX_COMPACT_AX_NODES, compact_accessibility_nodes, format_ax_diff,
+    is_electron_or_chromium_app,
+};
+
 pub use dsl::{CommandBody, DslLineStream, DslParseError, format_dsl_line, parse_dsl_line};
 pub use events::{
     ApprovalScope, ClientEvent, CommandExecutionResult, CommandTiming, CommandUpdate,
-    CommandUpdateOp, InspectScope, InteractiveNode, NackReason, RectPx, SafetyOutcome, SafetyTier,
-    ServerEvent, SessionCapabilities,
+    CommandUpdateOp, InspectScope, InteractiveNode, MAX_MEMORY_ATTACHMENT_BYTES,
+    MemoryHistoryEntry, NackReason, RectPx, SafetyOutcome, SafetyTier, ServerEvent,
+    SessionCapabilities, StageTimings,
 };
 pub use frame::{
     AudioOpusPayload, CursorCropPayload, ENVELOPE_HEADER_LEN, Envelope, FrameCodecError,
     FrameFlags, FrameType, MAX_CONTROL_JSON_LEN, MAX_PAYLOAD_LEN, SKYLINK_MAGIC, SKYLINK_VERSION,
     ScreenFramePayload, SharedMemoryDescriptorPayload,
 };
-pub use host_rpc::{HostAuthLease, HostRpcNotification, HostRpcRequest, HostRpcResponse};
+pub use host_rpc::{
+    HostAuthLease, HostRpcNotification, HostRpcRequest, HostRpcResponse, HostSettingsSchema,
+    SettingControlDescriptor, SettingControlKind, UpgradeOutcome, default_host_settings_schema,
+};
 pub use types::{
     CoordMode, CursorSpeed, ExecutionMode, InkTool, MouseButton, Point, ReasoningEffort, Rect,
     ServerMode, is_valid_hex_color,

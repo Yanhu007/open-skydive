@@ -1,9 +1,14 @@
 //! Axum + Tokio orchestrator running as an embedded local sidecar or standalone remote server.
 
+pub mod memory_vfs;
 pub mod session;
 pub mod turn_runner;
 pub mod ws;
 
+pub use memory_vfs::{
+    AttachmentChunkAssembler, DEFAULT_ATTACHMENT_CHUNK_BYTES, EncryptedMemoryVfs, HistoryPage,
+    MEMORY_VFS_SCHEMA_VERSION, MemoryVfsError, PendingMutation, VfsSearchHit, normalize_vfs_path,
+};
 pub use session::{SessionActor, SessionConfig};
 pub use turn_runner::{CopilotTurnRunner, ScriptedTurnRunner, TurnFuture, TurnRunner};
 pub use ws::{AppState, build_router};
@@ -60,6 +65,7 @@ mod tests {
             width: 1440,
             height: 900,
             dirty_grid_256bit: [0; 32],
+            frame_generation: 0,
             webp_bytes: Bytes::from_static(b"RIFF\x00\x00\x00\x00WEBP"),
         });
         client

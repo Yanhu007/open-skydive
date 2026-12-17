@@ -214,6 +214,23 @@ fn main() {
             approve_safety_check,
         ])
         .setup(move |app| {
+            if !opts.overlay_daemon {
+                let app_for_hotkey = app.handle().clone();
+                if let Ok(guard) = skydive_platform::GlobalHotkeyGuard::register(
+                    skydive_platform::GlobalHotkeySpec::default(),
+                    move || {
+                        if let Some(hud) = app_for_hotkey.get_webview_window("hud") {
+                            if hud.is_visible().unwrap_or(false) {
+                                let _ = hud.hide();
+                            } else {
+                                let _ = hud.show();
+                            }
+                        }
+                    },
+                ) {
+                    app.manage(guard);
+                }
+            }
             #[cfg(target_os = "windows")]
             {
                 if let Some(hud) = app.get_webview_window("hud") {
@@ -409,6 +426,7 @@ fn main() {
                                             ok: Some(true),
                                             error: None,
                                             exec_ms: None,
+                                            stage_timings: None,
                                         });
                                     }
                                     let _ = overlay_app.emit(
@@ -443,6 +461,7 @@ fn main() {
                                             ok: Some(true),
                                             error: None,
                                             exec_ms: None,
+                                            stage_timings: None,
                                         });
                                     }
                                     let _ = overlay_app.emit(
@@ -597,6 +616,7 @@ enum OverlayDaemonPacket {
     End,
 }
 
+#[allow(clippy::too_many_lines, clippy::needless_pass_by_value)]
 fn run_overlay_udp_daemon(app: tauri::AppHandle, port: u16) {
     use skydive_proto::{CommandBody, CursorSpeed};
     let Ok(sock) = std::net::UdpSocket::bind(("127.0.0.1", port)) else {
@@ -604,7 +624,7 @@ fn run_overlay_udp_daemon(app: tauri::AppHandle, port: u16) {
     };
     // Poll every 1s so an abruptly terminated host cannot leave the HUD/cursor stuck on screen.
     let _ = sock.set_read_timeout(Some(Duration::from_secs(1)));
-    let mut buf = [0u8; 65_535];
+    let mut buf = vec![0u8; 65_535].into_boxed_slice();
     let mut visible = false;
     let mut last_packet_at = Instant::now();
     loop {
@@ -674,7 +694,9 @@ fn run_overlay_udp_daemon(app: tauri::AppHandle, port: u16) {
                         },
                     );
                 }
-                CommandBody::Click { point: Some(point), .. } => {
+                CommandBody::Click {
+                    point: Some(point), ..
+                } => {
                     let _ = app.emit(
                         UI_EVENT_NAME,
                         DesktopUiEvent::MoveCursor {
@@ -715,7 +737,9 @@ fn run_overlay_udp_daemon(app: tauri::AppHandle, port: u16) {
                 CommandBody::Label { title, at: None } => {
                     let _ = app.emit(
                         UI_EVENT_NAME,
-                        DesktopUiEvent::StatusLabel { title: title.clone() },
+                        DesktopUiEvent::StatusLabel {
+                            title: title.clone(),
+                        },
                     );
                 }
                 CommandBody::OpenApp { target } => {
@@ -768,10 +792,7 @@ fn run_overlay_udp_daemon(app: tauri::AppHandle, port: u16) {
                 | CommandBody::Platter { .. }
                 | CommandBody::Ink { .. }
                 | CommandBody::Label { at: Some(_), .. } => {
-                    let _ = app.emit(
-                        UI_EVENT_NAME,
-                        DesktopUiEvent::OverlayAnnotation { command },
-                    );
+                    let _ = app.emit(UI_EVENT_NAME, DesktopUiEvent::OverlayAnnotation { command });
                 }
                 _ => {}
             },

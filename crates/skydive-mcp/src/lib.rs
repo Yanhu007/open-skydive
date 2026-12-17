@@ -6,7 +6,9 @@ pub mod server;
 pub mod sidecar_backend;
 pub mod tools;
 
-pub use host_rpc_bridge::{HostRpcIpc, MIN_PIP_INTERVAL, PipFrameThrottler};
+pub use host_rpc_bridge::{
+    HostRpcIpc, HostSettingsStore, IdleUpgradeGate, MIN_PIP_INTERVAL, PipFrameThrottler,
+};
 pub use http::build_mcp_http_router;
 pub use server::{
     JsonRpcError, JsonRpcRequest, JsonRpcResponse, MAX_PIP_HEIGHT, MAX_PIP_WIDTH, McpBackend,
@@ -277,5 +279,37 @@ mod tests {
         assert_eq!(res["status"], "completed");
         assert_eq!(res["steps_executed"], 1);
         assert_eq!(*injector.moves.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn host_settings_store_and_idle_upgrade_gate_validate_and_defer_when_busy() {
+        let store = HostSettingsStore::new();
+        let schema = store.schema();
+        assert!(schema.controls.iter().any(|c| c.key == "cursor_speed"));
+        assert!(schema.controls.iter().any(|c| c.key == "click_pacing_ms"));
+
+        let mut ok_updates = serde_json::Map::new();
+        ok_updates.insert("cursor_speed".to_owned(), json!("fast"));
+        ok_updates.insert("click_pacing_ms".to_owned(), json!(1200.0));
+        let applied = store.apply_updates(&ok_updates).unwrap();
+        assert_eq!(applied.len(), 2);
+
+        let mut bad_updates = serde_json::Map::new();
+        bad_updates.insert("click_pacing_ms".to_owned(), json!(99_999.0));
+        assert!(store.apply_updates(&bad_updates).is_err());
+
+        let gate = IdleUpgradeGate::new();
+        assert!(gate.enter_task());
+        assert_eq!(
+            gate.try_begin_upgrade("0.2.0", "/tmp/staged"),
+            skydive_proto::UpgradeOutcome::DeferredBusy { active_tasks: 1 }
+        );
+        gate.leave_task();
+        assert_eq!(
+            gate.try_begin_upgrade("0.2.0", "/tmp/staged"),
+            skydive_proto::UpgradeOutcome::ReadyToSwap
+        );
+        // Once latched for atomic swap, new tasks cannot enter.
+        assert!(!gate.enter_task());
     }
 }

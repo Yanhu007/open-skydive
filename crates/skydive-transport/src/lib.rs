@@ -4,6 +4,7 @@
 pub mod channel;
 pub mod error;
 pub mod latest_slot;
+pub mod shm;
 pub mod stream_mux;
 pub mod ws_client;
 
@@ -12,6 +13,7 @@ pub use channel::{
 };
 pub use error::TransportError;
 pub use latest_slot::LatestFrameSlot;
+pub use shm::OsSharedFrameRing;
 pub use stream_mux::StreamMux;
 pub use ws_client::connect_remote_skylink;
 
@@ -128,6 +130,7 @@ mod tests {
             width: 1440,
             height: 900,
             dirty_grid_256bit: [0; 32],
+            frame_generation: 0,
             webp_bytes: Bytes::from_static(b"RIFF\x00\x00\x00\x00WEBP"),
         }
     }

@@ -93,6 +93,11 @@ impl TurnRunner for ScriptedTurnRunner {
                         cached_input_tokens: 940,
                         output_tokens: 28,
                     },
+                    stage_timings: skydive_proto::StageTimings {
+                        send_to_first_token_ms: 12,
+                        line_ready_ms: 12,
+                        ..skydive_proto::StageTimings::default()
+                    },
                 })
                 .await;
             Ok(())

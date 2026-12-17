@@ -10,8 +10,8 @@ use skydive_copilot::{
 };
 use skydive_guardian::{ActionContext, GuardianEngine};
 use skydive_proto::{
-    ClientEvent, CommandBody, CommandUpdate, CommandUpdateOp, InspectScope, SafetyOutcome,
-    SafetyTier, ServerEvent, ServerMode, SessionCapabilities,
+    AxDiffTracker, ClientEvent, CommandBody, CommandUpdate, CommandUpdateOp, InspectScope,
+    SafetyOutcome, SafetyTier, ServerEvent, ServerMode, SessionCapabilities, format_ax_diff,
 };
 use skydive_transport::{ServerTransport, TransportError};
 use tokio::sync::mpsc;
@@ -59,6 +59,7 @@ pub struct SessionActor {
     prefix: Option<ConversationPrefix>,
     prev_keyframe_webp: Option<Bytes>,
     latest_action_ctx: ActionContext,
+    ax_diff_tracker: AxDiffTracker,
     pending_inspect_summary: Option<String>,
     batch_seq: u64,
     command_seq: u64,
@@ -85,6 +86,7 @@ impl SessionActor {
             prefix: None,
             prev_keyframe_webp: None,
             latest_action_ctx: ActionContext::default(),
+            ax_diff_tracker: AxDiffTracker::new(),
             pending_inspect_summary: None,
             batch_seq: 0,
             command_seq: 0,
@@ -141,6 +143,7 @@ impl SessionActor {
                                         op: CommandUpdateOp::Cancelled,
                                         id: format!("cmd-{}", self.command_seq),
                                         input_video_capture_ntp_ms: 0,
+                                        frame_generation: 0,
                                         command: None,
                                     }],
                                 })
@@ -219,17 +222,20 @@ impl SessionActor {
                 }
                 ClientEvent::ComputerInspectResult {
                     frontmost_app,
+                    window_bounds,
                     focused_element,
                     interactive_nodes,
                     ..
                 } => {
                     self.latest_action_ctx.target_app = Some(frontmost_app.clone());
                     self.latest_action_ctx.focused_element = focused_element;
-                    self.pending_inspect_summary = Some(format_inspect_summary(
+                    let diff = self.ax_diff_tracker.update(
                         &frontmost_app,
+                        window_bounds,
                         &interactive_nodes,
-                        self.consecutive_inspect_turns,
-                    ));
+                    );
+                    self.pending_inspect_summary =
+                        Some(format_ax_diff(&diff, self.consecutive_inspect_turns));
                     if self.awaiting_nack_inspect {
                         self.awaiting_nack_inspect = false;
                         if !self.paused && !self.goal_completed {
@@ -245,10 +251,26 @@ impl SessionActor {
                     if let Some(pending) = self.guardian.resolve(&check_id, approved, scope)
                         && approved
                     {
-                        self.emit_ready_command(pending.command, 0).await?;
+                        self.emit_ready_command(pending.command, 0, 0).await?;
                     }
                 }
-                ClientEvent::AnnotationsClear => {}
+                ClientEvent::MemoryHistoryPage { entries, .. } => {
+                    if !entries.is_empty() {
+                        let summary_lines: Vec<String> = entries
+                            .iter()
+                            .take(16)
+                            .map(|e| {
+                                format!("Step {} ({}): {}", e.step_index, e.app_name, e.summary)
+                            })
+                            .collect();
+                        self.pending_inspect_summary = Some(format!(
+                            "[Recalled {} historical steps]\n{}",
+                            entries.len(),
+                            summary_lines.join("\n")
+                        ));
+                    }
+                }
+                ClientEvent::MemoryAttachmentChunk { .. } | ClientEvent::AnnotationsClear => {}
                 ClientEvent::SessionPause => {
                     self.paused = true;
                 }
@@ -280,6 +302,7 @@ impl SessionActor {
 
         let frame = self.transport.try_take_screen_frame();
         let capture_ntp_ms = frame.as_ref().map_or(0, |f| f.capture_ntp_ms);
+        let frame_generation = frame.as_ref().map_or(0, |f| f.frame_generation);
         let curr_webp = frame
             .as_ref()
             .map_or_else(Bytes::new, |f| f.webp_bytes.clone());
@@ -303,6 +326,14 @@ impl SessionActor {
         self.batch_seq += 1;
         self.frame_seq += 1;
         let started = Instant::now();
+        let turn_start_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let queue_ms = if capture_ntp_ms > 0 {
+            u32::try_from(turn_start_unix_ms.saturating_sub(capture_ntp_ms)).unwrap_or(u32::MAX)
+        } else {
+            0
+        };
         let mut first_action_ms: Option<u64> = None;
 
         let (tx, mut rx) = mpsc::channel(32);
@@ -367,7 +398,8 @@ impl SessionActor {
                         .evaluate_and_register(&cmd, &self.latest_action_ctx);
                     match decision.outcome {
                         SafetyOutcome::Allowed => {
-                            self.emit_ready_command(cmd, capture_ntp_ms).await?;
+                            self.emit_ready_command(cmd, capture_ntp_ms, frame_generation)
+                                .await?;
                         }
                         SafetyOutcome::Blocked => {
                             self.transport
@@ -404,15 +436,25 @@ impl SessionActor {
                 StreamedTurnItem::ParseError(err) => {
                     tracing::warn!(error = %err, "skipping malformed DSL line from upstream stream");
                 }
-                StreamedTurnItem::Completed { ttft_ms, usage } => {
+                StreamedTurnItem::Completed {
+                    ttft_ms,
+                    usage,
+                    mut stage_timings,
+                } => {
+                    let first_ms = first_action_ms.unwrap_or(ttft_ms);
+                    stage_timings.capture_ntp_ms = capture_ntp_ms;
+                    stage_timings.queue_ms = queue_ms;
+                    stage_timings.capture_to_ready_ms =
+                        queue_ms.saturating_add(u32::try_from(first_ms).unwrap_or(u32::MAX));
                     self.transport
                         .send_event(ServerEvent::TelemetryFrame {
                             frame_id: self.frame_seq,
-                            capture_to_first_action_ms: first_action_ms.unwrap_or(ttft_ms),
+                            capture_to_first_action_ms: first_ms,
                             ttft_ms,
                             cached_input_tokens: usage.cached_input_tokens,
                             input_tokens: usage.input_tokens,
                             output_tokens: usage.output_tokens,
+                            stage_timings: Some(stage_timings),
                         })
                         .await?;
                 }
@@ -451,6 +493,7 @@ impl SessionActor {
         &mut self,
         cmd: CommandBody,
         capture_ntp_ms: u64,
+        frame_generation: u64,
     ) -> Result<(), TransportError> {
         self.command_seq += 1;
         let cmd_id = format!("cmd-{}", self.command_seq);
@@ -476,33 +519,10 @@ impl SessionActor {
                     op: CommandUpdateOp::Ready,
                     id: cmd_id,
                     input_video_capture_ntp_ms: capture_ntp_ms,
+                    frame_generation,
                     command: Some(cmd),
                 }],
             })
             .await
     }
-}
-
-fn format_inspect_summary(
-    frontmost_app: &str,
-    nodes: &[skydive_proto::InteractiveNode],
-    consecutive_inspects: u8,
-) -> String {
-    use std::fmt::Write as _;
-
-    let mut out = format!("app={frontmost_app}, nodes={}", nodes.len());
-    for node in nodes.iter().take(40) {
-        let name = node.name.replace('\n', " ");
-        let _ = write!(
-            out,
-            "\n- {} {:?} @({},{},{}x{})",
-            node.role, name, node.bounds.x, node.bounds.y, node.bounds.width, node.bounds.height
-        );
-    }
-    if consecutive_inspects >= 1 {
-        out.push_str(
-            "\n[Note: UIA snapshot already provided; rely on the screenshot and nodes above rather than repeating inspect.]",
-        );
-    }
-    out
 }

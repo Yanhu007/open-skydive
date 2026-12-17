@@ -52,6 +52,9 @@ pub struct CommandUpdate {
     pub id: String,
     /// Capture timestamp of the screen frame that motivated this command.
     pub input_video_capture_ntp_ms: u64,
+    /// Display/topology frame generation echoed from the motivating screen frame (`0` = unversioned).
+    #[serde(default)]
+    pub frame_generation: u64,
     /// Parsed command body (present for `ready` and optionally `begin`/`delta`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<CommandBody>,
@@ -92,6 +95,55 @@ pub enum InspectScope {
     FrontmostWindow,
     /// Element under a specific screen coordinate.
     Point,
+}
+
+/// 12-stage end-to-end latency breakdown (`AVASTiming`-style) anchored to `capture_ntp_ms`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StageTimings {
+    /// Capture timestamp (Unix ms) of the observation frame motivating this turn.
+    pub capture_ntp_ms: u64,
+    /// OS screen capture acquisition duration (ms).
+    pub capture_ms: u32,
+    /// Frame downscale + WebP encoding duration (ms).
+    pub encode_ms: u32,
+    /// Capture-to-server-turn-start queueing & transport latency (ms).
+    pub queue_ms: u32,
+    /// Upstream WS/HTTP connect latency (`0` on pre-warmed socket reuse) (ms).
+    pub transport_connect_ms: u32,
+    /// Request send to first upstream token delta (`sendToFirstToken`) (ms).
+    pub send_to_first_token_ms: u32,
+    /// Duration streaming tokens from first token delta to turn completion (ms).
+    pub between_tokens_ms: u32,
+    /// Turn start to first parsed complete DSL line (`line_ready`) (ms).
+    pub line_ready_ms: u32,
+    /// Total `capture_ntp_ms -> first ready command` latency (`captureToReady`) (ms).
+    pub capture_to_ready_ms: u32,
+    /// Client receive-to-OS-injection queueing wait (`waitToInject`) (ms).
+    pub wait_to_inject_ms: u32,
+    /// Cumulative OS input execution time across commands in the turn (ms).
+    pub exec_ms: u32,
+    /// Adaptive `16x16` visual settlement wait after execution (ms).
+    pub settle_ms: u32,
+}
+
+/// Maximum raw attachment size allowed in `history_blobs` / `memory.attachment.chunk` (8 MiB).
+pub const MAX_MEMORY_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
+
+/// A single compact long-horizon history entry returned by `memory.history.page`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryHistoryEntry {
+    /// Monotonic local history row ID.
+    pub id: u64,
+    /// Session identifier that produced this entry.
+    pub session_id: String,
+    /// Step index inside the session.
+    pub step_index: u32,
+    /// Frontmost application observed.
+    pub app_name: String,
+    /// Deterministic compact step outcome summary.
+    pub summary: String,
+    /// Unix timestamp in milliseconds.
+    pub created_at_ms: u64,
 }
 
 /// Events sent from `skydive-server` to `skydive-client`.
@@ -180,6 +232,27 @@ pub enum ServerEvent {
         input_tokens: u64,
         /// Output tokens generated.
         output_tokens: u64,
+        /// Optional 12-stage `AVASTiming`-style span breakdown anchored to `capture_ntp_ms`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage_timings: Option<StageTimings>,
+    },
+    /// Requests a page of local `SQLite` long-horizon history entries (`memory.history.request`).
+    #[serde(rename = "memory.history.request")]
+    MemoryHistoryRequest {
+        /// Request correlation identifier.
+        request_id: String,
+        /// Exclusive starting history ID cursor (`0` starts from oldest/newest page).
+        cursor: u64,
+        /// Maximum entries requested in one page.
+        page_size: u16,
+    },
+    /// Requests chunked retrieval of an encrypted local attachment (`<= 8 MiB`).
+    #[serde(rename = "memory.attachment.request")]
+    MemoryAttachmentRequest {
+        /// Request correlation identifier.
+        request_id: String,
+        /// Attachment identifier in local `history_blobs`.
+        attachment_id: String,
     },
     /// Recoverable or fatal protocol error.
     #[serde(rename = "error")]
@@ -346,6 +419,33 @@ pub enum ClientEvent {
         approved: bool,
         /// Approval persistence scope.
         scope: ApprovalScope,
+    },
+    /// Paginated local history response (`memory.history.page`).
+    #[serde(rename = "memory.history.page")]
+    MemoryHistoryPage {
+        /// Correlation identifier matching `memory.history.request`.
+        request_id: String,
+        /// Cursor that produced this page.
+        cursor: u64,
+        /// Cursor for the subsequent page, if more rows remain.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<u64>,
+        /// Retrieved history entries.
+        entries: Vec<MemoryHistoryEntry>,
+    },
+    /// Sequential non-interleaved chunk of an attachment (`<= 8 MiB` total).
+    #[serde(rename = "memory.attachment.chunk")]
+    MemoryAttachmentChunk {
+        /// Correlation identifier matching `memory.attachment.request`.
+        request_id: String,
+        /// Attachment identifier.
+        attachment_id: String,
+        /// 0-based sequential chunk index.
+        index: u16,
+        /// Total number of chunks (`count >= 1`).
+        count: u16,
+        /// Base64-encoded chunk bytes (sized so full JSON stays well under 64 KiB).
+        data_base64: String,
     },
     /// Clears all active screen annotations.
     #[serde(rename = "annotations.clear")]

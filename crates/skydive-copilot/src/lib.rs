@@ -13,6 +13,7 @@ pub use auth::{
 };
 pub use client::{
     COPILOT_VISION_HEADER, CopilotClientError, CopilotResponsesClient, StreamedTurnItem,
+    WS_IDLE_KEEPALIVE_SECS, WS_MAX_IDLE_SECS,
 };
 pub use device_auth::{
     DeviceCodePrompt, DevicePollStatus, GitHubDeviceAuthClient, HostLeaseFetcher,
@@ -177,5 +178,89 @@ mod tests {
         assert!(prefix.prefix_len() < before);
         // Header (2) + compacted summary (1) + recent (6) = 9 items.
         assert_eq!(prefix.prefix_len(), 9);
+    }
+
+    #[tokio::test]
+    async fn ws_prewarm_reuses_socket_and_recovers_after_server_close() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let srv = tokio::spawn(async move {
+            // Connection 1: accepts prewarm, then immediately closes on first request to simulate expiration.
+            if let Ok((stream, _)) = listener.accept().await {
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let mut ws = accept_async(stream).await.unwrap();
+                let _ = ws.next().await;
+                let _ = ws.close(None).await;
+            }
+            // Connection 2: serves the retried turn cleanly with DSL delta + completed usage.
+            if let Ok((stream, _)) = listener.accept().await {
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let mut ws = accept_async(stream).await.unwrap();
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    r#"{"type":"response.output_text.delta","delta":"move 100,200\n"}"#.into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    r#"{"type":"response.completed","response":{"usage":{"input_tokens":50,"output_tokens":5,"input_tokens_details":{"cached_tokens":40}}}}"#.into(),
+                ))
+                .await
+                .unwrap();
+            }
+        });
+
+        let provider = Arc::new(StaticTokenProvider::from_lease(HostAuthLease {
+            bearer_token: "test-tok".to_owned(),
+            profile_generation: 1,
+            expires_at_unix_ms: u64::MAX,
+            endpoint: Some(format!("http://{addr}")),
+        }));
+        let client = CopilotResponsesClient::new(provider).unwrap();
+        assert!(client.prewarm_ws().await.unwrap());
+        assert!(client.is_ws_warm().await);
+
+        let prefix = ConversationPrefix::new(DEFAULT_COPILOT_MODEL, "Move", ExecutionMode::Act);
+        let bundle = TemporalVisionBundle {
+            prev_keyframe_webp: None,
+            curr_screen_webp: Bytes::new(),
+            cursor_crop_2x_webp: None,
+            inspect_summary: None,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        client.stream_turn(&prefix, &bundle, tx).await.unwrap();
+
+        let mut saw_cmd = false;
+        let mut saw_completed = false;
+        while let Some(item) = rx.recv().await {
+            match item {
+                StreamedTurnItem::Command(_) => saw_cmd = true,
+                StreamedTurnItem::Completed {
+                    usage,
+                    stage_timings,
+                    ..
+                } => {
+                    assert_eq!(usage.cached_input_tokens, 40);
+                    assert!(stage_timings.line_ready_ms >= stage_timings.send_to_first_token_ms);
+                    saw_completed = true;
+                }
+                StreamedTurnItem::ParseError(_) => {}
+            }
+        }
+        assert!(saw_cmd);
+        assert!(saw_completed);
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        let _ = srv.await;
     }
 }

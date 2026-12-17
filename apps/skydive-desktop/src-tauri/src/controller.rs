@@ -37,6 +37,16 @@ pub enum DesktopUiEvent {
         /// Serialized `CommandBody` primitive.
         command: CommandBody,
     },
+    /// Updates window-anchored annotations (`InkTracking`) after a target window moved or resized.
+    UpdateAnchoredAnnotations {
+        /// Pairs of `(annotation_id, transformed_command)`.
+        annotations: Vec<(u64, CommandBody)>,
+    },
+    /// Displays or clears a side-docked `SkyPermissions` onboarding guide arrow & callout.
+    PermissionGuide {
+        /// Active permission guide callout, or `None` to hide.
+        callout: Option<skydive_platform::PermissionGuideCallout>,
+    },
     /// Clears all active screen drawings on the overlay.
     ClearOverlay,
     /// Displays a near-cursor `GuardianCard` approval prompt.
@@ -45,6 +55,16 @@ pub enum DesktopUiEvent {
         check_id: String,
         /// Human-readable policy explanation.
         explanation: String,
+    },
+    /// Displays a lightweight near-cursor `ClickPacing` countdown ring before committing a
+    /// medium-risk click (physical pointer movement or `Esc` cancels immediately).
+    ClickPacing {
+        /// Target normalized point.
+        point: Point,
+        /// Concise target control label.
+        label: String,
+        /// Countdown duration in milliseconds.
+        duration_ms: u32,
     },
     /// Reflects a human-priority pause or double-`Esc` hard stop in the HUD.
     HumanYield {

@@ -124,6 +124,7 @@ impl DxgiD3d11Capture {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn acquire_gpu_frame(
         session: &mut DxgiSession,
         last_frame: &mut Option<CapturedRgbaFrame>,
@@ -156,7 +157,8 @@ impl DxgiD3d11Capture {
                 }
                 return Err(windows::core::Error::from(DXGI_ERROR_WAIT_TIMEOUT));
             }
-            let res = resource.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+            let res = resource
+                .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
             let desktop_tex: ID3D11Texture2D = res.cast()?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { desktop_tex.GetDesc(&raw mut desc) };
@@ -181,9 +183,11 @@ impl DxgiD3d11Capture {
                 };
                 let mut tex: Option<ID3D11Texture2D> = None;
                 unsafe {
-                    session
-                        .device
-                        .CreateTexture2D(&raw const staging_desc, None, Some(&raw mut tex))?;
+                    session.device.CreateTexture2D(
+                        &raw const staging_desc,
+                        None,
+                        Some(&raw mut tex),
+                    )?;
                 }
                 session.staging = tex;
                 session.staging_dims = (width, height);
@@ -210,7 +214,8 @@ impl DxgiD3d11Capture {
             let src_base = mapped.pData.cast::<u8>();
 
             for y in 0..(height as usize) {
-                let src_row = unsafe { std::slice::from_raw_parts(src_base.add(y * pitch), row_bytes) };
+                let src_row =
+                    unsafe { std::slice::from_raw_parts(src_base.add(y * pitch), row_bytes) };
                 let dst_row = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
                 for (dst_px, src_px) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
                     // DXGI B8G8R8A8 -> RGBA8
@@ -227,7 +232,9 @@ impl DxgiD3d11Capture {
 
             // Guard against virtual display drivers that expose a black/uninitialized DXGI surface.
             if is_all_black_rgba(&rgba) {
-                return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+                return Err(windows::core::Error::from(
+                    windows::Win32::Foundation::E_FAIL,
+                ));
             }
 
             let frame = CapturedRgbaFrame {
@@ -271,17 +278,18 @@ impl ScreenCaptureProvider for DxgiD3d11Capture {
             return self.fallback.capture_display(display_id);
         }
 
-        if guard.session.as_ref().is_none_or(|s| s.display_id != display_id) {
-            match Self::init_session(display_id) {
-                Ok(sess) => {
-                    guard.session = Some(sess);
-                    guard.last_frame = None;
-                }
-                Err(_) => {
-                    guard.dxgi_unavailable = true;
-                    drop(guard);
-                    return self.fallback.capture_display(display_id);
-                }
+        if guard
+            .session
+            .as_ref()
+            .is_none_or(|s| s.display_id != display_id)
+        {
+            if let Ok(sess) = Self::init_session(display_id) {
+                guard.session = Some(sess);
+                guard.last_frame = None;
+            } else {
+                guard.dxgi_unavailable = true;
+                drop(guard);
+                return self.fallback.capture_display(display_id);
             }
         }
 
@@ -313,6 +321,86 @@ impl ScreenCaptureProvider for DxgiD3d11Capture {
     }
 }
 
+/// Captures a single visible Win32 window via DWM-composited `PrintWindow(PW_RENDERFULLCONTENT)`
+/// as an optional per-window fallback honoring `WDA_EXCLUDEFROMCAPTURE`.
+#[allow(clippy::cast_sign_loss)]
+pub fn capture_window_rgba(hwnd_raw: isize) -> Result<CapturedRgbaFrame, PlatformError> {
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject,
+    };
+    use windows_sys::Win32::Storage::Xps::PrintWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+    if hwnd_raw == 0 {
+        return Err(PlatformError::Capture("null HWND".to_owned()));
+    }
+    let hwnd = hwnd_raw as HWND;
+    let mut rect = RECT::default();
+    // SAFETY: Valid Win32 HWND query.
+    if unsafe { GetWindowRect(hwnd, &raw mut rect) } == 0 {
+        return Err(PlatformError::Capture("GetWindowRect failed".to_owned()));
+    }
+    let w = (rect.right - rect.left).max(1) as u32;
+    let h = (rect.bottom - rect.top).max(1) as u32;
+    // SAFETY: Standard Win32 offscreen DIB creation + `PrintWindow(PW_RENDERFULLCONTENT)`.
+    unsafe {
+        let hdc_screen = GetDC(std::ptr::null_mut());
+        let hdc_mem = CreateCompatibleDC(hdc_screen);
+        let hbm = CreateCompatibleBitmap(
+            hdc_screen,
+            i32::try_from(w).unwrap_or(1),
+            i32::try_from(h).unwrap_or(1),
+        );
+        let old = SelectObject(hdc_mem, hbm);
+        let ok = PrintWindow(hwnd, hdc_mem, PW_RENDERFULLCONTENT);
+        let mut bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: u32::try_from(size_of::<BITMAPINFOHEADER>()).unwrap_or(40),
+                biWidth: i32::try_from(w).unwrap_or(1),
+                biHeight: -i32::try_from(h).unwrap_or(1),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            },
+            bmiColors: [std::mem::zeroed()],
+        };
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        if ok != 0 {
+            let _ = GetDIBits(
+                hdc_mem,
+                hbm,
+                0,
+                h,
+                rgba.as_mut_ptr().cast(),
+                &raw mut bi,
+                DIB_RGB_COLORS,
+            );
+            for px in rgba.chunks_exact_mut(4) {
+                px.swap(0, 2);
+                px[3] = 255;
+            }
+        }
+        SelectObject(hdc_mem, old);
+        DeleteObject(hbm);
+        DeleteDC(hdc_mem);
+        ReleaseDC(std::ptr::null_mut(), hdc_screen);
+        if ok == 0 {
+            return Err(PlatformError::Capture("PrintWindow returned 0".to_owned()));
+        }
+        Ok(CapturedRgbaFrame {
+            capture_ntp_ms: current_unix_ms(),
+            display_id: 0,
+            width: w,
+            height: h,
+            rgba,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,7 +411,10 @@ mod tests {
         let cap = DxgiD3d11Capture::new();
         let first = cap.capture_display(0).expect("capture display 0");
         assert!(first.width > 0 && first.height > 0);
-        assert_eq!(first.rgba.len(), (first.width as usize) * (first.height as usize) * 4);
+        assert_eq!(
+            first.rgba.len(),
+            (first.width as usize) * (first.height as usize) * 4
+        );
 
         let t0 = Instant::now();
         for _ in 0..5 {
