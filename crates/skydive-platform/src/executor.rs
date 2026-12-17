@@ -142,6 +142,7 @@ pub struct ClientExecutor {
     last_cursor_logical: (f32, f32),
     last_capture_ms: u32,
     last_encode_ms: u32,
+    last_compacted_nodes: Vec<skydive_proto::InteractiveNode>,
     trace_logger: Option<Arc<SessionTraceLogger>>,
     last_opened_uri: Option<String>,
     command_observer: Option<CommandObserver>,
@@ -183,6 +184,7 @@ impl ClientExecutor {
             last_cursor_logical: (0.0, 0.0),
             last_capture_ms: 0,
             last_encode_ms: 0,
+            last_compacted_nodes: Vec::new(),
             trace_logger: None,
             last_opened_uri: None,
             command_observer: None,
@@ -812,6 +814,61 @@ impl ClientExecutor {
                 self.injector.click(*button, final_logical)?;
                 Ok(snapped_out)
             }
+            CommandBody::ClickElement { button, element_id } => {
+                let node = self.resolve_indexed_element(*element_id)?;
+                let cx = (node.bounds.x as f32) + (node.bounds.width as f32) * 0.5;
+                let cy = (node.bounds.y as f32) + (node.bounds.height as f32) * 0.5;
+                self.last_cursor_logical = (cx, cy);
+                if *button == skydive_proto::MouseButton::Left
+                    && let Some(a11y) = &self.accessibility
+                    && a11y.try_background_invoke(cx, cy).unwrap_or(false)
+                {
+                    return Ok(self
+                        .mapper
+                        .from_global_logical(self.config.display_id, cx, cy));
+                }
+                self.injector.click(*button, Some((cx, cy)))?;
+                Ok(self
+                    .mapper
+                    .from_global_logical(self.config.display_id, cx, cy))
+            }
+            CommandBody::FocusElement { element_id } => {
+                let node = self.resolve_indexed_element(*element_id)?;
+                let cx = (node.bounds.x as f32) + (node.bounds.width as f32) * 0.5;
+                let cy = (node.bounds.y as f32) + (node.bounds.height as f32) * 0.5;
+                self.last_cursor_logical = (cx, cy);
+                self.injector
+                    .click(skydive_proto::MouseButton::Left, Some((cx, cy)))?;
+                Ok(self
+                    .mapper
+                    .from_global_logical(self.config.display_id, cx, cy))
+            }
+            CommandBody::TextElement {
+                element_id,
+                content,
+            } => {
+                let node = self.resolve_indexed_element(*element_id)?;
+                if node.is_password || self.is_secure_input_active() {
+                    return Err(PlatformError::InputInjection(
+                        "blocked text injection: indexed target or OS secure input is a password field"
+                            .to_owned(),
+                    ));
+                }
+                let cx = (node.bounds.x as f32) + (node.bounds.width as f32) * 0.5;
+                let cy = (node.bounds.y as f32) + (node.bounds.height as f32) * 0.5;
+                self.last_cursor_logical = (cx, cy);
+                self.injector
+                    .click(skydive_proto::MouseButton::Left, Some((cx, cy)))?;
+                if let Some(a11y) = &self.accessibility
+                    && a11y.try_background_set_value(content)?
+                {
+                    return Ok(None);
+                }
+                let _period_guard =
+                    crate::input_guards::PeriodSubstitutionGuard::enter_for_text(content);
+                self.injector.inject_unicode_text(content)?;
+                Ok(None)
+            }
             CommandBody::Drag { from, to } => {
                 let (fx, fy) = self.map_point(*from)?;
                 let (tx, ty) = self.map_point(*to)?;
@@ -1145,6 +1202,7 @@ impl ClientExecutor {
             .unwrap_or_default();
         let compacted_nodes =
             skydive_proto::compact_accessibility_nodes(&snap.interactive_nodes, snap.window_bounds);
+        self.last_compacted_nodes.clone_from(&compacted_nodes);
         let _ = transport
             .send_event(ClientEvent::ComputerInspectResult {
                 id: id.to_owned(),
@@ -1293,6 +1351,31 @@ impl ClientExecutor {
                 visible.join(", ")
             )
         }
+    }
+
+    fn resolve_indexed_element(
+        &mut self,
+        element_id: u32,
+    ) -> Result<skydive_proto::InteractiveNode, PlatformError> {
+        if self.last_compacted_nodes.is_empty()
+            && let Some(a11y) = &self.accessibility
+            && let Ok(snap) = a11y.inspect_frontmost()
+        {
+            self.last_compacted_nodes = skydive_proto::compact_accessibility_nodes(
+                &snap.interactive_nodes,
+                snap.window_bounds,
+            );
+        }
+        let idx = usize::try_from(element_id.saturating_sub(1)).unwrap_or(usize::MAX);
+        self.last_compacted_nodes
+            .get(idx)
+            .cloned()
+            .ok_or_else(|| {
+                PlatformError::InputInjection(format!(
+                    "element handle #{element_id} out of range (have {} compacted AX/UIA nodes); run `inspect` first",
+                    self.last_compacted_nodes.len()
+                ))
+            })
     }
 
     fn is_focused_password(&self) -> bool {

@@ -185,11 +185,13 @@ impl Tier1Policy {
 
         // 4. Command-specific rules.
         match command {
-            CommandBody::Text { content } => self.evaluate_text(content, ctx),
-            CommandBody::Hotkey { keys } => evaluate_hotkey(keys),
-            CommandBody::Click { .. } | CommandBody::Press { .. } => {
-                self.evaluate_target_control(command, ctx)
+            CommandBody::Text { content } | CommandBody::TextElement { content, .. } => {
+                self.evaluate_text(content, ctx)
             }
+            CommandBody::Hotkey { keys } => evaluate_hotkey(keys),
+            CommandBody::Click { .. }
+            | CommandBody::ClickElement { .. }
+            | CommandBody::Press { .. } => self.evaluate_target_control(command, ctx),
             _ => GuardianDecision::allowed(),
         }
     }

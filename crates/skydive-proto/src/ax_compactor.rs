@@ -305,8 +305,8 @@ impl AxDiffTracker {
 pub fn format_ax_diff(diff: &AxTreeDiff, consecutive_inspects: u8) -> String {
     let mut out = if diff.is_full_snapshot {
         let mut s = format!("app={}, nodes={}", diff.frontmost_app, diff.added.len());
-        for node in diff.added.iter().take(48) {
-            write_node_line(&mut s, "-", node);
+        for (idx, node) in diff.added.iter().take(48).enumerate() {
+            write_numbered_node_line(&mut s, "-", idx + 1, node);
         }
         s
     } else {
@@ -336,6 +336,21 @@ pub fn format_ax_diff(diff: &AxTreeDiff, consecutive_inspects: u8) -> String {
         );
     }
     out
+}
+
+fn write_numbered_node_line(out: &mut String, prefix: &str, id: usize, node: &InteractiveNode) {
+    let state = if node.is_password {
+        " [pw]"
+    } else if !node.enabled {
+        " [disabled]"
+    } else {
+        ""
+    };
+    let _ = write!(
+        out,
+        "\n{prefix} #{id} {} {:?}{state} @({},{},{}x{})",
+        node.role, node.name, node.bounds.x, node.bounds.y, node.bounds.width, node.bounds.height
+    );
 }
 
 fn write_node_line(out: &mut String, prefix: &str, node: &InteractiveNode) {

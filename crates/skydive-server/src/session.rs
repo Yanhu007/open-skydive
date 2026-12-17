@@ -462,8 +462,11 @@ impl SessionActor {
                     if matches!(
                         cmd,
                         CommandBody::Click { .. }
+                            | CommandBody::ClickElement { .. }
                             | CommandBody::Drag { .. }
                             | CommandBody::Text { .. }
+                            | CommandBody::TextElement { .. }
+                            | CommandBody::FocusElement { .. }
                             | CommandBody::Press { .. }
                             | CommandBody::Hotkey { .. }
                             | CommandBody::OpenApp { .. }
