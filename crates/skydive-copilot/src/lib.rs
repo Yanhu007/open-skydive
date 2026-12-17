@@ -5,6 +5,7 @@ pub mod auth;
 pub mod client;
 pub mod device_auth;
 pub mod kv_cache;
+pub mod providers;
 pub mod sse;
 pub mod stream_guard;
 
@@ -22,6 +23,10 @@ pub use device_auth::{
 };
 pub use kv_cache::{
     ConversationPrefix, DEFAULT_COMPACTION_INTERVAL, SKYDIVE_SYSTEM_PROMPT, TemporalVisionBundle,
+};
+pub use providers::{
+    MultiProviderClient, ProviderKind, ProviderPreset, ProviderSpec, WireApiStyle,
+    all_provider_presets, transcode_webp_to_jpeg,
 };
 pub use sse::{ResponseUsage, SseEventParser, SseResponseEvent};
 pub use stream_guard::{IndexedDelta, MAX_PENDING_CHUNKS, StreamGuard};

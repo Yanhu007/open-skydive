@@ -12,7 +12,9 @@ pub use memory_vfs::{
     MEMORY_VFS_SCHEMA_VERSION, MemoryVfsError, PendingMutation, VfsSearchHit, normalize_vfs_path,
 };
 pub use session::{SessionActor, SessionConfig};
-pub use turn_runner::{CopilotTurnRunner, ScriptedTurnRunner, TurnFuture, TurnRunner};
+pub use turn_runner::{
+    CopilotTurnRunner, MultiProviderTurnRunner, ScriptedTurnRunner, TurnFuture, TurnRunner,
+};
 pub use ws::{AppState, build_router};
 
 #[cfg(test)]
