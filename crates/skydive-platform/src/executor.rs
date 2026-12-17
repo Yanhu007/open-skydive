@@ -919,7 +919,11 @@ impl ClientExecutor {
                     tokio::time::sleep(Duration::from_millis(120)).await;
                 } else {
                     launch_os_target(target, false)?;
-                    self.wait_for_window_and_focus(focus_hint, 900).await;
+                    if !self.wait_for_window_and_focus(focus_hint, 1_500).await {
+                        return Err(PlatformError::InputInjection(format!(
+                            "open_app `{target}` launched but window matching `{focus_hint}` did not take foreground focus"
+                        )));
+                    }
                 }
                 Ok(None)
             }
@@ -940,7 +944,7 @@ impl ClientExecutor {
                 if hint.is_empty() {
                     self.wait_for_foreground_change(700).await;
                 } else {
-                    self.wait_for_window_and_focus(hint, 1_200).await;
+                    let _ = self.wait_for_window_and_focus(hint, 1_200).await;
                 }
                 // Automatically attach a bounded UIA snapshot (including below-the-fold Text nodes)
                 // so the next model turn can read page values directly without extra scroll turns.
@@ -1166,15 +1170,16 @@ impl ClientExecutor {
         (elapsed_ms, latest_webp)
     }
 
-    async fn wait_for_window_and_focus(&self, title_hint: &str, max_wait_ms: u64) {
+    async fn wait_for_window_and_focus(&self, title_hint: &str, max_wait_ms: u64) -> bool {
         let started = Instant::now();
         while started.elapsed() < Duration::from_millis(max_wait_ms) {
             tokio::time::sleep(Duration::from_millis(50)).await;
             if focus_window_by_title(title_hint) {
                 tokio::time::sleep(Duration::from_millis(120)).await;
-                return;
+                return true;
             }
         }
+        false
     }
 
     async fn wait_for_foreground_change(&self, max_wait_ms: u64) {
@@ -1315,6 +1320,9 @@ fn app_focus_title_hint(target: &str) -> &str {
         "settings" | "ms-settings:" => "Settings",
         "mspaint" | "paint" => "Paint",
         "explorer" | "explorer.exe" => "File Explorer",
+        "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" | "windows powershell" => {
+            "PowerShell"
+        }
         _ => target.trim(),
     }
 }
