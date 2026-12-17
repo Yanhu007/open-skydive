@@ -26,6 +26,7 @@ pub mod secure_mask;
 pub mod settlement;
 pub mod trace_log;
 pub mod traits;
+pub mod voice;
 #[cfg(target_os = "windows")]
 pub mod windows;
 #[cfg(target_os = "windows")]
@@ -89,6 +90,11 @@ pub use trace_log::{
 pub use traits::{
     AccessibilityProvider, AccessibilitySnapshot, DisplayTopologyProvider, InputInjector,
     PlatformError, ScreenCaptureProvider,
+};
+pub use voice::{
+    AUDIO_SAMPLE_RATE_48K, LocalSttClient, LoopbackTarget, NoiseEscapingVad, OnnxSttModel,
+    STT_SAMPLE_RATE_16K, SoundCue, SttBackend, VadConfig, VadDecision, compute_pcm16_rms,
+    encode_pcm16_wav, synthesize_cue_pcm_48k, validate_loopback_stt_endpoint,
 };
 
 #[cfg(test)]

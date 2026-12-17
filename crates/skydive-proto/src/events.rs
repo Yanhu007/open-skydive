@@ -7,6 +7,7 @@ use crate::types::{CoordMode, ExecutionMode, Point, ServerMode};
 
 /// Capabilities advertised when a session is created.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SessionCapabilities {
     /// Supported coordinate space for model-emitted commands.
     pub coord_mode: CoordMode,
@@ -16,6 +17,9 @@ pub struct SessionCapabilities {
     pub supports_annotations: bool,
     /// Whether `SharedMemoryDescriptor` local frame transport is available.
     pub supports_shm_frames: bool,
+    /// Whether streaming voice input (`partial: true` clauses, `0x05 AudioOpusFrame`, barge-in) is enabled.
+    #[serde(default)]
+    pub supports_voice: bool,
 }
 
 impl Default for SessionCapabilities {
@@ -25,6 +29,7 @@ impl Default for SessionCapabilities {
             supports_steer: true,
             supports_annotations: true,
             supports_shm_frames: false,
+            supports_voice: true,
         }
     }
 }
@@ -124,6 +129,11 @@ pub struct StageTimings {
     pub exec_ms: u32,
     /// Adaptive `16x16` visual settlement wait after execution (ms).
     pub settle_ms: u32,
+    /// Optional `speech_end -> first_action` latency in milliseconds.
+    /// Negative values indicate "Act While You Speak" where execution began from a partial clause
+    /// before the user finished speaking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech_end_to_first_action_ms: Option<i64>,
 }
 
 /// Maximum raw attachment size allowed in `history_blobs` / `memory.attachment.chunk` (8 MiB).
@@ -361,7 +371,7 @@ pub enum ApprovalScope {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ClientEvent {
-    /// Submits a new goal or mid-flight steering refinement.
+    /// Submits a new goal, mid-flight steering refinement, or incremental streaming voice clause.
     #[serde(rename = "input.text.append")]
     InputTextAppend {
         /// Client-assigned idempotency event ID.
@@ -374,6 +384,16 @@ pub enum ClientEvent {
         mode: ExecutionMode,
         /// If `true`, preempts unexecuted queued commands in `< 10 ms`.
         steer: bool,
+        /// If `true`, this is an incremental mid-utterance voice clause ("Act While You Speak").
+        #[serde(default)]
+        partial: bool,
+    },
+    /// Signals that the user began speaking again (full-duplex barge-in), cancelling pending
+    /// queued actions immediately so the new voice instruction takes priority.
+    #[serde(rename = "voice.barge_in")]
+    VoiceBargeIn {
+        /// Speech onset timestamp in Unix milliseconds.
+        speech_start_ntp_ms: u64,
     },
     /// Reports execution outcomes and visual settlement duration for a batch.
     #[serde(rename = "computer.command.results")]
@@ -483,6 +503,7 @@ mod tests {
             text: "Use the blue template instead".to_owned(),
             mode: ExecutionMode::Act,
             steer: true,
+            partial: false,
         };
         let cli_json = serde_json::to_string(&cli).unwrap();
         assert!(cli_json.contains("\"type\":\"input.text.append\""));

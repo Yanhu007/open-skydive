@@ -3,6 +3,7 @@
   const statusLabel = document.getElementById("status-label");
   const steerInput = document.getElementById("steer-input");
   const sendBtn = document.getElementById("send-btn");
+  const voiceBtn = document.getElementById("voice-btn");
   const speedBtn = document.getElementById("speed-btn");
   const speedLabel = document.getElementById("speed-label");
   const pauseBtn = document.getElementById("pause-btn");
@@ -18,6 +19,24 @@
   let speedIndex = 1;
   let paused = false;
   let hasActiveGoal = false;
+  let voiceListening = false;
+
+  function setVoiceListening(active) {
+    voiceListening = Boolean(active);
+    voiceBtn.classList.toggle("icon-btn-voice-active", voiceListening);
+    voiceBtn.title = voiceListening
+      ? "Voice listening active (Ctrl/Cmd + D to stop)"
+      : "Toggle voice mode (Ctrl/Cmd + D)";
+    if (voiceListening) {
+      setStatus("running", "Listening...");
+    } else if (!hasActiveGoal) {
+      setStatus("ready", "Ready");
+    }
+  }
+
+  voiceBtn.addEventListener("click", () => {
+    setVoiceListening(!voiceListening);
+  });
 
   const invoke = (cmd, payload) => {
     if (window.__TAURI__ && window.__TAURI__.core) {
@@ -128,6 +147,8 @@
         currentAuthUri = ev.verification_uri || "";
         authCodeEl.textContent = ev.user_code || "";
         authBanner.classList.remove("hidden");
+      } else if (ev.kind === "voice_mode_toggled") {
+        setVoiceListening(ev.listening);
       }
     },
   };

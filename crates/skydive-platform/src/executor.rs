@@ -293,6 +293,7 @@ impl ClientExecutor {
                 text: initial_text,
                 mode,
                 steer: false,
+                partial: false,
             })
             .await
         {
@@ -596,6 +597,7 @@ impl ClientExecutor {
                                     text: reminder,
                                     mode,
                                     steer: true,
+                                    partial: false,
                                 })
                                 .await
                                 .is_ok()

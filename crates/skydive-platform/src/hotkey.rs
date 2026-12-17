@@ -25,6 +25,32 @@ pub struct GlobalHotkeySpec {
     pub key: &'static str,
 }
 
+impl GlobalHotkeySpec {
+    /// Instant voice/text mode toggle shortcut (`Cmd + D` on macOS, `Ctrl + D` on Windows/Linux).
+    pub const fn voice_toggle() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                meta: true,
+                key: "D",
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self {
+                ctrl: true,
+                alt: false,
+                shift: false,
+                meta: false,
+                key: "D",
+            }
+        }
+    }
+}
+
 impl Default for GlobalHotkeySpec {
     fn default() -> Self {
         #[cfg(target_os = "macos")]
@@ -103,6 +129,8 @@ impl GlobalHotkeyGuard {
         }
         let vk = if spec.key.eq_ignore_ascii_case("space") {
             u32::from(VK_SPACE)
+        } else if spec.key.eq_ignore_ascii_case("d") {
+            0x44 // Win32 VK 'D'
         } else {
             return Err(PlatformError::InputInjection(format!(
                 "unsupported global hotkey key `{}`",
@@ -187,6 +215,7 @@ impl GlobalHotkeyGuard {
         }
 
         const K_VK_SPACE: u32 = 49;
+        const K_VK_ANSI_D: u32 = 2;
         const CMD_KEY: u32 = 1 << 8;
         const SHIFT_KEY: u32 = 1 << 9;
         const OPTION_KEY: u32 = 1 << 11;
@@ -221,6 +250,8 @@ impl GlobalHotkeyGuard {
         }
         let key_code = if spec.key.eq_ignore_ascii_case("space") {
             K_VK_SPACE
+        } else if spec.key.eq_ignore_ascii_case("d") {
+            K_VK_ANSI_D
         } else {
             return Err(PlatformError::InputInjection(format!(
                 "unsupported global hotkey key `{}`",

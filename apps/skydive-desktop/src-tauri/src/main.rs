@@ -230,6 +230,21 @@ fn main() {
                 ) {
                     app.manage(guard);
                 }
+                let app_for_voice = app.handle().clone();
+                let voice_listening = Arc::new(AtomicBool::new(false));
+                if let Ok(voice_guard) = skydive_platform::GlobalHotkeyGuard::register(
+                    skydive_platform::GlobalHotkeySpec::voice_toggle(),
+                    move || {
+                        let next = !voice_listening.load(Ordering::Acquire);
+                        voice_listening.store(next, Ordering::Release);
+                        let _ = app_for_voice.emit(
+                            UI_EVENT_NAME,
+                            DesktopUiEvent::VoiceModeToggled { listening: next },
+                        );
+                    },
+                ) {
+                    app.manage(voice_guard);
+                }
             }
             #[cfg(target_os = "windows")]
             {
