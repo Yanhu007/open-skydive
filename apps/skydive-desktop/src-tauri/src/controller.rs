@@ -37,6 +37,16 @@ pub enum DesktopUiEvent {
         /// Serialized `CommandBody` primitive.
         command: CommandBody,
     },
+    /// Updates window-anchored annotations (`InkTracking`) after a target window moved or resized.
+    UpdateAnchoredAnnotations {
+        /// Pairs of `(annotation_id, transformed_command)`.
+        annotations: Vec<(u64, CommandBody)>,
+    },
+    /// Displays or clears a side-docked `SkyPermissions` onboarding guide arrow & callout.
+    PermissionGuide {
+        /// Active permission guide callout, or `None` to hide.
+        callout: Option<skydive_platform::PermissionGuideCallout>,
+    },
     /// Clears all active screen drawings on the overlay.
     ClearOverlay,
     /// Displays a near-cursor `GuardianCard` approval prompt.

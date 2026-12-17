@@ -6,6 +6,7 @@
     cursor: { x: 500, y: 500, vx: 0, vy: 0, targetX: 500, targetY: 500, visible: true, speed: "balanced" },
     annotations: [],
     clickPacing: null,
+    permissionGuide: null,
     nextAnnotationId: 1,
     activeCheckId: null,
   };
@@ -109,6 +110,42 @@
       drawAnnotation(item, now);
     }
 
+    if (state.permissionGuide) {
+      const g = state.permissionGuide;
+      const x1 = toPxX(g.arrow_from.x);
+      const y1 = toPxY(g.arrow_from.y);
+      const x2 = toPxX(g.target_anchor.x);
+      const y2 = toPxY(g.target_anchor.y);
+      ctx.save();
+      ctx.strokeStyle = "#38BDF8";
+      ctx.fillStyle = "#38BDF8";
+      ctx.lineWidth = 3;
+      ctx.shadowColor = "#38BDF8";
+      ctx.shadowBlur = 12;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+      const angle = Math.atan2(y2 - y1, x2 - x1);
+      ctx.beginPath();
+      ctx.moveTo(x2, y2);
+      ctx.lineTo(x2 - 12 * Math.cos(angle - 0.45), y2 - 12 * Math.sin(angle - 0.45));
+      ctx.lineTo(x2 - 12 * Math.cos(angle + 0.45), y2 - 12 * Math.sin(angle + 0.45));
+      ctx.closePath();
+      ctx.fill();
+      ctx.font = "600 13px -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif";
+      const label = `${g.title}: ${g.instruction}`;
+      const bw = Math.min(360, ctx.measureText(label).width + 20);
+      const bx = Math.min(window.innerWidth - bw - 12, Math.max(12, x1 - bw * 0.5));
+      const by = Math.max(54, y1 - 38);
+      ctx.fillStyle = "rgba(15, 23, 42, 0.94)";
+      ctx.fillRect(bx, by, bw, 32);
+      ctx.strokeRect(bx, by, bw, 32);
+      ctx.fillStyle = "#E0F2FE";
+      ctx.fillText(label, bx + 10, by + 20, bw - 20);
+      ctx.restore();
+    }
+
     if (state.clickPacing) {
       const elapsed = now - state.clickPacing.startedAt;
       const frac = Math.min(1, Math.max(0, elapsed / state.clickPacing.durationMs));
@@ -203,13 +240,24 @@
       state.cursor.targetY = y;
       if (speed) state.cursor.speed = speed;
     },
-    pushAnnotation(annotation) {
-      const id = state.nextAnnotationId++;
+    pushAnnotation(annotation, explicitId) {
+      const id = explicitId ?? state.nextAnnotationId++;
       state.annotations.push({ ...annotation, _id: id });
       return id;
     },
+    updateAnnotation(id, annotation) {
+      const idx = state.annotations.findIndex((a) => a._id === id);
+      if (idx >= 0) {
+        state.annotations[idx] = { ...annotation, _id: id };
+      } else {
+        state.annotations.push({ ...annotation, _id: id });
+      }
+    },
     dismissAnnotation(id) {
       state.annotations = state.annotations.filter((a) => a._id !== id);
+    },
+    setPermissionGuide(callout) {
+      state.permissionGuide = callout || null;
     },
     showGuardianCard(checkId, explanation, x, y) {
       state.activeCheckId = checkId;
@@ -249,6 +297,12 @@
         window.__SKYDIVE_OVERLAY__.showGuardianCard(ev.check_id, ev.explanation);
       } else if (ev.kind === "click_pacing" && ev.point) {
         window.__SKYDIVE_OVERLAY__.showClickPacing(ev.point.x, ev.point.y, ev.label, ev.duration_ms);
+      } else if (ev.kind === "update_anchored_annotations" && Array.isArray(ev.annotations)) {
+        for (const [id, cmd] of ev.annotations) {
+          window.__SKYDIVE_OVERLAY__.updateAnnotation(id, cmd);
+        }
+      } else if (ev.kind === "permission_guide") {
+        window.__SKYDIVE_OVERLAY__.setPermissionGuide(ev.callout);
       }
     });
   }

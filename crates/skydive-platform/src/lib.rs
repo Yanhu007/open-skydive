@@ -7,6 +7,7 @@ pub mod capture_ring;
 pub mod coordinates;
 pub mod executor;
 pub mod hotkey;
+pub mod ink_tracking;
 pub mod input_guards;
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -17,6 +18,7 @@ pub mod macos_capture;
 #[cfg(target_os = "macos")]
 pub mod macos_hook;
 pub mod magic_tag;
+pub mod permissions_guide;
 pub mod recorder;
 pub mod settlement;
 pub mod trace_log;
@@ -50,12 +52,17 @@ pub use executor::{
     ExecutorStatus,
 };
 pub use hotkey::{GlobalHotkeyGuard, GlobalHotkeySpec};
+pub use ink_tracking::{AnchoredAnnotation, InkTracker, transform_command_for_window};
 pub use input_guards::{
     DEFAULT_CLICK_PACING_MS, PeriodSubstitutionGuard, is_click_pacing_target,
     is_os_secure_input_enabled, needs_period_substitution_guard,
 };
 pub use magic_tag::{
     BASE_MAGIC_TAG, DOUBLE_ESC_WINDOW, RawInputEvent, SyntheticEventTag, YieldAction, YieldDetector,
+};
+pub use permissions_guide::{
+    PermissionGuideCallout, PermissionStep, SystemSettingsPage, build_permission_guide,
+    detect_system_settings_page,
 };
 pub use recorder::{
     DEFAULT_RECORDINGS_DIR, RecordedFrameMeta, RecorderOverlayHandle, SessionRecorder,

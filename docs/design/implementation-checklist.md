@@ -193,9 +193,9 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
 - [x] **11.1 Local Encrypted SQLite VFS Task Memory & Paginated History (for L3 / OSWorld 2.0)**
   - [x] Add local SQLite storage (`PRAGMA user_version = 4`, `crates/skydive-server/src/memory_vfs.rs`) with optimistic-lock `state` (`compare_and_swap_state`), durable `pending` queue, and AES-256-GCM encrypted `files` VFS supporting `list`/`read`/`write`/`append`/`search`/`patch` on task notes (`notes.md`) and shared memory (`memory.md`, `preferences.md`).
   - [x] Support on-demand paginated history & chunked attachment (`<= 8 MiB`) retrieval (`memory.history.request` / `memory.history.page` / `memory.attachment.request` / `memory.attachment.chunk` + `AttachmentChunkAssembler`) in `skydive-proto` and `SessionActor`.
-- [ ] **11.2 Window-Tracked Annotations (`InkTracking`) & Guided Onboarding (`SkyPermissions`-style)**
-  - [ ] Anchor screen annotations (`box`, `circle`, `arrow`, `platter`, `ink`) to target window geometry so overlays track window moves and resizes dynamically.
-  - [ ] Add macOS System Settings Accessibility observer + side-docked arrow guide overlay for first-time Screen Recording & Accessibility TCC onboarding.
+- [x] **11.2 Window-Tracked Annotations (`InkTracking`) & Guided Onboarding (`SkyPermissions`-style)**
+  - [x] Anchor screen annotations (`box`, `circle`, `arrow`, `platter`, `ink`) to target window geometry (`InkTracker` + `transform_command_for_window` in `crates/skydive-platform/src/ink_tracking.rs` + `DesktopUiEvent::UpdateAnchoredAnnotations` in `overlay.js`) so overlays track window moves and resizes dynamically.
+  - [x] Add OS System Settings Accessibility observer + side-docked guide arrow overlay (`detect_system_settings_page` + `build_permission_guide` in `crates/skydive-platform/src/permissions_guide.rs` + `DesktopUiEvent::PermissionGuide` in `overlay.js`) for first-time Screen Recording & Accessibility TCC onboarding.
 - [ ] **11.3 Host Engineering & Unified Remote Execution (`RemoteInputExecutor`)**
   - [ ] Add dynamic Settings Schema discovery (`host.get_settings_schema` / `host.update_settings`) and `host.update_if_idle` graceful atomic daemon upgrade support.
   - [ ] Abstract local and remote desktop execution behind a unified `RemoteInputExecutor` interface with TLS certificate-fingerprint pairing for controlling remote VMs, sandboxes, or secondary machines.
