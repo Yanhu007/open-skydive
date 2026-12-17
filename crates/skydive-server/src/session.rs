@@ -254,7 +254,23 @@ impl SessionActor {
                         self.emit_ready_command(pending.command, 0, 0).await?;
                     }
                 }
-                ClientEvent::AnnotationsClear => {}
+                ClientEvent::MemoryHistoryPage { entries, .. } => {
+                    if !entries.is_empty() {
+                        let summary_lines: Vec<String> = entries
+                            .iter()
+                            .take(16)
+                            .map(|e| {
+                                format!("Step {} ({}): {}", e.step_index, e.app_name, e.summary)
+                            })
+                            .collect();
+                        self.pending_inspect_summary = Some(format!(
+                            "[Recalled {} historical steps]\n{}",
+                            entries.len(),
+                            summary_lines.join("\n")
+                        ));
+                    }
+                }
+                ClientEvent::MemoryAttachmentChunk { .. } | ClientEvent::AnnotationsClear => {}
                 ClientEvent::SessionPause => {
                     self.paused = true;
                 }

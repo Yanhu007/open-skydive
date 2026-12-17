@@ -126,6 +126,26 @@ pub struct StageTimings {
     pub settle_ms: u32,
 }
 
+/// Maximum raw attachment size allowed in `history_blobs` / `memory.attachment.chunk` (8 MiB).
+pub const MAX_MEMORY_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
+
+/// A single compact long-horizon history entry returned by `memory.history.page`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryHistoryEntry {
+    /// Monotonic local history row ID.
+    pub id: u64,
+    /// Session identifier that produced this entry.
+    pub session_id: String,
+    /// Step index inside the session.
+    pub step_index: u32,
+    /// Frontmost application observed.
+    pub app_name: String,
+    /// Deterministic compact step outcome summary.
+    pub summary: String,
+    /// Unix timestamp in milliseconds.
+    pub created_at_ms: u64,
+}
+
 /// Events sent from `skydive-server` to `skydive-client`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -215,6 +235,24 @@ pub enum ServerEvent {
         /// Optional 12-stage `AVASTiming`-style span breakdown anchored to `capture_ntp_ms`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stage_timings: Option<StageTimings>,
+    },
+    /// Requests a page of local `SQLite` long-horizon history entries (`memory.history.request`).
+    #[serde(rename = "memory.history.request")]
+    MemoryHistoryRequest {
+        /// Request correlation identifier.
+        request_id: String,
+        /// Exclusive starting history ID cursor (`0` starts from oldest/newest page).
+        cursor: u64,
+        /// Maximum entries requested in one page.
+        page_size: u16,
+    },
+    /// Requests chunked retrieval of an encrypted local attachment (`<= 8 MiB`).
+    #[serde(rename = "memory.attachment.request")]
+    MemoryAttachmentRequest {
+        /// Request correlation identifier.
+        request_id: String,
+        /// Attachment identifier in local `history_blobs`.
+        attachment_id: String,
     },
     /// Recoverable or fatal protocol error.
     #[serde(rename = "error")]
@@ -381,6 +419,33 @@ pub enum ClientEvent {
         approved: bool,
         /// Approval persistence scope.
         scope: ApprovalScope,
+    },
+    /// Paginated local history response (`memory.history.page`).
+    #[serde(rename = "memory.history.page")]
+    MemoryHistoryPage {
+        /// Correlation identifier matching `memory.history.request`.
+        request_id: String,
+        /// Cursor that produced this page.
+        cursor: u64,
+        /// Cursor for the subsequent page, if more rows remain.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<u64>,
+        /// Retrieved history entries.
+        entries: Vec<MemoryHistoryEntry>,
+    },
+    /// Sequential non-interleaved chunk of an attachment (`<= 8 MiB` total).
+    #[serde(rename = "memory.attachment.chunk")]
+    MemoryAttachmentChunk {
+        /// Correlation identifier matching `memory.attachment.request`.
+        request_id: String,
+        /// Attachment identifier.
+        attachment_id: String,
+        /// 0-based sequential chunk index.
+        index: u16,
+        /// Total number of chunks (`count >= 1`).
+        count: u16,
+        /// Base64-encoded chunk bytes (sized so full JSON stays well under 64 KiB).
+        data_base64: String,
     },
     /// Clears all active screen annotations.
     #[serde(rename = "annotations.clear")]
