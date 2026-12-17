@@ -3,7 +3,17 @@
   const ctx = canvas.getContext("2d");
 
   const state = {
-    cursor: { x: 500, y: 500, vx: 0, vy: 0, targetX: 500, targetY: 500, visible: true, speed: "balanced" },
+    cursor: {
+      x: 500,
+      y: 500,
+      vx: 0,
+      vy: 0,
+      targetX: 500,
+      targetY: 500,
+      visible: true,
+      speed: "balanced",
+      trail: [],
+    },
     annotations: [],
     clickPacing: null,
     permissionGuide: null,
@@ -188,24 +198,75 @@
 
       const px = toPxX(state.cursor.x);
       const py = toPxY(state.cursor.y);
+      const speedMag = Math.hypot(state.cursor.vx, state.cursor.vy);
+
+      state.cursor.trail.push({ x: px, y: py, t: now });
+      while (state.cursor.trail.length > 14 || (state.cursor.trail.length > 1 && now - state.cursor.trail[0].t > 180)) {
+        state.cursor.trail.shift();
+      }
+
+      if (speedMag > 0.35 && state.cursor.trail.length >= 2) {
+        ctx.save();
+        ctx.lineCap = "round";
+        for (let i = 1; i < state.cursor.trail.length; i++) {
+          const prev = state.cursor.trail[i - 1];
+          const curr = state.cursor.trail[i];
+          const frac = i / state.cursor.trail.length;
+          ctx.strokeStyle = `rgba(56, 189, 248, ${(frac * 0.42).toFixed(3)})`;
+          ctx.lineWidth = 1.5 + frac * 2.5;
+          ctx.beginPath();
+          ctx.moveTo(prev.x, prev.y);
+          ctx.lineTo(curr.x, curr.y);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // Soft breathing halo centered precisely on the cursor tip.
+      const pulse = 0.5 + 0.5 * Math.sin(now / 420);
       ctx.save();
-      ctx.shadowColor = "#22D3EE";
-      ctx.shadowBlur = 16;
-      // Draw crisp glowing virtual pointer + cyan core so it is unmistakably visible on any backdrop.
+      ctx.beginPath();
+      ctx.arc(px, py, 8 + pulse * 4 + Math.min(5, speedMag * 0.45), 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(56, 189, 248, ${(0.22 + pulse * 0.22).toFixed(3)})`;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      // Crisp glowing virtual pointer.
+      ctx.shadowColor = "rgba(34, 211, 238, 0.85)";
+      ctx.shadowBlur = 14;
       ctx.beginPath();
       ctx.moveTo(px, py);
-      ctx.lineTo(px + 14, py + 11);
-      ctx.lineTo(px + 7, py + 12);
-      ctx.lineTo(px + 10, py + 20);
-      ctx.lineTo(px + 6, py + 21);
-      ctx.lineTo(px + 3, py + 13);
-      ctx.lineTo(px, py + 17);
+      ctx.lineTo(px + 15, py + 11.5);
+      ctx.lineTo(px + 7.8, py + 12.6);
+      ctx.lineTo(px + 10.6, py + 20.5);
+      ctx.lineTo(px + 6.8, py + 21.8);
+      ctx.lineTo(px + 3.8, py + 13.8);
+      ctx.lineTo(px, py + 18);
       ctx.closePath();
-      ctx.fillStyle = "#22D3EE";
+      ctx.fillStyle = "#38BDF8";
       ctx.fill();
       ctx.lineWidth = 1.75;
       ctx.strokeStyle = "#F8FAFC";
       ctx.stroke();
+
+      // Compact floating name pill beside cursor.
+      const pillX = px + 18;
+      const pillY = py + 14;
+      const pillW = 54;
+      const pillH = 19;
+      ctx.shadowBlur = 8;
+      ctx.shadowColor = "rgba(0, 0, 0, 0.35)";
+      ctx.fillStyle = "rgba(15, 23, 42, 0.9)";
+      ctx.beginPath();
+      ctx.roundRect(pillX, pillY, pillW, pillH, 9.5);
+      ctx.fill();
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.45)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+      ctx.font = "600 10.5px 'Segoe UI Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+      ctx.fillStyle = "#E0F2FE";
+      ctx.fillText("Skydive", pillX + 8, pillY + 13);
       ctx.restore();
     }
 

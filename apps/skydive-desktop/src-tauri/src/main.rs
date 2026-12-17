@@ -253,11 +253,11 @@ fn main() {
                         let scale = mon.scale_factor().max(1.0);
                         let sw = f64::from(mon.size().width);
                         #[allow(clippy::cast_possible_truncation)]
-                        let hud_w = (620.0 * scale).round() as i32;
+                        let hud_w = (680.0 * scale).round() as i32;
                         #[allow(clippy::cast_possible_truncation)]
                         let x = ((sw as i32 - hud_w) / 2).max(16);
                         #[allow(clippy::cast_possible_truncation)]
-                        let y = (14.0 * scale).round() as i32;
+                        let y = (6.0 * scale).round() as i32;
                         let _ = hud.set_position(PhysicalPosition::new(x, y));
                     }
                     if !opts.overlay_daemon {
