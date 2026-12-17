@@ -414,9 +414,34 @@ impl ClientExecutor {
                         let frontmost_app = self.observe_frontmost_app();
                         let focused_pw = self.is_focused_password();
                         let dsl_line = sanitize_command_for_log(&cmd, focused_pw);
-                        let res = self
-                            .execute_single_command(&upd.id, &cmd, transport, &mut overlay_commands)
-                            .await;
+                        let res = if mode == ExecutionMode::DryRun {
+                            match &cmd {
+                                CommandBody::Inspect => {
+                                    self.send_inspect_result(&upd.id, transport).await;
+                                    Ok(None)
+                                }
+                                CommandBody::Label { .. }
+                                | CommandBody::Box { .. }
+                                | CommandBody::Circle { .. }
+                                | CommandBody::Line { .. }
+                                | CommandBody::Arrow { .. }
+                                | CommandBody::Platter { .. }
+                                | CommandBody::Ink { .. }
+                                | CommandBody::Clear => {
+                                    overlay_commands.push(cmd.clone());
+                                    Ok(None)
+                                }
+                                _ => Ok(None),
+                            }
+                        } else {
+                            self.execute_single_command(
+                                &upd.id,
+                                &cmd,
+                                transport,
+                                &mut overlay_commands,
+                            )
+                            .await
+                        };
                         let exec_ms =
                             u32::try_from(exec_start.elapsed().as_millis()).unwrap_or(u32::MAX);
                         total_steps += 1;

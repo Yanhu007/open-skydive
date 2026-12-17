@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use skydive_copilot::{CopilotResponsesClient, StaticTokenProvider};
+use skydive_lab::bench_speed::run_offline_speed_benchmark;
 use skydive_lab::grounding::{
     aggregate_grounding_report, builtin_grounding_smoke_samples, evaluate_grounding_live,
     load_grounding_dataset, score_grounding_prediction,
@@ -35,8 +36,29 @@ async fn main() {
         Some("eval-grounding") => run_eval_grounding(&args[1..]).await,
         Some("eval-safety") => run_eval_safety(&args[1..]).await,
         Some("eval-waa") => run_eval_waa(&args[1..]).await,
+        Some("bench-speed") => run_bench_speed(&args[1..]),
         _ => run_system_benchmarks().await,
     }
+}
+
+fn run_bench_speed(args: &[String]) {
+    let mut runs = 10usize;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--runs" && i + 1 < args.len() {
+            if let Ok(v) = args[i + 1].parse::<usize>() {
+                runs = v.max(1);
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    let report = run_offline_speed_benchmark(runs);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).unwrap_or_default()
+    );
 }
 
 #[allow(clippy::too_many_lines)]

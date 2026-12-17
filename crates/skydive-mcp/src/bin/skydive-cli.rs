@@ -35,6 +35,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match sub.as_str() {
         "login" => rt.block_on(cmd_login(&args)),
         "inspect" => cmd_inspect(),
+        "doctor" => cmd_doctor(&args),
+        "notes" => cmd_notes(&args),
         "run" => cmd_run(rt.handle(), &args),
         _ => {
             print_usage();
@@ -48,7 +50,146 @@ fn print_usage() {
     println!("Usage:");
     println!("  skydive-cli login [--client-id <id>]");
     println!("  skydive-cli inspect");
+    println!("  skydive-cli doctor [--write-readiness <path>]");
+    println!("  skydive-cli notes [list | add <app> <note> | remove <app>]");
     println!("  skydive-cli run \"<goal>\" [--dry-run] [--max-steps <n>]");
+}
+
+#[allow(clippy::too_many_lines)]
+fn cmd_doctor(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut readiness_out: Option<std::path::PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--write-readiness" && i + 1 < args.len() {
+            readiness_out = Some(std::path::PathBuf::from(&args[i + 1]));
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut problems = Vec::new();
+    let (display_count, screen_ok, a11y_ok) = {
+        #[cfg(target_os = "windows")]
+        {
+            use skydive_platform::DisplayTopologyProvider as _;
+            skydive_platform::windows::enable_per_monitor_dpi_v2();
+            let displays = skydive_platform::windows_capture::Win32DisplayTopology::new()
+                .displays()
+                .unwrap_or_default();
+            let cap_ok = skydive_platform::windows_capture::Win32DesktopCapture::new()
+                .capture_display(0)
+                .is_ok();
+            let a11y_ok =
+                skydive_platform::windows_accessibility::Win32AccessibilityProvider::new()
+                    .inspect_frontmost()
+                    .is_ok();
+            if !cap_ok {
+                problems.push("Windows desktop capture failed on display 0".to_owned());
+            }
+            if !a11y_ok {
+                problems.push("Windows UIAutomation inspect_frontmost failed".to_owned());
+            }
+            (displays.len(), cap_ok, a11y_ok)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use skydive_platform::DisplayTopologyProvider as _;
+            let displays = skydive_platform::macos_capture::MacOsDisplayTopology::new()
+                .displays()
+                .unwrap_or_default();
+            let tcc = skydive_platform::macos::check_tcc_permissions();
+            if !tcc.screen_recording {
+                problems.push(
+                    "macOS Screen Recording not granted (System Settings -> Privacy & Security -> Screen & System Audio Recording)"
+                        .to_owned(),
+                );
+            }
+            if !tcc.accessibility {
+                problems.push(
+                    "macOS Accessibility not granted (System Settings -> Privacy & Security -> Accessibility)"
+                        .to_owned(),
+                );
+            }
+            (displays.len(), tcc.screen_recording, tcc.accessibility)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            (0usize, false, false)
+        }
+    };
+
+    let mut configured_key_envs = Vec::new();
+    for preset in skydive_copilot::all_provider_presets() {
+        if !preset.api_key_env.is_empty()
+            && std::env::var(preset.api_key_env).is_ok_and(|v| !v.trim().is_empty())
+            && !configured_key_envs.iter().any(|k| k == preset.api_key_env)
+        {
+            configured_key_envs.push(preset.api_key_env.to_owned());
+        }
+    }
+    let selected_model = std::env::var("SKYDIVE_MODEL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| format!("copilot:{}", skydive_copilot::DEFAULT_COPILOT_MODEL));
+    if let Ok(spec) = skydive_copilot::ProviderSpec::parse(&selected_model) {
+        if !spec.supports_vision() {
+            problems.push(format!(
+                "Selected model `{selected_model}` does not support vision image input"
+            ));
+        }
+        if !spec.preset.api_key_env.is_empty()
+            && !configured_key_envs
+                .iter()
+                .any(|k| k == spec.preset.api_key_env)
+        {
+            problems.push(format!(
+                "Environment variable `{}` is not set for `{selected_model}`",
+                spec.preset.api_key_env
+            ));
+        }
+    }
+
+    let report = skydive_platform::ReadinessReport {
+        os: std::env::consts::OS.to_owned(),
+        display_count,
+        screen_recording_ok: screen_ok,
+        accessibility_ok: a11y_ok,
+        configured_key_envs,
+        selected_model,
+        problems,
+    };
+
+    if let Some(path) = readiness_out {
+        report.write_to(&path)?;
+    }
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+fn cmd_notes(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let path = skydive_platform::AppNotesStore::default_path();
+    let mut store = skydive_platform::AppNotesStore::load_from(&path)?;
+    match args.first().map(String::as_str) {
+        Some("add") if args.len() >= 3 => {
+            let app = &args[1];
+            let note = args[2..].join(" ");
+            store
+                .add_note(app, &note)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+            store.save_to(&path)?;
+            println!("Saved note for `{app}` in {}", path.display());
+        }
+        Some("remove") if args.len() >= 2 => {
+            let removed = store.remove_app(&args[1]);
+            store.save_to(&path)?;
+            println!("Removed notes for `{}`: {removed}", args[1]);
+        }
+        _ => {
+            println!("{}", serde_json::to_string_pretty(&store)?);
+        }
+    }
+    Ok(())
 }
 
 async fn cmd_login(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {

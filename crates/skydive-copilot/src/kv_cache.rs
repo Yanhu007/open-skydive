@@ -98,6 +98,7 @@ impl ConversationPrefix {
         let mode_str = match mode {
             ExecutionMode::Act => "act",
             ExecutionMode::Guide => "guide",
+            ExecutionMode::DryRun => "dry_run",
         };
         let prefix_items = vec![
             json!({

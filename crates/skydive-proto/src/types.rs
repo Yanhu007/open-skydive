@@ -73,6 +73,8 @@ pub enum ExecutionMode {
     Act,
     /// Teach and highlight via screen overlays without taking input control.
     Guide,
+    /// Full capture, planning, and virtual-cursor/overlay preview without injecting any OS input.
+    DryRun,
 }
 
 /// Decoupled virtual cursor animation speed.
