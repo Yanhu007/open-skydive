@@ -1,27 +1,31 @@
 # Wire Protocol, Streaming DSL & Multi-Host Integration Specification
 
-<!-- Last verified: 2026-12-15 -->
+<!-- Last verified: 2026-12-17 -->
 
 ## 1. Line-Streamed Action & Annotation DSL (`skydive-proto::dsl`)
 
-To minimize Time-to-First-Action (TTFA) on `POST /responses`, `gpt-6.1-terra` outputs one atomic command per line. Every DSL command has a 1-to-1 lossless bidirectional mapping to the structured JSON `CommandBody` AST transmitted over `SkyLink v1`.
+To minimize Time-to-First-Action (TTFA) on Copilot `ws:/responses` (and HTTP/2 `POST /responses` fallback), `gpt-6.1-terra` outputs one atomic command per line. Every DSL command (**25 commands total**) has a 1-to-1 lossless bidirectional mapping to the structured JSON `CommandBody` AST transmitted over `SkyLink v1`.
 
-### 1.1 Pointer, Keyboard & Control Grammar
+### 1.1 Pointer, Keyboard, Native OS Fast-Path & Control Grammar
 
 | DSL Line Syntax | Semantics | Execution Notes |
 | --- | --- | --- |
 | `move <x>,<y>` | Glide virtual/target cursor to normalized `(x, y)` in `[0, 1000]` | Animates at configured `Deliberate` / `Balanced` / `Fast` speed |
-| `click [left\|right\|middle\|double] [<x>,<y>]` | Click at current or specified point | Applies `< 1 ms` AX/UIA magnetic sub-pixel snap when enabled |
+| `click [left\|right\|middle\|double] [<x>,<y>]` | Click at current or specified point | Applies `< 1 ms` AX/UIA magnetic sub-pixel snap (`<= 160×64 px` controls) when enabled |
 | `drag <x1>,<y1> <x2>,<y2>` | Smooth press-drag-release gesture | Automatically releases on physical user interruption or abort |
-| `scroll <dy>[,<dx>]` | Pixel/wheel scroll at current cursor location | Uses smooth wheel deltas (`CGScrollEventUnitPixel` / `MOUSEEVENTF_WHEEL`) |
-| `text <json_or_raw_string>` | Instant IME-immune Unicode text entry | Blocked automatically if focused element is a secure password field |
-| `press <Key>` | Single key tap (e.g., `Return`, `Tab`, `Escape`, `ArrowDown`) | Normalizes cross-platform key names (`CmdOrCtrl` -> `Cmd` / `Ctrl`) |
-| `hotkey <Mod+Key>` | Shortcut chord (e.g., `cmd+k`, `ctrl+shift+p`) | Checked by `Guardian` Tier-1 before injection |
+| `scroll <dy>[,<dx>]` | Pixel/wheel scroll at current cursor location (`negative=down`, `positive=up`) | Auto-centers cursor inside foreground window before scrolling; uses smooth wheel deltas |
+| `text <json_or_raw_string>` | Instant IME-immune Unicode text entry | Blocked automatically if focused element is a secure password field or macOS Secure Input is active |
+| `press <Key>` | Single key tap (e.g., `Return`, `Tab`, `Escape`, `ArrowDown`) | Normalizes cross-platform key names (`CmdOrCtrl` -> `Cmd` / `Ctrl`); clears stale modifiers |
+| `hotkey <Mod+Key>` | Shortcut chord (e.g., `cmd+k`, `ctrl+shift+p`, `win+r`) | Checked by `Guardian` Tier-1 before injection |
 | `hold <KeyOrButton>` / `release` | Hold modifier/button across commands; `release` clears all holds | Guaranteed `release` on session close, error, or double-`Esc` |
 | `sleep <ms>` | Explicit bounded wait (`0..5000 ms`) | Prefer automatic visual settlement over manual `sleep` |
-| `inspect` | Request immediate AX/UIA interactive element tree + `2×` crop | Escalates next turn reasoning effort if previous action failed |
+| `open_app "<app>"` | Launch or foreground a desktop application directly via OS shell | Faster and more reliable than visual launcher navigation |
+| `focus_app "<window_title>"` | Bring an existing visible window matching substring to foreground | Promotes occluded windows via Z-order (`AttachThreadInput` on Windows) |
+| `open_uri "<uri>"` | Open an OS URI or Settings deep-link (`ms-settings:...`, URLs) | Uses native `ShellExecuteW` on Windows without leaking keystrokes; auto-attaches UIA snapshot |
+| `verify_uia "<expected_text>"` | Fast local `< 5 ms` AX/UIA text assertion on frontmost app | Permits safe single-turn `action -> verify_uia -> done` completion |
+| `inspect` | Request immediate AX/UIA interactive element tree + `2×` crop | Escalates next turn reasoning effort if previous action failed; deduplicated per turn & guarded after 2 consecutive inspect-only turns |
 | `confirm "<reason>"` | Pause and surface `GuardianCard` / Host approval before next action | Required before irreversible external sends, deletions, or purchases |
-| `done "<summary>"` | Mark current user/host goal complete with concise outcome summary | Flushes final verification frame to caller |
+| `done "<summary>"` | Mark current user/host goal complete with concise outcome summary | Blocked in same turn as mutating actions unless preceded by `verify_uia`; flushes final verification frame |
 
 ### 1.2 Screen Overlay, Teaching & Ink Grammar
 
@@ -58,7 +62,7 @@ Over HTTP/2 WebSocket (`/v1/skylink`) or local IPC stream, each binary frame use
 ```
 
 - `0x01` `ControlJson`: UTF-8 JSON `ClientEvent` or `ServerEvent` (`<= 64 KiB`).
-- `0x02` `ScreenFrameWebP`: `[u64 capture_ntp_ms][u16 display_id][u16 width][u16 height][u8[32] dirty_grid_256bit][webp_bytes...]`.
+- `0x02` `ScreenFrameWebP`: `[u64 capture_ntp_ms][u16 display_id][u16 width][u16 height][u8[32] dirty_grid_256bit][webp_bytes...]` *(Stage 10 planned: optional `u64 frame_generation` header extension for `DisplayFrameFence` cross-display gating)*.
 - `0x03` `CursorCropWebP`: `[u64 capture_ntp_ms][u16 center_x][u16 center_y][u16 crop_px][webp_bytes...]`.
 - `0x04` `SharedMemoryDescriptor` (Local Sidecar only): `[u64 slot_generation][u32 ring_slot_index][u32 byte_len]` referencing pre-mapped OS shared memory (`mmap` / `CreateFileMappingW`).
 - `0x05` `AudioOpusFrame` (Reserved for Phase 2 Voice): `[u64 capture_ntp_ms][opus_48k_packet...]`.
@@ -68,18 +72,19 @@ Over HTTP/2 WebSocket (`/v1/skylink`) or local IPC stream, each binary frame use
 #### Server -> Client (`ServerEvent`)
 - `session.created`: `{ session_id, server_mode: "sidecar" | "remote", model: "gpt-6.1-terra", capabilities }`
 - `input.accepted`: `{ client_event_id, submission_id }`
-- `computer.commands`: `{ batch_seq, updates: [{ op: "begin" | "delta" | "ready" | "cancelled", id, input_video_capture_ntp_ms, command }] }`
+- `computer.commands`: `{ batch_seq, updates: [{ op: "begin" | "delta" | "ready" | "cancelled", id, input_video_capture_ntp_ms, frame_generation?, command }] }`
 - `computer.label.updated`: `{ label_id, title }`
-- `computer.safety.started` / `computer.safety.finished`: `{ check_id, tier: 1 | 2, outcome: "allowed" | "blocked" | "confirm_required" | "cancelled", explanation }`
+- `computer.safety.started` / `computer.safety.finished`: `{ check_id, tier: 1 | 2, outcome: "allowed" | "blocked" | "confirm_required" | "cancelled", explanation }` *(Stage 10 planned: lightweight `click_pacing` advisory metadata for medium-risk targets)*
 - `computer.inspect.started`: `{ id, scope: "focused" | "frontmost_window" | "point" }`
-- `telemetry.frame`: `{ frame_id, capture_to_first_action_ms, ttft_ms, cached_input_tokens, input_tokens, output_tokens }`
+- `telemetry.frame`: `{ frame_id, capture_to_first_action_ms, ttft_ms, cached_input_tokens, input_tokens, output_tokens, stage_timings? }` *(Stage 10 planned `stage_timings`: 12-stage `AVASTiming`-style span breakdown anchored to `capture_ntp_ms`)*
+- `memory.history.request` / `memory.attachment.request` *(Stage 11 planned)*: On-demand paginated local SQLite VFS history & chunked attachment (`<= 8 MiB`) retrieval for 100–500 step L3 workflows.
 - `error` / `session.closed`: `{ code, reason, message }`
 
 #### Client -> Server (`ClientEvent`)
 - `input.text.append`: `{ client_event_id, submission_id, text, mode: "act" | "guide", steer: bool }` (supports both initial goals and mid-flight steering!)
 - `computer.command.results`: `{ batch_seq, settled_in_ms, results: [{ command_id, ok, snapped_point?, error?, timing }] }`
-- `computer.input.nack`: `{ batch_seq, aborted_from_command_id, reason: "human_takeover" | "window_changed" | "modal_detected" | "guardian_denied" | "stale_frame" }`
-- `computer.inspect.result`: `{ id, frontmost_app, window_bounds, focused_element, interactive_nodes[] }`
+- `computer.input.nack`: `{ batch_seq, aborted_from_command_id, reason: "human_takeover" | "window_changed" | "modal_detected" | "guardian_denied" | "stale_frame" }` *(used by `DisplayFrameFence` on cross-display generation mismatch)*
+- `computer.inspect.result`: `{ id, frontmost_app, window_bounds, focused_element, interactive_nodes[], ax_diff? }`
 - `computer.safety.decision`: `{ check_id, approved: bool, scope: "once" | "session" }`
 - `annotations.clear` / `session.pause` / `session.resume` / `session.stop`
 
@@ -91,7 +96,10 @@ A core design goal of `open-skydive` is enabling **any** Desktop Agent app to ga
 
 ### 3.1 Mode A: Standard MCP Server (`Codex` / `Claude` / `DeepSeek Harness`)
 
-`skydive-mcp` runs over `stdio` (`skydive-mcp --stdio`) or attaches to the running local desktop daemon (`http://127.0.0.1:19420/mcp`).
+`skydive-mcp` runs over `stdio` (`skydive-mcp`, supporting `--dry-run`) or exposes a Streamable HTTP router (`POST /mcp` via `build_mcp_http_router`). During live `computer_task` execution, `skydive-mcp`:
+- Accepts dynamic in-place token updates via JSON-RPC method **`host/update_auth`** (`{ bearer_token, endpoint?, profile_generation? }`) without restarting a pooled MCP process;
+- Streams dirty-frame-deduplicated `<= 480×300 / <= 2 fps` PiP thumbnails via **`notifications/skydive/activity_frame`** and live visual action updates via **`notifications/skydive/overlay_command`**;
+- Auto-spawns the sibling **`skydive-desktop --overlay-daemon`** (UDP `127.0.0.1:19425`, opt-out via `SKYDIVE_NO_OVERLAY=1`, auto-hides after 15 s idle) to render live click-through virtual cursor and annotations on the user's desktop.
 
 #### Exposed MCP Tools
 
@@ -142,3 +150,6 @@ For desktop hosts that manage their own authenticated GitHub Copilot lifecycle, 
 2. **Unified Approval & PiP Forwarding**:
    - When `Guardian` flags a `confirm_required` action (or first-time target app access), `open-skydive` can either show its native near-cursor `GuardianCard` or delegate the prompt to the host's native approval card (`host.request_approval`).
    - Bounded settled observation thumbnails (`<= 480×300` WebP, max 2 fps) stream over `host.activity_frame` to populate the host's in-app Picture-in-Picture preview without opening a duplicate OS screen-capture session.
+3. **Dynamic Settings Schema & Idle-Safe Upgrades (Planned — Stage 11)**:
+   - `host.get_settings_schema` / `host.update_settings`: Allows desktop hosts to render `open-skydive` controls (cursor speed, ClickPacing, display composition, safety gates) dynamically from native metadata rather than hardcoding UI schemas.
+   - `host.update_if_idle`: Allows hosts to stage and atomically upgrade the native daemon/overlay binary once active tasks settle.

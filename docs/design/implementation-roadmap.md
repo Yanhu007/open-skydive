@@ -1,6 +1,6 @@
 # Workspace Layout, Implementation Roadmap & Validation Lab
 
-<!-- Last verified: 2026-12-15 -->
+<!-- Last verified: 2026-12-17 -->
 
 ## 1. Cargo Workspace & Application Layout
 
@@ -8,25 +8,30 @@
 open-skydive/
 ├── Cargo.toml                      # Workspace root (shared lints, release LTO, tokio/serde/tracing versions)
 ├── crates/
-│   ├── skydive-proto/              # Zero-IO wire types, streaming single-line DSL parser, Host RPC schemas
-│   ├── skydive-transport/          # RealtimeTransport: local UDS/NamedPipe+mmap & remote HTTP/2 WS binary mux
-│   ├── skydive-platform/           # OS abstraction traits + perceptual 16x16 settlement + DPI mapper
-│   │   ├── src/macos/              # ScreenCaptureKit+IOSurface, CGEvent+UserData tag, AXUIElement, NSPanel
-│   │   └── src/windows/            # WGC/DXGI+D3D11, WDA_EXCLUDEFROMCAPTURE, SendInput+dwExtraInfo, UIA
-│   ├── skydive-guardian/           # Tier-1 (<2ms deterministic probe) & Tier-2 (Terra safety check + approvals)
-│   ├── skydive-copilot/            # GitHub OAuth / Host token provider, warm HTTP/2 /responses SSE, KV-cache
+│   ├── skydive-proto/              # Zero-IO wire types, 25-command streaming DSL parser, Host RPC schemas
+│   ├── skydive-transport/          # RealtimeTransport: local channels + StreamMux & remote HTTP/2 WS binary mux
+│   ├── skydive-platform/           # OS abstraction traits + ClientExecutor + 16x16 settlement + DPI + Trace/Recorder
+│   │   ├── src/macos*.rs           # CoreGraphics excluded capture, CGEvent+UserData, AXUIElement, CGEventTap
+│   │   └── src/windows*.rs         # DXGI+D3D11 + GDI fallback, WDA_EXCLUDEFROMCAPTURE, SendInput, IUIAutomation, hooks
+│   ├── skydive-guardian/           # Tier-1 (<2ms deterministic probe) & Tier-2 (classifier + approvals)
+│   ├── skydive-copilot/            # Device Code / Host RPC auth, persistent ws:/responses + HTTP/2 SSE fallback, KV-cache
 │   ├── skydive-server/             # Axum + Tokio orchestrator (embedded Sidecar or standalone remote server)
-│   ├── skydive-mcp/                # MCP Server (stdio + Streamable HTTP) & Host RPC bridge
-│   └── skydive-lab/                # Cross-platform deterministic GUI target app + automated TTFA/DPI benchmarks
+│   ├── skydive-mcp/                # MCP Server (stdio + Streamable HTTP), Host RPC bridge, overlay UDP bridge, skydive-cli
+│   └── skydive-lab/                # Cross-platform deterministic GUI harness + eval-grounding/safety/waa benchmarks
 ├── apps/
-│   └── skydive-desktop/            # Tauri v2 shell: non-activating top HUD pill + 60/120fps click-through overlay
+│   └── skydive-desktop/            # Tauri v2 shell: non-activating HUD pill + 60/120fps overlay + --overlay-daemon
+├── benchmarks/
+│   └── osworld_adapter/            # Universal Python Agent adapter for OSWorld, OSWorld 2.0, and WindowsAgentArena
 └── docs/
     ├── research/
-    │   └── openai-skydive-investigation.md
+    │   ├── openai-skydive-investigation.md
+    │   └── fast-loop-model-benchmark.md
     └── design/
         ├── architecture.md
         ├── protocol-and-host-integration.md
-        └── implementation-roadmap.md
+        ├── implementation-roadmap.md
+        ├── implementation-checklist.md
+        └── evaluation-and-benchmarks.md
 ```
 
 ---
@@ -70,35 +75,34 @@ Once Milestone 1 (`skydive-proto` + workspace scaffold) lands, four major tracks
 
 ## 3. Phased Delivery Plan
 
-### Phase 1 (MVP — Visual + Streaming Actions + GPU Overlay + Mid-Flight Text Steer + Multi-Host MCP)
+### Phase 1 (Completed Core MVP — Visual + Streaming Actions + Dual-OS Native + `ws:/responses` + GPU Overlay + Multi-Host MCP)
 
-1. **`init-rust-workspace` (`skydive-proto`)**:
-   - Workspace `Cargo.toml`, strict `clippy` / `rustfmt` configuration, GitHub Actions local-ready scripts.
-   - Streaming single-line DSL parser (`move`, `click`, `drag`, `scroll`, `text`, `press`, `hotkey`, `hold`, `release`, `sleep`, `inspect`, `confirm`, `done`, `label`, `box`, `circle`, `line`, `arrow`, `platter`, `ink`, `clear`), binary envelope codec, and `ServerEvent` / `ClientEvent` / `HostRpc` schemas with property-based round-trip tests.
-2. **`build-skylink-transport` (`skydive-transport`)**:
-   - `RealtimeTransport` trait with backpressure-safe newest-frame replacement (dropping stale unconsumed frames rather than building a latency queue) while guaranteeing ordered lossless delivery for `ControlJson` events.
-   - Local Sidecar IPC (`NamedPipe` on Windows, `UnixStream` on macOS + shared-memory frame slots) and remote HTTP/2 WebSocket binary multiplexer.
-3. **`build-copilot-terra-engine` (`skydive-copilot` + `skydive-server`)**:
-   - GitHub Copilot authentication (`Device Code` standalone flow + external Host token callback + proactive token refresh) and pre-warmed HTTP/2 `/responses` SSE stream client (`Copilot-Vision-Request: true`).
-   - Append-only KV-cache context engine, 3-image temporal vision bundler (`[prev_thumb, curr_screen, cursor_2x_crop]`), per-line streaming command dispatcher, mid-flight `steer_queue` preemption, and `nack` -> `inspect` reasoning escalation (`minimal` -> `low`/`medium`).
-4. **`build-windows-native-backend` (`skydive-platform::windows`)**:
-   - `Windows.Graphics.Capture` + `D3D11` persistent capture ring, `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` self-exclusion, SIMD `16×16` settlement detector, per-monitor DPI v2 coordinate mapper, `UIAutomation` `< 1 ms` magnetic click snap & `inspect`, `SendInput` with `dwExtraInfo` magic tag + instant `KEYEVENTF_UNICODE` text injection, and low-level hook `< 5 ms` physical yield + double-`Esc` stop.
-5. **`build-macos-native-backend` (`skydive-platform::macos`)**:
-   - `ScreenCaptureKit` (`SCStream` + `IOSurface`) excluding own `CGWindowID`s, `CGEventPostToPid` / `CGEventPost` with `CGEventSourceUserData` magic tag, `AXUIElement` magnetic snap & `inspect`, `NSPanel` `.nonactivatingPanel` focus-steal guard, `CGEventTap` `< 5 ms` physical yield, and macOS TCC onboarding helper.
-6. **`build-realtime-guardian` (`skydive-guardian`)**:
-   - `< 2 ms` synchronous Tier-1 policy engine (self-control denylist, password-field blocker, destructive command/shortcut rules, external communication/payment detectors) + Tier-2 parallel minimal-effort `gpt-6.1-terra` safety classifier and approval state machine.
-7. **`build-tauri-hud-overlay` (`apps/skydive-desktop`)**:
-   - Top-center draggable non-activating HUD pill (`Ctrl/Opt + Space` toggle, live status label, mid-flight text steering input, `Deliberate`/`Balanced`/`Fast` speed selector, `Pause`/`Stop`) + click-through full-screen 60/120 fps Canvas/WebGL2 overlay (spring-physics virtual cursor, glowing boxes, spotlights, arrows, markdown platters, ink strokes, and near-target `GuardianCard`).
-8. **`build-mcp-and-host-sdk` (`skydive-mcp`)**:
-   - `stdio` and Streamable HTTP MCP server (`computer_task`, `computer_steer`, `computer_annotate`, `computer_clear_annotations`, `computer_inspect`) verified with Codex CLI / Claude / DeepSeek configs, plus `skydive-host-rpc` adapter for custom desktop hosts.
-9. **`build-validation-lab-benchmarks` (`skydive-lab`)**:
-   - Deterministic cross-platform GUI harness and automated latency/accuracy verification suite.
+All nine Phase 1 tracks plus PR #10 latency & realtime upgrades (`439b095`) are implemented and verified across Windows 11, macOS (`arm64`), and Ubuntu KVM (`OSWorld-Verified`):
 
-### Phase 2 (Post-MVP Expansion — Real-Time Voice & Extended Capabilities)
+1. **`skydive-proto` & `skydive-transport`**: 25-command streaming DSL (including `open_app`, `focus_app`, `open_uri`, `verify_uia`), 8-byte `SkyLink v1` binary mux, newest-frame replacement slot, Sidecar channels, and remote WS client.
+2. **`skydive-copilot` & `skydive-server`**: Device Code + Host RPC auth, persistent **`ws:/responses`** transport with transparent HTTP/2 POST SSE fallback, append-only KV-cache (`prompt_cache_key`, `K=24` compaction), single-image normal turns + `prev_keyframe`/`2×` crop on `nack`, Turn 0 desktop state injection, `SessionActor` `steer` preemption, and empty-turn / `inspect`-loop / same-turn-`done` guards.
+3. **`skydive-platform` (Windows 11 + macOS Native)**:
+   - Windows: `DXGI Desktop Duplication + D3D11` in 30 fps `PersistentCaptureRing` (with GDI fallback), `WDA_EXCLUDEFROMCAPTURE`, zero-WebP RGBA settlement (`diff_rgba_frame`), `IUIAutomation` COM + Win32 fallback, magic-tagged `SendInput` + atomic clipboard fallback, `WH_MOUSE_LL`/`WH_KEYBOARD_LL` `< 5 ms` yield with rebound filtering.
+   - macOS: `CoreGraphics` excluded-window capture (`NSWindowSharingNone`), magic-tagged `CGEvent` with 20-unit UTF-16 CJK chunking, `AXUIElement`, `CGEventTap` `< 5 ms` yield, and `NSApplicationActivationPolicyAccessory`.
+4. **`skydive-guardian`, `skydive-desktop`, `skydive-mcp` & `skydive-lab`**: Two-tier safety engine + `GuardianCard`, Tauri v2 HUD + 60/120 fps click-through overlay + `--overlay-daemon` UDP bridge, 5-tool MCP (`stdio` + Streamable HTTP + `host/update_auth` + PiP/overlay notifications), `benchmarks/osworld_adapter/`, JSONL trace auditor + `--record-video` HTML5 replay, and `eval-grounding`/`eval-safety`/`eval-waa`.
 
-- **Streaming Voice Input ("Act While You Speak")**: Local low-latency VAD + streaming speech-to-text (local Whisper/Moonshine or pluggable cloud realtime STT) feeding incremental `input.text.append(partial=true)` clauses into `SessionActor` so step 1 starts before the user finishes speaking; `Cmd/Ctrl + D` instant voice/text toggle and 48 kHz UI sound cues.
-- **Optional `webrtc-compat` Transport Adapter**: H.264 + Opus + DataChannel adapter if needed for third-party WebRTC cloud sandboxes or mobile remote viewing.
-- **Multi-Window Parallel Background Sandboxes**: Virtual offscreen desktop / background window session multiplexing where supported by OS compositors.
+### Phase 1.5 (Stage 10 — High-Value Multi-Display Safety, Proactive AX/Diff, Real-Desktop Guards & 12-Stage Telemetry)
+
+Directly absorbs high-leverage architectural insights from comparative Skydive analysis while remaining clean-room and cross-platform:
+
+1. **`MultiDisplayComposition` + `DisplayFrameFence`**: Compose active display at full resolution with secondary displays as a compact side thumbnail strip; gate in-flight commands with a monotonic `frame_generation` counter (`NackReason::StaleFrame` on display/DPI switch).
+2. **`AXEnablementAssertion` + 9-Pass AX/UIA Compaction & Incremental Diffs**: Proactively enable lazy macOS AX trees on Electron/Chromium apps (`AXManualAccessibility` / `AXEnhancedUserInterface`), compact redundant containers & prune invisible subtrees, and send incremental diffs.
+3. **Real-Desktop Input Guards & Lightweight `ClickPacing`**: Add macOS `IsSecureEventInputEnabled()` (`SecureInputFocus`), `PeriodSubstitutionGuard` (preventing double-space-to-period / smart-quote interference), and lightweight near-cursor `ClickPacing` countdowns for medium-risk actions.
+4. **12-Stage Latency Telemetry (`AVASTiming`-style) & `ws:/responses` Pre-Warming**: Decompose `capture_ntp_ms` -> `settle` into 12 granular spans in `telemetry.frame`/JSONL traces, and add eager `ws:/responses` pre-warming + idle keepalive probes.
+5. **Remaining Phase-1 Platform & Shell Polish**: Upgrade macOS capture to 30 fps `ScreenCaptureKit` (`SCStream` + `IOSurface` + `CGDisplayRegisterReconfigurationCallback`), optional Windows `WGC` + OS `mmap`/`CreateFileMappingW` frame slots, global hotkey (`Ctrl/Opt + Space`) with clean restore, `skydive-mcp --connect-or-spawn-daemon`, and background-first UIA `InvokePattern`/`ValuePattern` & macOS `CGEventPostToPid`/`AXPress`.
+
+### Phase 2 (Stages 11–12 — Long-Horizon Memory, Visual Polish, Voice, Remote Execution & Production Distribution)
+
+- **Local Encrypted SQLite VFS Memory & Paginated History**: Task-scoped encrypted VFS (`notes.md`/`memory.md`/`preferences.md`, `list`/`read`/`write`/`append`/`search`/`patch`, optimistic revision lock) + on-demand `memory.history.request` chunking for 100–500 step L3 workflows (OSWorld 2.0).
+- **Window-Tracked Annotations (`InkTracking`) & Guided TCC Onboarding (`SkyPermissions`-style)**: Anchor overlay drawings to target window geometry and add macOS System Settings guided setup arrows.
+- **Host Engineering & Unified `RemoteInputExecutor`**: Dynamic Settings Schema RPC (`host.get_settings_schema`), `update-if-idle` atomic daemon upgrades, and TLS-fingerprint-paired remote desktop execution sharing the local executor abstraction.
+- **Streaming Voice Input ("Act While You Speak") & Extended Capabilities**: Local VAD + streaming STT (`input.text.append(partial=true)`), `Cmd/Ctrl + D` toggle, `0x05 AudioOpusFrame`, 48 kHz UI sound cues, optional `webrtc-compat` adapter, parallel background sandboxes, and Guide Mode walkthrough export.
+- **Production Release (Stage 12)**: Cross-platform GitHub Actions CI (`windows-latest` + `macos-latest`), credential-hygiene & `cargo-deny` audit, signed Windows MSI/NSIS + macOS Universal notarized `.dmg` installers, and multi-host integration guides.
 
 ---
 

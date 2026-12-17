@@ -1,6 +1,6 @@
 # OpenAI Skydive Technical Investigation & Feasibility Report
 
-<!-- Last verified: 2026-12-15 -->
+<!-- Last verified: 2026-12-17 -->
 
 ## 1. Executive Summary
 
@@ -100,23 +100,32 @@ Static inspection of Objective-C/Swift type metadata and Mach-O load commands in
 
 ---
 
-## 4. Extracted Wire Protocol & Runtime Flow
+## 4. Extracted Wire Protocol, Runtime Flow & Deeper Binary Findings
 
-Cross-referencing static binary strings in `Skydive` (`v26.1213.1002518`) with clean-room protocol documentation from community projects ([OttoOps/opendyv](https://github.com/OttoOps/opendyv) and [Wangnov/skydive-cli](https://github.com/Wangnov/skydive-cli)) establishes the complete runtime flow:
+Cross-referencing static binary inspection of `Skydive` (`v26.1213.1002518`) with clean-room protocol documentation from community projects ([OttoOps/opendyv](https://github.com/OttoOps/opendyv), [Wangnov/skydive-cli](https://github.com/Wangnov/skydive-cli)) establishes both the verified wire flow and key internal design patterns (while keeping a strict epistemic boundary between verified binary symbols / live protocol observations and unverified server-side runtime frequencies):
 
-1. **Identity & Entitlement Discovery**:
-   - Spawns `codex app-server` (`initialize` -> `account/read`) or reads `~/.codex/auth.json` to obtain a **ChatGPT OAuth `accessToken` and `accountId`**.
-   - Queries `GET https://chatgpt.com/backend-api/tbo/primary` and `GET https://chatgpt.com/backend-api/wham/usage` (polling usage roughly once per minute; auto-pauses at 50% of 5-hour or weekly quota until user confirmation).
-2. **WebRTC Session Signaling**:
-   - Sends `POST https://chatgpt.com/realtime/sd` with bearer token, session bootstrap capabilities (`model`, `reasoning_effort`, `previews: true`, `canvases: true`, `ink: true`, `inspect: true`), and an SDP offer; receives session ID and SDP answer.
-3. **Continuous Media & Pre-Negotiated DataChannel**:
-   - **Upstream Video**: Track `"screen"`, hardware-encoded **H.264 Annex-B** frames from `ScreenCaptureKit`.
+1. **Three-Process Host Topology & Lifecycle**:
+   - **Electron Host (`ChatGPT.app`)**: Extracts the bundled `Skydive.app` `CDHash`, syncs to `~/.codex/skydive/Skydive.app` with `--verify --deep --strict`, and hosts a local Unix Domain Socket (`/tmp/codex-skydive-*/settings.sock`) authenticated with a one-time token for NDJSON control messages. Settings UI controls (toggles, sliders) are rendered dynamically from a schema fetched from the native binary rather than hardcoded in Electron. Upgrades send `update-if-idle`, retire the old helper via `--retire-agent`, and atomically swap bundles.
+   - **Sandboxed Hotkey LaunchAgent (`SkydiveHelper.app`, 255 KB)**: Registers global Carbon hotkeys (including temporary Spotlight / input-source shortcut borrowing with clean restoration on exit), wakes `Skydive.app` on demand, and verifies peer code signature and version over XPC.
+   - **Core Engine (`Skydive.app`, 18.2 MB)**: Hardened Runtime without App Sandbox so it can request Screen Recording and Accessibility permissions directly.
+2. **Identity & Entitlement Discovery**:
+   - Spawns `codex app-server` (`initialize` -> `account/read` / `account/login/start`) or reads `~/.codex/auth.json` to obtain a **ChatGPT OAuth `accessToken` and `accountId`**.
+   - Queries `GET https://chatgpt.com/backend-api/tbo/primary` (routing node `aeonId` / `dot_id`) and `GET https://chatgpt.com/backend-api/wham/usage` (polling usage roughly once per minute; auto-pauses at 50% of 5-hour or weekly quota until user confirmation).
+3. **WebRTC Session Signaling & 0-RTT Pre-Warming**:
+   - Sends `POST https://chatgpt.com/realtime/sd` (`Content-Type: application/json`, `<= 10 MiB` total; `session` bootstrap `<= 8 MiB`, `state_snapshot <= 7 MiB`, `context <= 32 KiB`) with `session.type = "skydive"`, nested `session.computer` capabilities, and `transport: { type: "webrtc", dcid: 0, sdp: "..." }`; receives `{ session: { id }, transport: { type: "answer", sdp } }` (verified live by `opendyv`).
+   - Reduces connect latency via `WebRTC-ForceDtls13`, `WebRTC-IceHandshakeDtls`, and `WebRTC-Sctp-Snap` (piggybacking DTLS 1.3 onto ICE), plus `WebRTCReservation` pre-warmed tickets (`sdp`, DTLS certs, `answer`, `sessionID`, `dotID`) persisted encrypted in local SQLite (`rtc_reservation`); expired reservations fail fast with `STUN BINDING` rejection and fall back transparently to `POST /realtime/sd`.
+4. **Continuous Media, Pre-Negotiated DataChannel & 12-Stage Timing**:
+   - **Upstream Video**: Track `"screen"`, hardware-encoded **H.264 Annex-B** frames (zero-B-frame IPPP baseline) from `ScreenCaptureKit`. Each frame embeds its capture timestamp (`input_video_capture_ntp_ms`) in H.264 SEI metadata; the server echoes it on commands so `AVASTiming` decomposes end-to-end latency across 12 spans (`inputPreparation` -> `videoQueueToSend` -> `sendToFirstToken` -> `firstToken` -> `betweenTokens` -> `submitToAccepted` -> `acceptedToReady` -> `submitToReady` -> `captureToReady` -> `readyToStart` -> `waitToInject` -> `execution`) and uploads via `telemetry.report`.
    - **Upstream/Downstream Audio**: **Opus** (48 kHz stereo PCM).
-   - **Control DataChannel**: Pre-negotiated (`negotiated = true`, `id = 0`, `ordered = true`, `label = ""`), max message size `64 KiB` UTF-8 JSON.
-4. **Streaming Command Lifecycle & Safety Events**:
-   - Server emits `computer.commands` containing `updates[]` with incremental states (`begin`, `delta`, `ready`, `cancelled`) and `input_video_capture_ntp_ms` frame-correlation timestamps.
-   - Server runs synchronous two-tier safety checks (`computer.safety.started` -> `computer.safety.finished` with `allowed` / `blocked` / `cancelled` / `unavailable`) and high-impact user confirmations (`confirm` / `confirm.cancel`).
-   - Client executes pointer/keyboard/overlay commands (`move`, `click`, `drag`, `scroll`, `press`, `hold`, `hotkey`, `text`, `release`, `sleep`, `inspect`, plus drawing commands `box`, `fill`, `rect`, `line`, `platter`, `circle`, `arc`, `polyline`, `label`, `canvas`, `ink`, `angle`, `annotations.clear`) and replies with `computer.command.results` (with per-command timings) or `computer.input.nack` on state conflict/human interruption.
+   - **Control DataChannel**: Pre-negotiated out-of-band (`negotiated = true`, `id = 0`, `ordered = true`, `label = ""`), max message size `64 KiB` UTF-8 JSON (larger state updates, history pages, and up to `8 MiB` attachments use sequential non-interleaved chunking).
+5. **Vision-First + Deep AX-Hybrid Perception & Multi-Display Fence**:
+   - **`MultiDisplayComposition` + `DisplayFrameFence`**: Composes the pointer's active display at high resolution alongside secondary displays compressed into a side thumbnail strip in the same video frame; clicking a thumbnail switches the active display. Switching displays increments a frame generation fence so local execution drops stale-coordinate actions (`StaleDisplayInput`) instead of misclicking on the newly switched display.
+   - **`AXEnablementAssertion` + `ComputerUseCore` AX Compaction/Diff**: Explicitly enables lazy accessibility trees in Electron/Chromium processes, applies a 9-pass structural compaction pipeline (associating titles/labels to controls, flattening layout containers, pruning invisible subtrees, compacting links to Markdown), and computes incremental AX diffs—sharing the same Swift `ComputerUseCore` module compiled to Wasm with Codex browser automation (`cua_repl`). *(Epistemic boundary: binary inspection confirms these client code paths exist; runtime invocation frequency during live video sessions is unverified without dynamic ablation.)*
+6. **Streaming Command Lifecycle, Input Guards & Local Encrypted VFS**:
+   - Server emits `computer.commands` (`begin`, `delta`, `ready`, `cancelled`), two-tier safety checks (`computer.safety.started` -> `finished`), and confirmations (`confirm` / `confirm.cancel`).
+   - Client supports 4 macOS input backends (`CGEvent`, `CGEventPointerLock`, `IOHIDPostEvent`, `IOHIDManager`) with IOHID acceleration-curve interpolation (`TimedPointerMove`), `PeriodSubstitutionGuard` (preventing double-space-to-period during automated typing), `SecureInputFocus` (blocking injection under macOS Secure Input), `SystemFocusStealPreventer`, lightweight pre-click `ClickPacing`, and `InkTracking` (moving desktop annotations with target windows).
+   - Task state and long-horizon memory live in local SQLite (`user_version=4`) with optimistic-lock `state`/`pending` tables, encrypted VFS `files` (`list`/`read`/`write`/`append`/`search`/`patch` on `task*/notes.md`, `memory.md`, `preferences.md`), and `history_blobs` (`<= 8 MiB`) served on demand via `memory.history.request` / `memory.attachment.request`.
+   - Binary internals also contain a TLS-fingerprint-paired `RemoteDesktop` subsystem (`RemoteDesktopPairing`, `RemoteDesktopPeer`, `RemoteInputExecutor`, H.264/H.265 — unverified as user-facing in launch builds), `SoftLink` (runtime SipHash matching of private `WindowServerSPI`/`AccessibilitySPI` symbols from `__LINKEDIT`), and compile-time `__oslogstring` hash obfuscation.
 
 ---
 
@@ -136,10 +145,11 @@ That strategy **cannot** work for `Skydive.app` due to five hard technical and l
 
 ## 6. Key Engineering Takeaways for `open-skydive`
 
-Analyzing *why* Skydive feels 10×+ faster and dramatically more pleasant reveals that **over 80% of the latency and UX gains come from client/orchestrator systems engineering that we can fully implement—and improve upon—on top of GitHub Copilot's `gpt-6.1-terra` `/responses` API**:
+Analyzing *why* Skydive feels 10×+ faster and dramatically more pleasant reveals two realities: (a) part of OpenAI's peak 170–200 ms reaction ceiling comes from **co-designing the server-side full-duplex micro-turn inference loop and RL harness with `gpt-6.1-terra`**, which cannot be replicated purely on the client over turn-based `/responses`; yet (b) **the majority of practical end-to-end speedup and cooperative UX gains come from client/orchestrator systems engineering that we can fully implement—and extend cross-platform—on top of GitHub Copilot's `gpt-6.1-terra` (`ws:/responses` + HTTP/2 `/responses`) API**:
 
-1. **Zero-Cold-Start Capture + Visual Settlement Detection** eliminates fixed `1000–2000 ms` post-action sleeps and `200–400 ms` per-step screenshot spawn overhead.
-2. **Line-Streamed Single-Line Action DSL + `minimal` Reasoning Effort** starts moving the cursor as soon as the first `\n` arrives (~5–8 output tokens), overlapping LLM generation with cursor animation and UI reaction.
-3. **Append-Only Text Prefix + Tail Temporal Vision Bundle** hits `gpt-6.1-terra`'s 95%-discounted KV cache on every step while giving the model motion deltas (`previous frame` -> `current frame`) and `2×` cursor-region detail without video-codec chroma blur.
-4. **Hybrid Visual + Native AX/UIA Enhancement** lets `open-skydive` **surpass** pixel-only video CUA via `< 1 ms` magnetic click-target snapping and instant IME-safe Unicode text injection.
-5. **Non-Activating HUD + Tagged Input Yield + GPU Screen Ink** delivers the exact "work *with* you, steer mid-flight, teach on screen" experience across **both macOS and Windows**, while opening the capability to **every Desktop Agent host** via MCP and Host RPC.
+1. **Zero-Cold-Start GPU Capture + Visual Settlement Detection** eliminates fixed `1000–2000 ms` post-action sleeps and `200–400 ms` per-step screenshot spawn overhead.
+2. **Line-Streamed Single-Line Action DSL + Persistent `ws:/responses` + `none` Reasoning Effort** starts executing actions on the first `\n` token (~5–8 output tokens), overlapping LLM generation with cursor animation, OS fast-paths (`open_app`, `focus_app`, `open_uri`, `verify_uia`), and UI reaction.
+3. **Append-Only Text Prefix + Tail Temporal Vision Bundle + Local VFS Memory** hits `gpt-6.1-terra`'s 95%-discounted KV cache on every step while giving the model crisp un-subsampled WebP frames, `2×` cursor crops, and long-horizon retrievable notes (`notes.md`/`memory.md`) without losing early task context on compaction.
+4. **Vision-First + Deep Native AX/UIA Hybrid (Matching & Surpassing Upstream)**: Rather than treating upstream as pixel-only, `open-skydive` adopts both proactive AX activation for Electron/Chromium (`AXManualAccessibility` / `IUIAutomation`) + compacted incremental AX/UIA diffs **and** `< 1 ms` magnetic click-target snapping + IME-immune instant Unicode text injection across macOS and Windows.
+5. **Multi-Display Safety, Real-Desktop Guards & 12-Stage Telemetry**: Incorporating `MultiDisplayComposition` + `DisplayFrameFence` (`StaleFrame` gating), `SecureInputFocus` + `PeriodSubstitutionGuard` + lightweight `ClickPacing`, `InkTracking`, and fine-grained `AVASTiming`-style stage spans directly closes reliability gaps in multi-monitor and real-world desktop environments.
+6. **Deliberate Clean-Room Exclusions**: `open-skydive` explicitly **rejects** closed-source obfuscation and private-OS coupling observed in `Skydive.app`—namely runtime SipHash private-SPI binding (`SoftLink` into `WindowServerSPI`/`AccessibilitySPI`), compile-time `__oslogstring` hash obfuscation, and macOS 26-only API lock-in—to preserve MIT clean-room transparency and macOS/Windows maintainability.

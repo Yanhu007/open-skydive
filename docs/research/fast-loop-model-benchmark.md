@@ -1,7 +1,7 @@
 # Fast-Loop Vision Model Benchmark & Latency Roadmap
 
-**Date:** 2026-12-16  
-**Endpoint:** `POST https://api.githubcopilot.com/responses` (streaming SSE)  
+**Date:** 2026-12-16 (Audited & updated: 2026-12-17)  
+**Endpoints:** `wss://api.githubcopilot.com/responses` (`ws:/responses`, default) with automatic fallback to `POST https://api.githubcopilot.com/responses` (warm HTTP/2 streaming SSE)  
 **Test Payload:** Real desktop screenshot (`1280x720` WebP, 22,248 bytes) + `open-skydive` system prompt + single-line DSL task (`Open Calculator and compute 15 * 24.`).
 
 ---
@@ -31,18 +31,30 @@ All vision-capable `/responses` models available on the tested GitHub Copilot ac
    - Lower-TTFT alternatives **`gpt-6-sol`** (`~827 ms` warm TTFT) and **`gpt-5.4-nano`** (`~615 ms` warm TTFT) remain verified opt-in overrides via `SKYDIVE_MODEL=<model-id>`.
 2. **Required Copilot Headers:**
    - Adding `Editor-Version` and `Copilot-Integration-Id: vscode-chat` to `CopilotResponsesClient` unlocks the full set of Copilot `/responses` models without gateway rejections.
-3. **WebSocket `/responses` (`ws:/responses`) Discovery:**
+3. **Persistent WebSocket `/responses` (`ws:/responses`) — Implemented (`439b095`):**
    - `/models` confirms that `gpt-6-sol`, `gpt-5.4-nano`, `gpt-6.1-terra`, `gpt-6.2-sol`, and `gpt-5.6-*` all advertise **`ws:/responses`**.
-   - Migrating `skydive-copilot` from per-turn HTTP/2 POST SSE to persistent `ws:/responses` is scheduled as the **next-phase transport optimization**, targeting `290–550 ms` end-to-end TTFA parity with `docs/design/architecture.md`.
+   - `CopilotResponsesClient` (`crates/skydive-copilot/src/client.rs`) now defaults to persistent **`wss://.../responses`** (`response.create` wire framing, `SKYDIVE_TRANSPORT=http` opt-out) with automatic transparent fallback to warm HTTP/2 POST SSE whenever a WS connect/send fails before the first command is emitted.
+   - Next transport hardening step: **eager connection pre-warming + idle keepalive/health probes** (inspired by `WebRTCReservation` pre-warmed fallback semantics) paired with **12-stage `AVASTiming`-style telemetry** to isolate remaining TTFT vs. client-pipeline bottlenecks.
 
 ---
 
-## 3. Parity Roadmap Status (Toward Official `Skydive.app`)
+## 3. Parity Roadmap Status (Toward & Beyond Official `Skydive.app`)
 
 ### Track 1: Latency Blueprint
-- **Implemented:** Zero-WebP RGBA settlement diff (`diff_rgba_frame`), `1280px` frame width, single-image normal turns (`prev_keyframe` on `nack` only), `prompt_cache_key`, native `open_app` / `focus_app` / `open_uri` (`ShellExecuteW` + `AttachThreadInput`) / `verify_uia`, `gpt-6-sol` fast-loop default + `gpt-6.1-terra` escalation, and PM Studio text-first host return + warm session process pool.
-- **Next Phase:** Persistent `ws:/responses` transport, active-window cropped capture (60–75% fewer image tokens on single-app tasks), and `Windows.Graphics.Capture` + `D3D11` 30 fps GPU ring buffer (`0–4 ms` capture).
+- **Implemented (`439b095`):**
+  - Persistent **`ws:/responses`** transport with transparent zero-command fallback to warm HTTP/2 POST SSE;
+  - **`DXGI Desktop Duplication + D3D11`** GPU capture (`crates/skydive-platform/src/windows_dxgi.rs`) inside a 30 fps `PersistentCaptureRing` with automatic `LastPresentTime`/black-frame/`ACCESS_LOST` fallback to GDI;
+  - Zero-WebP RGBA settlement diff (`diff_rgba_frame`), `1280px` default frame width, single-image normal turns (`prev_keyframe` attached on `nack`/escalated turns), `prompt_cache_key: "open-skydive-v1"`, Turn 0 `[Desktop state]` injection, and native OS fast-path DSL primitives (`open_app`, `focus_app`, `open_uri` via `ShellExecuteW`, `verify_uia` single-turn macro);
+  - Default **`gpt-6.1-terra`** Computer Use model with verified lower-TTFT `SKYDIVE_MODEL` overrides (`gpt-6-sol`, `gpt-5.4-nano`) and required Copilot headers (`Editor-Version`, `Copilot-Integration-Id`, `Copilot-Vision-Request`).
+- **Next Phase (Stage 10):**
+  - Eager `ws:/responses` connection pre-warming & idle keepalive, 12-stage end-to-end latency span telemetry (`AVASTiming`-style), active-window / `MultiDisplayComposition` + `DisplayFrameFence` framing, macOS 30 fps `ScreenCaptureKit` (`SCStream` + `IOSurface`) upgrade from CoreGraphics polling, and optional Windows `WGC` + OS `mmap`/`CreateFileMappingW` shared-memory frame slots.
 
-### Track 2: Cooperative UX Parity
-- **Implemented:** `<= 2 fps` dirty-frame-deduplicated PiP streaming (`notifications/skydive/activity_frame`), `< 5 ms` physical input yield (`paused_by_user`), and PM Studio `confirmationGate` approval bridge.
-- **Next Phase:** Live desktop click-through 60/120 fps Overlay + spring virtual cursor wired into PM Studio's `skydive-mcp` stream, UIA `InvokePattern`/`ValuePattern` background-first dispatch, macOS native backend (`ScreenCaptureKit` / `CGEvent` / `AXUIElement`), and Phase 2 streaming voice + global hotkey HUD.
+### Track 2: Cooperative UX & Platform Parity
+- **Implemented (`efaa025` .. `439b095`):**
+  - **macOS native backend** (`CoreGraphics` excluded-window capture + `NSWindowSharingNone`, magic-tagged `CGEvent` with UTF-16 CJK chunking, `AXUIElement`, `CGEventTap` `< 5 ms` yield, `NSApplicationActivationPolicyAccessory`), passing 15/15 WAA + 5/5 pure-GUI + 94.0% ScreenSpot-Pro;
+  - Live desktop click-through 60/120 fps Overlay daemon (**`skydive-desktop --overlay-daemon`** UDP bridge on `127.0.0.1:19425`, auto-spawned by `skydive-mcp` with 15 s idle auto-hide) + `notifications/skydive/overlay_command` and dirty-frame-deduplicated `<= 2 fps` `notifications/skydive/activity_frame` PiP streaming;
+  - Dynamic `host/update_auth` JSON-RPC lease refresh, `< 5 ms` physical input yield with post-injection cursor rebound filtering (`paused_by_user`), and `GuardianCard` / Host RPC approval bridge.
+- **Next Phase (Stages 10–11):**
+  - `AXEnablementAssertion` (Electron/Chromium lazy AX activation) + 9-pass AX/UIA compaction & incremental diffs;
+  - Real-desktop guards (`SecureInputFocus`, `PeriodSubstitutionGuard`, lightweight pre-click `ClickPacing`);
+  - UIA `InvokePattern`/`ValuePattern` & macOS `CGEventPostToPid`/`AXPress` background-first dispatch, global hotkey (`Ctrl/Opt + Space`) with clean restore, `InkTracking` window-anchored annotations, local encrypted SQLite VFS long-horizon memory, `SkyPermissions`-style macOS TCC onboarding, dynamic Settings Schema + `update-if-idle` host upgrades, unified `RemoteInputExecutor`, and Phase 2 streaming voice.
