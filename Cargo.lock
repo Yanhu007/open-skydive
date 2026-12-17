@@ -3338,8 +3338,10 @@ dependencies = [
 name = "skydive-guardian"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "skydive-proto",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
 ]
 

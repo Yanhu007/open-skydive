@@ -6,6 +6,7 @@ pub mod client;
 pub mod device_auth;
 pub mod kv_cache;
 pub mod sse;
+pub mod stream_guard;
 
 pub use auth::{
     AuthError, AuthFuture, CopilotAuthToken, DEFAULT_COPILOT_API_BASE, DEFAULT_COPILOT_MODEL,
@@ -23,6 +24,7 @@ pub use kv_cache::{
     ConversationPrefix, DEFAULT_COMPACTION_INTERVAL, SKYDIVE_SYSTEM_PROMPT, TemporalVisionBundle,
 };
 pub use sse::{ResponseUsage, SseEventParser, SseResponseEvent};
+pub use stream_guard::{IndexedDelta, MAX_PENDING_CHUNKS, StreamGuard};
 
 #[cfg(test)]
 mod tests {
