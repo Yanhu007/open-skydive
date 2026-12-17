@@ -409,6 +409,7 @@ fn main() {
                                             ok: Some(true),
                                             error: None,
                                             exec_ms: None,
+                                            stage_timings: None,
                                         });
                                     }
                                     let _ = overlay_app.emit(
@@ -443,6 +444,7 @@ fn main() {
                                             ok: Some(true),
                                             error: None,
                                             exec_ms: None,
+                                            stage_timings: None,
                                         });
                                     }
                                     let _ = overlay_app.emit(

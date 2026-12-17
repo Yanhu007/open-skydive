@@ -310,6 +310,14 @@ impl SessionActor {
         self.batch_seq += 1;
         self.frame_seq += 1;
         let started = Instant::now();
+        let turn_start_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let queue_ms = if capture_ntp_ms > 0 {
+            u32::try_from(turn_start_unix_ms.saturating_sub(capture_ntp_ms)).unwrap_or(u32::MAX)
+        } else {
+            0
+        };
         let mut first_action_ms: Option<u64> = None;
 
         let (tx, mut rx) = mpsc::channel(32);
@@ -412,15 +420,25 @@ impl SessionActor {
                 StreamedTurnItem::ParseError(err) => {
                     tracing::warn!(error = %err, "skipping malformed DSL line from upstream stream");
                 }
-                StreamedTurnItem::Completed { ttft_ms, usage } => {
+                StreamedTurnItem::Completed {
+                    ttft_ms,
+                    usage,
+                    mut stage_timings,
+                } => {
+                    let first_ms = first_action_ms.unwrap_or(ttft_ms);
+                    stage_timings.capture_ntp_ms = capture_ntp_ms;
+                    stage_timings.queue_ms = queue_ms;
+                    stage_timings.capture_to_ready_ms =
+                        queue_ms.saturating_add(u32::try_from(first_ms).unwrap_or(u32::MAX));
                     self.transport
                         .send_event(ServerEvent::TelemetryFrame {
                             frame_id: self.frame_seq,
-                            capture_to_first_action_ms: first_action_ms.unwrap_or(ttft_ms),
+                            capture_to_first_action_ms: first_ms,
                             ttft_ms,
                             cached_input_tokens: usage.cached_input_tokens,
                             input_tokens: usage.input_tokens,
                             output_tokens: usage.output_tokens,
+                            stage_timings: Some(stage_timings),
                         })
                         .await?;
                 }

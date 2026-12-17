@@ -127,6 +127,8 @@ pub struct ClientExecutor {
     human_interrupted: Arc<AtomicBool>,
     ax_wakeup: Arc<Notify>,
     last_cursor_logical: (f32, f32),
+    last_capture_ms: u32,
+    last_encode_ms: u32,
     trace_logger: Option<Arc<SessionTraceLogger>>,
     last_opened_uri: Option<String>,
     command_observer: Option<CommandObserver>,
@@ -166,6 +168,8 @@ impl ClientExecutor {
             human_interrupted: Arc::new(AtomicBool::new(false)),
             ax_wakeup: Arc::new(Notify::new()),
             last_cursor_logical: (0.0, 0.0),
+            last_capture_ms: 0,
+            last_encode_ms: 0,
             trace_logger: None,
             last_opened_uri: None,
             command_observer: None,
@@ -260,6 +264,7 @@ impl ClientExecutor {
                 ok: Some(true),
                 error: None,
                 exec_ms: None,
+                stage_timings: None,
             });
         }
 
@@ -349,6 +354,7 @@ impl ClientExecutor {
                                     ok: Some(false),
                                     error: Some("stale display frame generation".to_owned()),
                                     exec_ms: None,
+                                    stage_timings: None,
                                 });
                             }
                             latest_webp = self.capture_and_push_frame(transport);
@@ -425,6 +431,7 @@ impl ClientExecutor {
                                         ok: Some(true),
                                         error: None,
                                         exec_ms: Some(exec_ms),
+                                        stage_timings: None,
                                     });
                                 }
                                 batch_results.push(CommandExecutionResult {
@@ -456,6 +463,7 @@ impl ClientExecutor {
                                         ok: Some(false),
                                         error: Some(err_str.clone()),
                                         exec_ms: Some(exec_ms),
+                                        stage_timings: None,
                                     });
                                 }
                                 batch_results.push(CommandExecutionResult {
@@ -508,7 +516,7 @@ impl ClientExecutor {
                     }
                     SafetyOutcome::Allowed | SafetyOutcome::Cancelled => {}
                 },
-                ServerEvent::TelemetryFrame { .. } => {
+                ServerEvent::TelemetryFrame { stage_timings, .. } => {
                     turns += 1;
                     if turns >= max_steps {
                         let _ = self.injector.release_all();
@@ -568,7 +576,37 @@ impl ClientExecutor {
                         );
                     }
                     consecutive_empty_turns = 0;
+                    let batch_exec_ms: u32 = batch_results
+                        .iter()
+                        .fold(0u32, |acc, r| acc.saturating_add(r.timing.exec_ms));
+                    let batch_wait_ms: u32 = batch_results
+                        .iter()
+                        .fold(0u32, |acc, r| acc.saturating_add(r.timing.queued_ms));
                     let (settled_ms, webp) = self.wait_for_settlement(transport).await;
+                    if let Some(logger) = &self.trace_logger {
+                        let mut timings = stage_timings.unwrap_or_default();
+                        timings.capture_ms = self.last_capture_ms;
+                        timings.encode_ms = self.last_encode_ms;
+                        timings.wait_to_inject_ms = batch_wait_ms;
+                        timings.exec_ms = batch_exec_ms;
+                        timings.settle_ms = settled_ms;
+                        logger.write_record(TraceRecord {
+                            ts_unix_ms: current_unix_ms(),
+                            session_id: String::new(),
+                            turn: turns,
+                            step: total_steps,
+                            event: "telemetry".to_owned(),
+                            dsl: None,
+                            frontmost_app: self.observe_frontmost_app(),
+                            normalized_point: None,
+                            mapped_logical: None,
+                            snapped_logical: None,
+                            ok: Some(true),
+                            error: None,
+                            exec_ms: Some(batch_exec_ms),
+                            stage_timings: Some(timings),
+                        });
+                    }
                     if webp.is_some() {
                         latest_webp = webp;
                     }
@@ -987,9 +1025,12 @@ impl ClientExecutor {
 
     fn capture_and_push_frame(&mut self, transport: &ClientTransport) -> Option<Bytes> {
         let cap = self.capture.as_ref().map(Arc::clone)?;
+        let cap_start = Instant::now();
         let raw = cap.capture_display(self.config.display_id).ok()?;
         let secondary = self.collect_secondary_frames(cap.as_ref());
+        self.last_capture_ms = u32::try_from(cap_start.elapsed().as_millis()).unwrap_or(u32::MAX);
         let generation = self.frame_fence.current_generation();
+        let enc_start = Instant::now();
         let (payload, _, layout) = build_multi_display_frame_payload(
             &raw,
             &secondary,
@@ -998,6 +1039,7 @@ impl ClientExecutor {
             generation,
         )
         .ok()?;
+        self.last_encode_ms = u32::try_from(enc_start.elapsed().as_millis()).unwrap_or(u32::MAX);
         self.multi_display_layout = layout;
         let webp = payload.webp_bytes.clone();
         transport.push_screen_frame(payload);
@@ -1223,6 +1265,7 @@ impl ClientExecutor {
                 ok: Some(status == ExecutorStatus::Completed),
                 error: None,
                 exec_ms: u32::try_from(duration_ms).ok(),
+                stage_timings: None,
             });
             logger.path().display().to_string()
         });

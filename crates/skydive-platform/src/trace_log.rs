@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use skydive_proto::{CommandBody, format_dsl_line};
+use skydive_proto::{CommandBody, StageTimings, format_dsl_line};
 
 use crate::capture::current_unix_ms;
 
@@ -52,6 +52,9 @@ pub struct TraceRecord {
     /// Execution duration in milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exec_ms: Option<u32>,
+    /// Optional 12-stage `AVASTiming`-style latency span breakdown for `telemetry` events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_timings: Option<StageTimings>,
 }
 
 /// Thread-safe append-only JSONL trace logger for a single desktop automation session.
@@ -206,6 +209,7 @@ mod tests {
             ok: Some(true),
             error: Some("Authorization: Bearer super_secret_jwt_xyz".to_owned()),
             exec_ms: Some(4),
+            stage_timings: None,
         });
         logger.write_record(TraceRecord {
             ts_unix_ms: current_unix_ms(),
@@ -221,6 +225,7 @@ mod tests {
             ok: Some(false),
             error: None,
             exec_ms: Some(1),
+            stage_timings: None,
         });
 
         let content = fs::read_to_string(logger.path()).unwrap();

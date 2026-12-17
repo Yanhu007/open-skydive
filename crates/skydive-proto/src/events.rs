@@ -97,6 +97,35 @@ pub enum InspectScope {
     Point,
 }
 
+/// 12-stage end-to-end latency breakdown (`AVASTiming`-style) anchored to `capture_ntp_ms`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StageTimings {
+    /// Capture timestamp (Unix ms) of the observation frame motivating this turn.
+    pub capture_ntp_ms: u64,
+    /// OS screen capture acquisition duration (ms).
+    pub capture_ms: u32,
+    /// Frame downscale + WebP encoding duration (ms).
+    pub encode_ms: u32,
+    /// Capture-to-server-turn-start queueing & transport latency (ms).
+    pub queue_ms: u32,
+    /// Upstream WS/HTTP connect latency (`0` on pre-warmed socket reuse) (ms).
+    pub transport_connect_ms: u32,
+    /// Request send to first upstream token delta (`sendToFirstToken`) (ms).
+    pub send_to_first_token_ms: u32,
+    /// Duration streaming tokens from first token delta to turn completion (ms).
+    pub between_tokens_ms: u32,
+    /// Turn start to first parsed complete DSL line (`line_ready`) (ms).
+    pub line_ready_ms: u32,
+    /// Total `capture_ntp_ms -> first ready command` latency (`captureToReady`) (ms).
+    pub capture_to_ready_ms: u32,
+    /// Client receive-to-OS-injection queueing wait (`waitToInject`) (ms).
+    pub wait_to_inject_ms: u32,
+    /// Cumulative OS input execution time across commands in the turn (ms).
+    pub exec_ms: u32,
+    /// Adaptive `16x16` visual settlement wait after execution (ms).
+    pub settle_ms: u32,
+}
+
 /// Events sent from `skydive-server` to `skydive-client`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -183,6 +212,9 @@ pub enum ServerEvent {
         input_tokens: u64,
         /// Output tokens generated.
         output_tokens: u64,
+        /// Optional 12-stage `AVASTiming`-style span breakdown anchored to `capture_ntp_ms`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage_timings: Option<StageTimings>,
     },
     /// Recoverable or fatal protocol error.
     #[serde(rename = "error")]

@@ -766,6 +766,7 @@ mod tests {
                 cached_input_tokens: 0,
                 input_tokens: 1,
                 output_tokens: 1,
+                stage_timings: None,
             })
             .await
             .unwrap();
@@ -801,6 +802,7 @@ mod tests {
                 cached_input_tokens: 0,
                 input_tokens: 1,
                 output_tokens: 1,
+                stage_timings: None,
             })
             .await
             .unwrap();

@@ -15,6 +15,7 @@ use skydive_platform::{
 use skydive_proto::HostAuthLease;
 use skydive_server::{CopilotTurnRunner, ScriptedTurnRunner, TurnRunner};
 
+#[allow(clippy::too_many_lines)]
 fn main() -> io::Result<()> {
     let dry_run = std::env::args().any(|a| a == "--dry-run");
 
@@ -32,7 +33,13 @@ fn main() -> io::Result<()> {
         }));
         token_provider = Some(Arc::clone(&provider));
         match CopilotResponsesClient::new(provider) {
-            Ok(client) => Arc::new(CopilotTurnRunner::new(client)),
+            Ok(client) => {
+                let _keepalive = {
+                    let _enter = rt.enter();
+                    client.spawn_ws_keepalive()
+                };
+                Arc::new(CopilotTurnRunner::new(client))
+            }
             Err(_) => Arc::new(ScriptedTurnRunner::default()),
         }
     } else {

@@ -17,7 +17,7 @@ pub use dsl::{CommandBody, DslLineStream, DslParseError, format_dsl_line, parse_
 pub use events::{
     ApprovalScope, ClientEvent, CommandExecutionResult, CommandTiming, CommandUpdate,
     CommandUpdateOp, InspectScope, InteractiveNode, NackReason, RectPx, SafetyOutcome, SafetyTier,
-    ServerEvent, SessionCapabilities,
+    ServerEvent, SessionCapabilities, StageTimings,
 };
 pub use frame::{
     AudioOpusPayload, CursorCropPayload, ENVELOPE_HEADER_LEN, Envelope, FrameCodecError,
