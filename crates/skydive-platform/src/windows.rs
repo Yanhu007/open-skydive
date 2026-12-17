@@ -21,9 +21,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE,
-    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, ShowWindow,
+    GWL_EXSTYLE, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, HWND_TOPMOST,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     WDA_EXCLUDEFROMCAPTURE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT,
 };
@@ -68,7 +69,7 @@ pub fn exclude_hwnd_from_capture(hwnd: isize) -> Result<(), PlatformError> {
 }
 
 /// Applies non-activating topmost HUD styles (`WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`),
-/// excludes the HUD `HWND` from OS screen capture, and shows it without stealing focus.
+/// excludes the HUD `HWND` from OS screen capture, and promotes it to topmost Z-order without stealing focus.
 #[allow(clippy::cast_possible_wrap)]
 pub fn apply_non_activating_hud_styles(hwnd: isize) -> Result<(), PlatformError> {
     let raw_hwnd = hwnd as HWND;
@@ -77,6 +78,15 @@ pub fn apply_non_activating_hud_styles(hwnd: isize) -> Result<(), PlatformError>
     unsafe {
         let current = GetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE);
         SetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE, current | extra);
+        SetWindowPos(
+            raw_hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        );
         ShowWindow(raw_hwnd, SW_SHOWNOACTIVATE);
     }
     exclude_hwnd_from_capture(hwnd)
@@ -84,7 +94,7 @@ pub fn apply_non_activating_hud_styles(hwnd: isize) -> Result<(), PlatformError>
 
 /// Applies click-through full-screen overlay styles
 /// (`WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOPMOST`),
-/// excludes the overlay `HWND` from OS screen capture, and shows it without stealing focus.
+/// excludes the overlay `HWND` from OS screen capture, and promotes it to topmost Z-order without stealing focus.
 #[allow(clippy::cast_possible_wrap)]
 pub fn apply_click_through_overlay_styles(hwnd: isize) -> Result<(), PlatformError> {
     let raw_hwnd = hwnd as HWND;
@@ -93,6 +103,15 @@ pub fn apply_click_through_overlay_styles(hwnd: isize) -> Result<(), PlatformErr
     unsafe {
         let current = GetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE);
         SetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE, current | extra);
+        SetWindowPos(
+            raw_hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        );
         ShowWindow(raw_hwnd, SW_SHOWNOACTIVATE);
     }
     exclude_hwnd_from_capture(hwnd)
