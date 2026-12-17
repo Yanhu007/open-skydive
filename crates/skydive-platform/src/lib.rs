@@ -26,20 +26,21 @@ pub mod windows_accessibility;
 #[cfg(target_os = "windows")]
 pub mod windows_capture;
 #[cfg(target_os = "windows")]
-pub mod windows_dxgi;
-#[cfg(target_os = "windows")]
 pub mod windows_clipboard;
+#[cfg(target_os = "windows")]
+pub mod windows_dxgi;
 #[cfg(target_os = "windows")]
 pub mod windows_hook;
 
 pub use capture::{
-    CapturedRgbaFrame, build_cursor_crop_payload, build_focused_screen_frame_payload,
-    build_screen_frame_payload, current_unix_ms, diff_rgba_frame, downscale_rgba_if_needed,
-    encode_rgba_to_webp,
+    CapturedRgbaFrame, ComposedHit, MultiDisplayLayout, ThumbnailRegion, build_cursor_crop_payload,
+    build_focused_screen_frame_payload, build_multi_display_frame_payload,
+    build_screen_frame_payload, compose_multi_display_frame, current_unix_ms, diff_rgba_frame,
+    downscale_rgba_if_needed, encode_rgba_to_webp,
 };
 pub use capture_ring::PersistentCaptureRing;
 pub use coordinates::{
-    CoordinateMapper, DisplayInfo, LiveCoordinateMapper, VirtualDesktopBounds,
+    CoordinateMapper, DisplayFrameFence, DisplayInfo, LiveCoordinateMapper, VirtualDesktopBounds,
     magnetic_snap_logical,
 };
 pub use executor::{
@@ -389,5 +390,217 @@ mod tests {
             },
         ]);
         assert_eq!(live.snapshot().virtual_bounds().width, 3360);
+        assert!(live.fence().current_generation() >= 2);
+    }
+
+    #[test]
+    fn display_frame_fence_and_multi_display_composition_switch_and_reject_stale() {
+        let fence = DisplayFrameFence::new(0);
+        assert_eq!(fence.current_generation(), 1);
+        assert!(fence.validate(0).is_ok()); // unversioned legacy permitted
+        assert!(fence.validate(1).is_ok());
+
+        let (gen2, changed) = fence.switch_display(1);
+        assert!(changed);
+        assert_eq!(gen2, 2);
+        assert_eq!(fence.active_display_id(), 1);
+        assert_eq!(
+            fence.validate(1),
+            Err(skydive_proto::NackReason::StaleFrame)
+        );
+        assert!(fence.validate(2).is_ok());
+
+        // MultiDisplayComposition: active display 0 + secondary display 1 thumbnail strip.
+        let active = CapturedRgbaFrame {
+            capture_ntp_ms: 100,
+            display_id: 0,
+            width: 320,
+            height: 180,
+            rgba: vec![30u8; 320 * 180 * 4],
+        };
+        let secondary = CapturedRgbaFrame {
+            capture_ntp_ms: 100,
+            display_id: 1,
+            width: 320,
+            height: 180,
+            rgba: vec![180u8; 320 * 180 * 4],
+        };
+        let (composed, layout) = compose_multi_display_frame(&active, &[secondary], 400);
+        let layout = layout.expect("multi-display layout expected");
+        assert!(composed.width >= 320);
+        assert_eq!(layout.active_display_id, 0);
+        assert_eq!(layout.thumbnails.len(), 1);
+
+        // Clicking inside active canvas remaps cleanly to active display [0, 1000].
+        let act_hit = layout.resolve_point(Point::new(layout.active_norm_x1 * 0.5, 500.0));
+        match act_hit {
+            ComposedHit::ActiveDisplay(p) => {
+                assert!((p.x - 500.0).abs() < 1.0);
+                assert!((p.y - 500.0).abs() < 1.0);
+            }
+            other @ ComposedHit::SwitchDisplay { .. } => {
+                panic!("expected ActiveDisplay hit, got {other:?}")
+            }
+        }
+
+        // Clicking inside secondary thumbnail switches display to 1.
+        let thumb = layout.thumbnails[0];
+        let mid_x = (thumb.norm_x0 + thumb.norm_x1) * 0.5;
+        let mid_y = (thumb.norm_y0 + thumb.norm_y1) * 0.5;
+        match layout.resolve_point(Point::new(mid_x, mid_y)) {
+            ComposedHit::SwitchDisplay {
+                display_id,
+                relative_point,
+            } => {
+                assert_eq!(display_id, 1);
+                assert!((relative_point.x - 500.0).abs() < 1.0);
+                assert!((relative_point.y - 500.0).abs() < 1.0);
+            }
+            other @ ComposedHit::ActiveDisplay(_) => {
+                panic!("expected SwitchDisplay hit, got {other:?}")
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn client_executor_rejects_stale_frame_generation_with_nack_before_click() {
+        use std::sync::{Arc, Mutex};
+
+        use skydive_proto::{
+            ClientEvent, CommandBody, CommandUpdate, CommandUpdateOp, ExecutionMode, MouseButton,
+            NackReason, ServerEvent,
+        };
+        use skydive_transport::in_memory_pair;
+
+        struct RecordingInjector(Arc<Mutex<usize>>);
+        impl InputInjector for RecordingInjector {
+            fn event_tag(&self) -> SyntheticEventTag {
+                SyntheticEventTag::from_nonce(1)
+            }
+            fn move_cursor(&self, _x: f32, _y: f32) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn click(
+                &self,
+                _button: MouseButton,
+                _at: Option<(f32, f32)>,
+            ) -> Result<(), PlatformError> {
+                *self.0.lock().unwrap() += 1;
+                Ok(())
+            }
+            fn scroll(&self, _dy: i32, _dx: i32) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn inject_unicode_text(&self, _text: &str) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn press_key(&self, _key: &str) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn hotkey(&self, _keys: &[String]) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn release_all(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
+        }
+
+        let clicks = Arc::new(Mutex::new(0usize));
+        let mapper = CoordinateMapper::new(vec![
+            DisplayInfo {
+                id: 0,
+                origin_x: 0,
+                origin_y: 0,
+                logical_width: 1920,
+                logical_height: 1080,
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+            DisplayInfo {
+                id: 1,
+                origin_x: 1920,
+                origin_y: 0,
+                logical_width: 1920,
+                logical_height: 1080,
+                scale_factor: 1.0,
+                is_primary: false,
+            },
+        ]);
+        let fence = Arc::new(DisplayFrameFence::new(0));
+        let (mut client, mut server) = in_memory_pair(16);
+
+        // Simulate display switch bumping generation from 1 -> 2 before a stale gen-1 click arrives.
+        let _ = fence.switch_display(1);
+        let fence_for_exec = Arc::clone(&fence);
+        let clicks_for_exec = Arc::clone(&clicks);
+        let exec_task = tokio::spawn(async move {
+            let mut exec = ClientExecutor::new(
+                ExecutorConfig::default(),
+                mapper,
+                Arc::new(RecordingInjector(clicks_for_exec)),
+                None,
+                None,
+            )
+            .with_frame_fence(fence_for_exec);
+            exec.run_goal(&mut client, "Click stale target", ExecutionMode::Act, 5)
+                .await
+        });
+
+        // Receive initial InputTextAppend.
+        assert!(matches!(
+            server.recv_event().await,
+            Some(ClientEvent::InputTextAppend { .. })
+        ));
+
+        // Server sends a stale generation-1 click command.
+        server
+            .send_event(ServerEvent::ComputerCommands {
+                batch_seq: 1,
+                updates: vec![CommandUpdate {
+                    op: CommandUpdateOp::Ready,
+                    id: "cmd-stale".to_owned(),
+                    input_video_capture_ntp_ms: 10,
+                    frame_generation: 1,
+                    command: Some(CommandBody::Click {
+                        button: MouseButton::Left,
+                        point: Some(Point::new(500.0, 500.0)),
+                    }),
+                }],
+            })
+            .await
+            .unwrap();
+
+        // Client MUST reject pre-injection with NackReason::StaleFrame!
+        let nack = server.recv_event().await;
+        assert!(matches!(
+            nack,
+            Some(ClientEvent::ComputerInputNack {
+                reason: NackReason::StaleFrame,
+                ..
+            })
+        ));
+        assert_eq!(*clicks.lock().unwrap(), 0);
+
+        // Now send a fresh generation-2 Done command to conclude cleanly.
+        server
+            .send_event(ServerEvent::ComputerCommands {
+                batch_seq: 2,
+                updates: vec![CommandUpdate {
+                    op: CommandUpdateOp::Ready,
+                    id: "cmd-done".to_owned(),
+                    input_video_capture_ntp_ms: 20,
+                    frame_generation: 2,
+                    command: Some(CommandBody::Done {
+                        summary: "Recovered after stale frame".to_owned(),
+                    }),
+                }],
+            })
+            .await
+            .unwrap();
+
+        let outcome = exec_task.await.unwrap();
+        assert_eq!(outcome.status, ExecutorStatus::Completed);
+        assert_eq!(*clicks.lock().unwrap(), 0);
     }
 }

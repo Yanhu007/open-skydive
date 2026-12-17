@@ -1,6 +1,10 @@
-//! Multi-monitor, per-monitor high-DPI coordinate mapper and `< 1 ms` AX/UIA magnetic click snap.
+//! Multi-monitor, per-monitor high-DPI coordinate mapper, `< 1 ms` AX/UIA magnetic click snap,
+//! and monotonic [`DisplayFrameFence`] generation gating for cross-display safety.
 
-use skydive_proto::{CoordMode, InteractiveNode, Point};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+
+use skydive_proto::{CoordMode, InteractiveNode, NackReason, Point};
 
 /// Live display geometry and DPI scale metadata.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -63,25 +67,108 @@ pub struct CoordinateMapper {
     virtual_bounds: VirtualDesktopBounds,
 }
 
+/// Monotonic display/topology frame-generation fence (`DisplayFrameFence`).
+///
+/// Switching active displays or reconfiguring monitor DPI/layout increments `generation` so
+/// local executors reject stale-coordinate commands (`NackReason::StaleFrame`) pre-injection.
+#[derive(Debug)]
+pub struct DisplayFrameFence {
+    generation: AtomicU64,
+    active_display_id: AtomicU16,
+}
+
+impl Default for DisplayFrameFence {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl DisplayFrameFence {
+    /// Creates a new fence starting at generation `1` on `initial_display_id`.
+    pub const fn new(initial_display_id: u16) -> Self {
+        Self {
+            generation: AtomicU64::new(1),
+            active_display_id: AtomicU16::new(initial_display_id),
+        }
+    }
+
+    /// Returns the current monotonic frame generation.
+    pub fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Returns the currently active display ID.
+    pub fn active_display_id(&self) -> u16 {
+        self.active_display_id.load(Ordering::Acquire)
+    }
+
+    /// Unconditionally increments the frame generation (e.g., on DPI or display topology change)
+    /// and returns the new generation.
+    pub fn bump_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Switches the active display to `display_id`, bumping the generation when the display changes.
+    ///
+    /// Returns `(new_generation, changed)`.
+    pub fn switch_display(&self, display_id: u16) -> (u64, bool) {
+        let prev = self.active_display_id.swap(display_id, Ordering::AcqRel);
+        if prev == display_id {
+            (self.current_generation(), false)
+        } else {
+            (self.bump_generation(), true)
+        }
+    }
+
+    /// Validates an incoming command's echoed `frame_generation` against the live fence.
+    ///
+    /// Legacy/unversioned commands (`0`) are permitted; any non-zero generation that differs
+    /// from [`Self::current_generation`] is rejected with [`NackReason::StaleFrame`].
+    pub fn validate(&self, command_generation: u64) -> Result<(), NackReason> {
+        if command_generation == 0 {
+            return Ok(());
+        }
+        if command_generation == self.current_generation() {
+            Ok(())
+        } else {
+            Err(NackReason::StaleFrame)
+        }
+    }
+}
+
 /// Thread-safe dynamically refreshable [`CoordinateMapper`] for live display topology changes
 /// (`WM_DISPLAYCHANGE` on Windows; `CGDisplayRegisterReconfigurationCallback` on macOS).
 #[derive(Debug)]
 pub struct LiveCoordinateMapper {
     inner: std::sync::RwLock<CoordinateMapper>,
+    fence: Arc<DisplayFrameFence>,
 }
 
 impl LiveCoordinateMapper {
-    /// Creates a live mapper seeded with `displays`.
+    /// Creates a live mapper seeded with `displays` and an initial [`DisplayFrameFence`].
     pub fn new(displays: Vec<DisplayInfo>) -> Self {
+        let primary = displays
+            .iter()
+            .find(|d| d.is_primary)
+            .or_else(|| displays.first())
+            .map_or(0, |d| d.id);
         Self {
             inner: std::sync::RwLock::new(CoordinateMapper::new(displays)),
+            fence: Arc::new(DisplayFrameFence::new(primary)),
         }
     }
 
-    /// Replaces the active display topology atomically after a display/DPI reconfiguration event.
+    /// Returns the shared [`DisplayFrameFence`] invalidated whenever displays reconfigure.
+    pub fn fence(&self) -> Arc<DisplayFrameFence> {
+        Arc::clone(&self.fence)
+    }
+
+    /// Replaces the active display topology atomically after a display/DPI reconfiguration event
+    /// and bumps the [`DisplayFrameFence`] generation.
     pub fn update_displays(&self, displays: Vec<DisplayInfo>) {
         if let Ok(mut guard) = self.inner.write() {
             *guard = CoordinateMapper::new(displays);
+            let _ = self.fence.bump_generation();
         }
     }
 
@@ -101,6 +188,16 @@ impl CoordinateMapper {
             displays,
             virtual_bounds,
         }
+    }
+
+    /// Returns all registered displays in topology order.
+    pub fn displays(&self) -> &[DisplayInfo] {
+        &self.displays
+    }
+
+    /// Returns the number of registered displays.
+    pub fn display_count(&self) -> usize {
+        self.displays.len()
     }
 
     /// Returns the display info for `display_id`, falling back to the primary display.

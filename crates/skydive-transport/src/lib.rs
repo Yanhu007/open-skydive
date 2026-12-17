@@ -128,6 +128,7 @@ mod tests {
             width: 1440,
             height: 900,
             dirty_grid_256bit: [0; 32],
+            frame_generation: 0,
             webp_bytes: Bytes::from_static(b"RIFF\x00\x00\x00\x00WEBP"),
         }
     }

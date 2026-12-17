@@ -124,6 +124,7 @@ impl DxgiD3d11Capture {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn acquire_gpu_frame(
         session: &mut DxgiSession,
         last_frame: &mut Option<CapturedRgbaFrame>,
@@ -156,7 +157,8 @@ impl DxgiD3d11Capture {
                 }
                 return Err(windows::core::Error::from(DXGI_ERROR_WAIT_TIMEOUT));
             }
-            let res = resource.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+            let res = resource
+                .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
             let desktop_tex: ID3D11Texture2D = res.cast()?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { desktop_tex.GetDesc(&raw mut desc) };
@@ -181,9 +183,11 @@ impl DxgiD3d11Capture {
                 };
                 let mut tex: Option<ID3D11Texture2D> = None;
                 unsafe {
-                    session
-                        .device
-                        .CreateTexture2D(&raw const staging_desc, None, Some(&raw mut tex))?;
+                    session.device.CreateTexture2D(
+                        &raw const staging_desc,
+                        None,
+                        Some(&raw mut tex),
+                    )?;
                 }
                 session.staging = tex;
                 session.staging_dims = (width, height);
@@ -210,7 +214,8 @@ impl DxgiD3d11Capture {
             let src_base = mapped.pData.cast::<u8>();
 
             for y in 0..(height as usize) {
-                let src_row = unsafe { std::slice::from_raw_parts(src_base.add(y * pitch), row_bytes) };
+                let src_row =
+                    unsafe { std::slice::from_raw_parts(src_base.add(y * pitch), row_bytes) };
                 let dst_row = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
                 for (dst_px, src_px) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
                     // DXGI B8G8R8A8 -> RGBA8
@@ -227,7 +232,9 @@ impl DxgiD3d11Capture {
 
             // Guard against virtual display drivers that expose a black/uninitialized DXGI surface.
             if is_all_black_rgba(&rgba) {
-                return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+                return Err(windows::core::Error::from(
+                    windows::Win32::Foundation::E_FAIL,
+                ));
             }
 
             let frame = CapturedRgbaFrame {
@@ -271,17 +278,18 @@ impl ScreenCaptureProvider for DxgiD3d11Capture {
             return self.fallback.capture_display(display_id);
         }
 
-        if guard.session.as_ref().is_none_or(|s| s.display_id != display_id) {
-            match Self::init_session(display_id) {
-                Ok(sess) => {
-                    guard.session = Some(sess);
-                    guard.last_frame = None;
-                }
-                Err(_) => {
-                    guard.dxgi_unavailable = true;
-                    drop(guard);
-                    return self.fallback.capture_display(display_id);
-                }
+        if guard
+            .session
+            .as_ref()
+            .is_none_or(|s| s.display_id != display_id)
+        {
+            if let Ok(sess) = Self::init_session(display_id) {
+                guard.session = Some(sess);
+                guard.last_frame = None;
+            } else {
+                guard.dxgi_unavailable = true;
+                drop(guard);
+                return self.fallback.capture_display(display_id);
             }
         }
 
@@ -323,7 +331,10 @@ mod tests {
         let cap = DxgiD3d11Capture::new();
         let first = cap.capture_display(0).expect("capture display 0");
         assert!(first.width > 0 && first.height > 0);
-        assert_eq!(first.rgba.len(), (first.width as usize) * (first.height as usize) * 4);
+        assert_eq!(
+            first.rgba.len(),
+            (first.width as usize) * (first.height as usize) * 4
+        );
 
         let t0 = Instant::now();
         for _ in 0..5 {

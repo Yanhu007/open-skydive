@@ -18,8 +18,11 @@ pub const MAX_PAYLOAD_LEN: usize = 16 * 1024 * 1024;
 /// Maximum allowed `ControlJson` payload size (64 KiB).
 pub const MAX_CONTROL_JSON_LEN: usize = 64 * 1024;
 
-/// Fixed header length inside a `ScreenFrameWebP` payload.
+/// Fixed header length inside a `ScreenFrameWebP` payload (legacy header without generation).
 pub const SCREEN_FRAME_HEADER_LEN: usize = 8 + 2 + 2 + 2 + 32;
+
+/// Extended header length inside a `ScreenFrameWebP` payload when `FrameFlags::HAS_FRAME_GENERATION` is set.
+pub const SCREEN_FRAME_HEADER_WITH_GEN_LEN: usize = SCREEN_FRAME_HEADER_LEN + 8;
 
 /// Fixed header length inside a `CursorCropWebP` payload.
 pub const CURSOR_CROP_HEADER_LEN: usize = 8 + 2 + 2 + 2;
@@ -72,6 +75,8 @@ impl FrameFlags {
     pub const KEYFRAME: Self = Self(0x01);
     /// Indicates high-priority control/steering traffic.
     pub const PRIORITY: Self = Self(0x02);
+    /// Indicates a `ScreenFrameWebP` payload carries an 8-byte `frame_generation` prefix after `dirty_grid_256bit`.
+    pub const HAS_FRAME_GENERATION: Self = Self(0x04);
 
     /// Wraps a raw byte.
     pub const fn from_bits(bits: u8) -> Self {
@@ -202,28 +207,60 @@ pub struct ScreenFramePayload {
     pub height: u16,
     /// 256-bit `16x16` dirty-tile bitmask.
     pub dirty_grid_256bit: [u8; 32],
+    /// Monotonic display/topology frame generation (`DisplayFrameFence`; `0` = legacy/unversioned).
+    pub frame_generation: u64,
     /// Encoded WebP image bytes.
     pub webp_bytes: Bytes,
 }
 
 impl ScreenFramePayload {
-    /// Serializes into raw payload bytes.
+    /// Serializes into raw payload bytes without the optional `frame_generation` extension
+    /// (preserving legacy 46-byte wire compatibility when `frame_generation == 0`).
     pub fn encode(&self) -> Bytes {
-        let mut buf = BytesMut::with_capacity(SCREEN_FRAME_HEADER_LEN + self.webp_bytes.len());
+        self.encode_with_flags().1
+    }
+
+    /// Serializes into `(FrameFlags, payload_bytes)`, setting `FrameFlags::HAS_FRAME_GENERATION`
+    /// whenever `self.frame_generation > 0`.
+    pub fn encode_with_flags(&self) -> (FrameFlags, Bytes) {
+        let has_gen = self.frame_generation > 0;
+        let header_len = if has_gen {
+            SCREEN_FRAME_HEADER_WITH_GEN_LEN
+        } else {
+            SCREEN_FRAME_HEADER_LEN
+        };
+        let mut buf = BytesMut::with_capacity(header_len + self.webp_bytes.len());
         buf.put_u64_le(self.capture_ntp_ms);
         buf.put_u16_le(self.display_id);
         buf.put_u16_le(self.width);
         buf.put_u16_le(self.height);
         buf.put_slice(&self.dirty_grid_256bit);
+        let flags = if has_gen {
+            buf.put_u64_le(self.frame_generation);
+            FrameFlags::KEYFRAME.union(FrameFlags::HAS_FRAME_GENERATION)
+        } else {
+            FrameFlags::KEYFRAME
+        };
         buf.put_slice(&self.webp_bytes);
-        buf.freeze()
+        (flags, buf.freeze())
     }
 
-    /// Deserializes from raw payload bytes.
-    pub fn decode(mut src: Bytes) -> Result<Self, FrameCodecError> {
-        if src.len() < SCREEN_FRAME_HEADER_LEN {
+    /// Deserializes from raw payload bytes assuming the legacy 46-byte header (`frame_generation = 0`).
+    pub fn decode(src: Bytes) -> Result<Self, FrameCodecError> {
+        Self::decode_with_flags(src, FrameFlags::NONE)
+    }
+
+    /// Deserializes from raw payload bytes using envelope `flags` to detect the `frame_generation` extension.
+    pub fn decode_with_flags(mut src: Bytes, flags: FrameFlags) -> Result<Self, FrameCodecError> {
+        let has_gen = flags.contains(FrameFlags::HAS_FRAME_GENERATION);
+        let expected_header = if has_gen {
+            SCREEN_FRAME_HEADER_WITH_GEN_LEN
+        } else {
+            SCREEN_FRAME_HEADER_LEN
+        };
+        if src.len() < expected_header {
             return Err(FrameCodecError::Truncated {
-                expected: SCREEN_FRAME_HEADER_LEN,
+                expected: expected_header,
                 actual: src.len(),
             });
         }
@@ -233,12 +270,14 @@ impl ScreenFramePayload {
         let height = src.get_u16_le();
         let mut dirty_grid_256bit = [0u8; 32];
         src.copy_to_slice(&mut dirty_grid_256bit);
+        let frame_generation = if has_gen { src.get_u64_le() } else { 0 };
         Ok(Self {
             capture_ntp_ms,
             display_id,
             width,
             height,
             dirty_grid_256bit,
+            frame_generation,
             webp_bytes: src,
         })
     }
@@ -472,9 +511,21 @@ mod tests {
             width: 1440,
             height: 900,
             dirty_grid_256bit: [0xAA; 32],
+            frame_generation: 0,
             webp_bytes: Bytes::from_static(b"RIFF\x00\x00\x00\x00WEBP"),
         };
         assert_eq!(ScreenFramePayload::decode(sf.encode()).unwrap(), sf);
+
+        let sf_gen = ScreenFramePayload {
+            frame_generation: 7,
+            ..sf.clone()
+        };
+        let (flags, encoded) = sf_gen.encode_with_flags();
+        assert!(flags.contains(FrameFlags::HAS_FRAME_GENERATION));
+        assert_eq!(
+            ScreenFramePayload::decode_with_flags(encoded, flags).unwrap(),
+            sf_gen
+        );
 
         let cc = CursorCropPayload {
             capture_ntp_ms: 1_765_800_000_124,

@@ -52,6 +52,9 @@ pub struct CommandUpdate {
     pub id: String,
     /// Capture timestamp of the screen frame that motivated this command.
     pub input_video_capture_ntp_ms: u64,
+    /// Display/topology frame generation echoed from the motivating screen frame (`0` = unversioned).
+    #[serde(default)]
+    pub frame_generation: u64,
     /// Parsed command body (present for `ready` and optionally `begin`/`delta`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<CommandBody>,

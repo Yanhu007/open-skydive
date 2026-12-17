@@ -90,9 +90,8 @@ impl CopilotResponsesClient {
             .http2_keep_alive_timeout(Duration::from_secs(10))
             .pool_idle_timeout(Duration::from_secs(90))
             .build()?;
-        let prefer_ws = std::env::var("SKYDIVE_TRANSPORT")
-            .map(|v| !v.eq_ignore_ascii_case("http"))
-            .unwrap_or(true);
+        let prefer_ws =
+            std::env::var("SKYDIVE_TRANSPORT").map_or(true, |v| !v.eq_ignore_ascii_case("http"));
         Ok(Self {
             http,
             token_provider,
@@ -189,6 +188,7 @@ impl CopilotResponsesClient {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn stream_via_ws(
         &self,
         payload: &serde_json::Value,
@@ -243,7 +243,10 @@ impl CopilotResponsesClient {
                     let Ok(val) = serde_json::from_str::<serde_json::Value>(txt.as_str()) else {
                         continue;
                     };
-                    let ev_type = val.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+                    let ev_type = val
+                        .get("type")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
                     match ev_type {
                         "response.output_text.delta" => {
                             if let Some(delta) =

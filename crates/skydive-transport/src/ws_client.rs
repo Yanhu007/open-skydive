@@ -34,7 +34,8 @@ pub async fn connect_remote_skylink(ws_url: &str) -> Result<ClientTransport, Tra
                 }
                 maybe_frame = screen_slot.recv() => {
                     let Some(frame) = maybe_frame else { break; };
-                    let Ok(env) = Envelope::new(FrameType::ScreenFrameWebP, FrameFlags::KEYFRAME, frame.encode()) else { continue; };
+                    let (flags, payload) = frame.encode_with_flags();
+                    let Ok(env) = Envelope::new(FrameType::ScreenFrameWebP, flags, payload) else { continue; };
                     let Ok(encoded) = env.encode() else { continue; };
                     if ws_sink.send(Message::Binary(encoded)).await.is_err() {
                         break;

@@ -141,6 +141,7 @@ impl SessionActor {
                                         op: CommandUpdateOp::Cancelled,
                                         id: format!("cmd-{}", self.command_seq),
                                         input_video_capture_ntp_ms: 0,
+                                        frame_generation: 0,
                                         command: None,
                                     }],
                                 })
@@ -245,7 +246,7 @@ impl SessionActor {
                     if let Some(pending) = self.guardian.resolve(&check_id, approved, scope)
                         && approved
                     {
-                        self.emit_ready_command(pending.command, 0).await?;
+                        self.emit_ready_command(pending.command, 0, 0).await?;
                     }
                 }
                 ClientEvent::AnnotationsClear => {}
@@ -280,6 +281,7 @@ impl SessionActor {
 
         let frame = self.transport.try_take_screen_frame();
         let capture_ntp_ms = frame.as_ref().map_or(0, |f| f.capture_ntp_ms);
+        let frame_generation = frame.as_ref().map_or(0, |f| f.frame_generation);
         let curr_webp = frame
             .as_ref()
             .map_or_else(Bytes::new, |f| f.webp_bytes.clone());
@@ -367,7 +369,8 @@ impl SessionActor {
                         .evaluate_and_register(&cmd, &self.latest_action_ctx);
                     match decision.outcome {
                         SafetyOutcome::Allowed => {
-                            self.emit_ready_command(cmd, capture_ntp_ms).await?;
+                            self.emit_ready_command(cmd, capture_ntp_ms, frame_generation)
+                                .await?;
                         }
                         SafetyOutcome::Blocked => {
                             self.transport
@@ -451,6 +454,7 @@ impl SessionActor {
         &mut self,
         cmd: CommandBody,
         capture_ntp_ms: u64,
+        frame_generation: u64,
     ) -> Result<(), TransportError> {
         self.command_seq += 1;
         let cmd_id = format!("cmd-{}", self.command_seq);
@@ -476,6 +480,7 @@ impl SessionActor {
                     op: CommandUpdateOp::Ready,
                     id: cmd_id,
                     input_video_capture_ntp_ms: capture_ntp_ms,
+                    frame_generation,
                     command: Some(cmd),
                 }],
             })

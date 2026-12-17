@@ -135,11 +135,8 @@ impl StaticTokenProvider {
             .token
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = CopilotAuthToken::new(
-            lease.bearer_token,
-            lease.profile_generation,
-            lease.endpoint,
-        );
+        *guard =
+            CopilotAuthToken::new(lease.bearer_token, lease.profile_generation, lease.endpoint);
     }
 }
 

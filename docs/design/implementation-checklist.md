@@ -164,10 +164,10 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
 > Incorporates high-leverage architectural patterns from comparative Skydive analysis (multi-display safety, proactive AX/diff, real-desktop input guards, 12-stage timing telemetry) plus remaining Phase-1 platform polish.
 
 ### Stage 10 — Multi-Display Fence, Proactive AX/Diff, Input Guards & Telemetry
-- [ ] **10.1 Multi-Display Composition & Frame-Generation Fence (`MultiDisplayComposition` + `DisplayFrameFence`)**
-  - [ ] Compose the active pointer display at full resolution alongside secondary displays rendered as a compact side thumbnail strip inside one WebP observation frame (clicking a thumbnail switches active `display_id`).
-  - [ ] Add monotonic `frame_generation: u64` to `ScreenFramePayload` (`skydive-proto::frame`) and `CommandUpdate` (`skydive-proto::events`), incrementing on display switch, DPI change, or topology reconfiguration.
-  - [ ] Enforce local `DisplayFrameFence` inside `ClientExecutor` so commands carrying a stale `frame_generation` are rejected pre-injection with `ClientEvent::ComputerInputNack { reason: NackReason::StaleFrame }`.
+- [x] **10.1 Multi-Display Composition & Frame-Generation Fence (`MultiDisplayComposition` + `DisplayFrameFence`)**
+  - [x] Compose the active pointer display at full resolution alongside secondary displays rendered as a compact side thumbnail strip inside one WebP observation frame (clicking a thumbnail switches active `display_id`) (`crates/skydive-platform/src/capture.rs`).
+  - [x] Add monotonic `frame_generation: u64` to `ScreenFramePayload` (`skydive-proto::frame` with backward-compatible `FrameFlags::HAS_FRAME_GENERATION`) and `CommandUpdate` (`skydive-proto::events`, echoed by `SessionActor`).
+  - [x] Enforce local `DisplayFrameFence` inside `ClientExecutor` so commands carrying a stale `frame_generation` are rejected pre-injection with `ClientEvent::ComputerInputNack { reason: NackReason::StaleFrame }` (`crates/skydive-platform/src/coordinates.rs`, `executor.rs`).
 - [ ] **10.2 Proactive Electron/Chromium AX Activation, 9-Pass Compaction & Incremental Diffs (`AXEnablementAssertion`)**
   - [ ] On macOS (`crates/skydive-platform/src/macos_accessibility.rs`), set `AXManualAccessibility` / `AXEnhancedUserInterface` on target Electron/Chromium apps (`VS Code`, `Chrome`, `Slack`, etc.) prior to `inspect` so lazy AX trees are exposed.
   - [ ] Implement shared cross-platform AX/UIA compaction pipeline (associate labels/titles with controls, flatten redundant layout containers, prune invisible/zero-area subtrees, convert links to compact Markdown).

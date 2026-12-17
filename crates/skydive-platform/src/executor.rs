@@ -15,10 +15,10 @@ use skydive_transport::ClientTransport;
 use tokio::sync::Notify;
 
 use crate::capture::{
-    CapturedRgbaFrame, build_cursor_crop_payload, build_screen_frame_payload, current_unix_ms,
-    diff_rgba_frame,
+    CapturedRgbaFrame, ComposedHit, MultiDisplayLayout, build_cursor_crop_payload,
+    build_multi_display_frame_payload, current_unix_ms, diff_rgba_frame,
 };
-use crate::coordinates::{CoordinateMapper, magnetic_snap_logical};
+use crate::coordinates::{CoordinateMapper, DisplayFrameFence, magnetic_snap_logical};
 use crate::settlement::SettlementDetector;
 use crate::trace_log::{SessionTraceLogger, TraceRecord, sanitize_command_for_log};
 use crate::traits::{AccessibilityProvider, InputInjector, PlatformError, ScreenCaptureProvider};
@@ -80,6 +80,9 @@ pub struct ExecutorConfig {
     pub expected_app: Option<String>,
     /// Maximum frame width sent to upstream model.
     pub max_frame_width: u32,
+    /// When `true` and multiple displays exist, compose secondary displays as a compact right-hand
+    /// thumbnail strip alongside the full-resolution active display (`MultiDisplayComposition`).
+    pub multi_display_composition: bool,
 }
 
 impl Default for ExecutorConfig {
@@ -93,6 +96,7 @@ impl Default for ExecutorConfig {
             max_settle_wait_ms: 800,
             expected_app: None,
             max_frame_width: 1280,
+            multi_display_composition: true,
         }
     }
 }
@@ -105,6 +109,8 @@ pub type CommandObserver = Arc<dyn Fn(&CommandBody) + Send + Sync>;
 pub struct ClientExecutor {
     config: ExecutorConfig,
     mapper: CoordinateMapper,
+    frame_fence: Arc<DisplayFrameFence>,
+    multi_display_layout: Option<MultiDisplayLayout>,
     injector: Arc<dyn InputInjector>,
     accessibility: Option<Arc<dyn AccessibilityProvider>>,
     capture: Option<Arc<dyn ScreenCaptureProvider>>,
@@ -121,6 +127,7 @@ impl std::fmt::Debug for ClientExecutor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClientExecutor")
             .field("config", &self.config)
+            .field("frame_generation", &self.frame_fence.current_generation())
             .field("has_accessibility", &self.accessibility.is_some())
             .field("has_capture", &self.capture.is_some())
             .finish_non_exhaustive()
@@ -136,9 +143,12 @@ impl ClientExecutor {
         accessibility: Option<Arc<dyn AccessibilityProvider>>,
         capture: Option<Arc<dyn ScreenCaptureProvider>>,
     ) -> Self {
+        let initial_display = config.display_id;
         Self {
             config,
             mapper,
+            frame_fence: Arc::new(DisplayFrameFence::new(initial_display)),
+            multi_display_layout: None,
             injector,
             accessibility,
             capture,
@@ -150,6 +160,27 @@ impl ClientExecutor {
             last_opened_uri: None,
             command_observer: None,
         }
+    }
+
+    /// Attaches an externally shared [`DisplayFrameFence`] (for example from [`crate::LiveCoordinateMapper::fence`]).
+    #[must_use]
+    pub fn with_frame_fence(mut self, fence: Arc<DisplayFrameFence>) -> Self {
+        self.config.display_id = fence.active_display_id();
+        self.frame_fence = fence;
+        self
+    }
+
+    /// Returns the active [`DisplayFrameFence`] protecting cross-display command injection.
+    pub fn frame_fence(&self) -> Arc<DisplayFrameFence> {
+        Arc::clone(&self.frame_fence)
+    }
+
+    /// Switches the executor's active display, incrementing [`DisplayFrameFence`] so any
+    /// in-flight commands targeting the previous display are rejected with `StaleFrame`.
+    pub fn switch_active_display(&mut self, display_id: u16) -> u64 {
+        self.config.display_id = display_id;
+        let (gen_id, _) = self.frame_fence.switch_display(display_id);
+        gen_id
     }
 
     /// Attaches a sanitized local JSONL [`SessionTraceLogger`] for full auditability.
@@ -276,6 +307,41 @@ impl ClientExecutor {
                                 overlay_commands,
                                 trace,
                             );
+                        }
+
+                        if let Err(stale_reason) = self.frame_fence.validate(upd.frame_generation) {
+                            nacked_current_batch = true;
+                            let _ = self.injector.release_all();
+                            if let Some(logger) = &self.trace_logger {
+                                logger.write_record(TraceRecord {
+                                    ts_unix_ms: current_unix_ms(),
+                                    session_id: String::new(),
+                                    turn: turns,
+                                    step: total_steps,
+                                    event: "nack".to_owned(),
+                                    dsl: Some(format!(
+                                        "stale_frame cmd_gen={} current_gen={}",
+                                        upd.frame_generation,
+                                        self.frame_fence.current_generation()
+                                    )),
+                                    frontmost_app: self.observe_frontmost_app(),
+                                    normalized_point: None,
+                                    mapped_logical: None,
+                                    snapped_logical: None,
+                                    ok: Some(false),
+                                    error: Some("stale display frame generation".to_owned()),
+                                    exec_ms: None,
+                                });
+                            }
+                            latest_webp = self.capture_and_push_frame(transport);
+                            let _ = transport
+                                .send_event(ClientEvent::ComputerInputNack {
+                                    batch_seq,
+                                    aborted_from_command_id: upd.id.clone(),
+                                    reason: stale_reason,
+                                })
+                                .await;
+                            break;
                         }
 
                         if let Some(nack_reason) = self.check_speculative_guards() {
@@ -565,6 +631,7 @@ impl ClientExecutor {
         None
     }
 
+    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
     async fn execute_single_command(
         &mut self,
         cmd_id: &str,
@@ -574,12 +641,32 @@ impl ClientExecutor {
     ) -> Result<Option<Point>, PlatformError> {
         match cmd {
             CommandBody::Move { point } => {
-                let (gx, gy) = self.map_point(*point)?;
-                self.last_cursor_logical = (gx, gy);
-                self.injector.move_cursor(gx, gy)?;
+                if let Some((gx, gy)) = self.handle_composed_switch_or_map(*point)? {
+                    self.last_cursor_logical = (gx, gy);
+                    self.injector.move_cursor(gx, gy)?;
+                }
                 Ok(None)
             }
             CommandBody::Click { button, point } => {
+                if let Some(pt) = point
+                    && let Some(layout) = &self.multi_display_layout
+                    && let ComposedHit::SwitchDisplay {
+                        display_id,
+                        relative_point,
+                    } = layout.resolve_point(*pt)
+                {
+                    self.switch_active_display(display_id);
+                    if let Some((gx, gy)) = self.mapper.to_global_logical(
+                        display_id,
+                        relative_point,
+                        CoordMode::Normalized1000,
+                    ) {
+                        self.last_cursor_logical = (gx, gy);
+                        self.injector.move_cursor(gx, gy)?;
+                    }
+                    let _ = self.capture_and_push_frame(transport);
+                    return Ok(None);
+                }
                 let target_logical = match point {
                     Some(pt) => {
                         let (gx, gy) = self.map_point(*pt)?;
@@ -709,11 +796,11 @@ impl ClientExecutor {
             }
             CommandBody::OpenApp { target } => {
                 let focus_hint = app_focus_title_hint(target);
-                if !focus_window_by_title(focus_hint) {
+                if focus_window_by_title(focus_hint) {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                } else {
                     launch_os_target(target, false)?;
                     self.wait_for_window_and_focus(focus_hint, 900).await;
-                } else {
-                    tokio::time::sleep(Duration::from_millis(120)).await;
                 }
                 Ok(None)
             }
@@ -731,10 +818,10 @@ impl ClientExecutor {
                 };
                 launch_os_target(uri, true)?;
                 self.last_opened_uri = Some(normalized_uri);
-                if !hint.is_empty() {
-                    self.wait_for_window_and_focus(hint, 1_200).await;
-                } else {
+                if hint.is_empty() {
                     self.wait_for_foreground_change(700).await;
+                } else {
+                    self.wait_for_window_and_focus(hint, 1_200).await;
                 }
                 // Automatically attach a bounded UIA snapshot (including below-the-fold Text nodes)
                 // so the next model turn can read page values directly without extra scroll turns.
@@ -772,6 +859,28 @@ impl ClientExecutor {
         }
     }
 
+    fn handle_composed_switch_or_map(
+        &mut self,
+        point: Point,
+    ) -> Result<Option<(f32, f32)>, PlatformError> {
+        if let Some(layout) = &self.multi_display_layout
+            && let ComposedHit::SwitchDisplay {
+                display_id,
+                relative_point,
+            } = layout.resolve_point(point)
+        {
+            self.switch_active_display(display_id);
+            let mapped = self
+                .mapper
+                .to_global_logical(display_id, relative_point, CoordMode::Normalized1000)
+                .ok_or_else(|| {
+                    PlatformError::InputInjection("no display in CoordinateMapper".to_owned())
+                })?;
+            return Ok(Some(mapped));
+        }
+        Ok(Some(self.map_point(point)?))
+    }
+
     fn map_point(&self, point: Point) -> Result<(f32, f32), PlatformError> {
         if self.config.coord_mode == CoordMode::Normalized1000
             && (point.x < 0.0 || point.x > 1000.0 || point.y < 0.0 || point.y > 1000.0)
@@ -781,19 +890,53 @@ impl ClientExecutor {
                 point.x, point.y
             )));
         }
+        let resolved_point = if self.config.coord_mode == CoordMode::Normalized1000
+            && let Some(layout) = &self.multi_display_layout
+        {
+            match layout.resolve_point(point) {
+                ComposedHit::ActiveDisplay(p) => p,
+                ComposedHit::SwitchDisplay { relative_point, .. } => relative_point,
+            }
+        } else {
+            point
+        };
         self.mapper
-            .to_global_logical(self.config.display_id, point, self.config.coord_mode)
+            .to_global_logical(
+                self.config.display_id,
+                resolved_point,
+                self.config.coord_mode,
+            )
             .ok_or_else(|| {
                 PlatformError::InputInjection("no display in CoordinateMapper".to_owned())
             })
     }
 
+    fn collect_secondary_frames(&self, cap: &dyn ScreenCaptureProvider) -> Vec<CapturedRgbaFrame> {
+        if !self.config.multi_display_composition || self.mapper.display_count() <= 1 {
+            return Vec::new();
+        }
+        self.mapper
+            .displays()
+            .iter()
+            .filter(|d| d.id != self.config.display_id)
+            .filter_map(|d| cap.capture_display(d.id).ok())
+            .collect()
+    }
+
     fn capture_and_push_frame(&mut self, transport: &ClientTransport) -> Option<Bytes> {
-        let cap = self.capture.as_ref()?;
+        let cap = self.capture.as_ref().map(Arc::clone)?;
         let raw = cap.capture_display(self.config.display_id).ok()?;
-        let (payload, _) =
-            build_screen_frame_payload(&raw, &mut self.settlement, self.config.max_frame_width)
-                .ok()?;
+        let secondary = self.collect_secondary_frames(cap.as_ref());
+        let generation = self.frame_fence.current_generation();
+        let (payload, _, layout) = build_multi_display_frame_payload(
+            &raw,
+            &secondary,
+            &mut self.settlement,
+            self.config.max_frame_width,
+            generation,
+        )
+        .ok()?;
+        self.multi_display_layout = layout;
         let webp = payload.webp_bytes.clone();
         transport.push_screen_frame(payload);
         Some(webp)
@@ -801,14 +944,21 @@ impl ClientExecutor {
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     async fn send_inspect_result(&mut self, id: &str, transport: &ClientTransport) {
-        if let Some(cap) = &self.capture
+        if let Some(cap) = self.capture.as_ref().map(Arc::clone)
             && let Ok(raw) = cap.capture_display(self.config.display_id)
         {
+            let secondary = self.collect_secondary_frames(cap.as_ref());
+            let generation = self.frame_fence.current_generation();
             // Push a fresh full-screen frame alongside the 2x crop so the server never
             // reasons over a stale screenshot after `inspect`.
-            if let Ok((screen_payload, _)) =
-                build_screen_frame_payload(&raw, &mut self.settlement, self.config.max_frame_width)
-            {
+            if let Ok((screen_payload, _, layout)) = build_multi_display_frame_payload(
+                &raw,
+                &secondary,
+                &mut self.settlement,
+                self.config.max_frame_width,
+                generation,
+            ) {
+                self.multi_display_layout = layout;
                 transport.push_screen_frame(screen_payload);
             }
             let cx = self.last_cursor_logical.0.max(0.0) as u32;
@@ -866,10 +1016,22 @@ impl ClientExecutor {
             tokio::time::sleep(poll_dur).await;
         }
 
+        let cap_opt = self.capture.as_ref().map(Arc::clone);
         let latest_webp = latest_raw.and_then(|raw| {
-            let (payload, _) =
-                build_screen_frame_payload(&raw, &mut self.settlement, self.config.max_frame_width)
-                    .ok()?;
+            let secondary = cap_opt
+                .as_deref()
+                .map(|c| self.collect_secondary_frames(c))
+                .unwrap_or_default();
+            let generation = self.frame_fence.current_generation();
+            let (payload, _, layout) = build_multi_display_frame_payload(
+                &raw,
+                &secondary,
+                &mut self.settlement,
+                self.config.max_frame_width,
+                generation,
+            )
+            .ok()?;
+            self.multi_display_layout = layout;
             let webp = payload.webp_bytes.clone();
             transport.push_screen_frame(payload);
             Some(webp)
@@ -1025,9 +1187,7 @@ fn app_focus_title_hint(target: &str) -> &str {
 
 fn launch_os_target(target: &str, _is_uri: bool) -> Result<(), PlatformError> {
     let trimmed = target.trim();
-    if trimmed.is_empty()
-        || trimmed.contains(['&', '|', ';', '`', '\r', '\n', '"', '<', '>'])
-    {
+    if trimmed.is_empty() || trimmed.contains(['&', '|', ';', '`', '\r', '\n', '"', '<', '>']) {
         return Err(PlatformError::InputInjection(format!(
             "rejected unsafe launch target `{trimmed}`"
         )));

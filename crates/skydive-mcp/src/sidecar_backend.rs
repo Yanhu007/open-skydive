@@ -23,7 +23,7 @@ use crate::tools::{
     ComputerAnnotateArgs, ComputerInspectArgs, ComputerSteerArgs, ComputerTaskArgs,
 };
 
-/// Callback invoked whenever a throttled `<= 480x300 / <= 2 fps` PiP preview frame is ready.
+/// Callback invoked whenever a throttled `<= 480x300 / <= 2 fps` `PiP` preview frame is ready.
 pub type ActivityFrameSink = Arc<dyn Fn(Value) + Send + Sync>;
 
 /// Live MCP backend running an embedded `SessionActor` over zero-copy in-memory Sidecar transport.
@@ -467,7 +467,11 @@ fn serialize_overlay_command(task_id: &str, cmd: &skydive_proto::CommandBody) ->
             "x1": rect.x2, "y1": rect.y2,
             "color": color
         })),
-        CommandBody::Circle { center, radius, color } => Some(json!({
+        CommandBody::Circle {
+            center,
+            radius,
+            color,
+        } => Some(json!({
             "task_id": task_id, "kind": "circle",
             "x": center.x, "y": center.y, "radius": radius, "color": color
         })),
@@ -506,7 +510,9 @@ struct OverlayUdpForwarder {
 
 impl OverlayUdpForwarder {
     fn new() -> Self {
-        if std::env::var("SKYDIVE_NO_OVERLAY").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+        if std::env::var("SKYDIVE_NO_OVERLAY")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        {
             return Self {
                 socket: None,
                 target: String::new(),
@@ -517,12 +523,10 @@ impl OverlayUdpForwarder {
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "127.0.0.1:19425".to_owned());
         ensure_overlay_daemon_spawned(&target);
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0")
-            .ok()
-            .map(|s| {
-                let _ = s.set_nonblocking(true);
-                Arc::new(s)
-            });
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").ok().map(|s| {
+            let _ = s.set_nonblocking(true);
+            Arc::new(s)
+        });
         Self { socket, target }
     }
 
