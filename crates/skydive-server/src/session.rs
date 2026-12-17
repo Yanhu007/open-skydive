@@ -10,8 +10,8 @@ use skydive_copilot::{
 };
 use skydive_guardian::{ActionContext, GuardianEngine};
 use skydive_proto::{
-    ClientEvent, CommandBody, CommandUpdate, CommandUpdateOp, InspectScope, SafetyOutcome,
-    SafetyTier, ServerEvent, ServerMode, SessionCapabilities,
+    AxDiffTracker, ClientEvent, CommandBody, CommandUpdate, CommandUpdateOp, InspectScope,
+    SafetyOutcome, SafetyTier, ServerEvent, ServerMode, SessionCapabilities, format_ax_diff,
 };
 use skydive_transport::{ServerTransport, TransportError};
 use tokio::sync::mpsc;
@@ -59,6 +59,7 @@ pub struct SessionActor {
     prefix: Option<ConversationPrefix>,
     prev_keyframe_webp: Option<Bytes>,
     latest_action_ctx: ActionContext,
+    ax_diff_tracker: AxDiffTracker,
     pending_inspect_summary: Option<String>,
     batch_seq: u64,
     command_seq: u64,
@@ -85,6 +86,7 @@ impl SessionActor {
             prefix: None,
             prev_keyframe_webp: None,
             latest_action_ctx: ActionContext::default(),
+            ax_diff_tracker: AxDiffTracker::new(),
             pending_inspect_summary: None,
             batch_seq: 0,
             command_seq: 0,
@@ -220,17 +222,20 @@ impl SessionActor {
                 }
                 ClientEvent::ComputerInspectResult {
                     frontmost_app,
+                    window_bounds,
                     focused_element,
                     interactive_nodes,
                     ..
                 } => {
                     self.latest_action_ctx.target_app = Some(frontmost_app.clone());
                     self.latest_action_ctx.focused_element = focused_element;
-                    self.pending_inspect_summary = Some(format_inspect_summary(
+                    let diff = self.ax_diff_tracker.update(
                         &frontmost_app,
+                        window_bounds,
                         &interactive_nodes,
-                        self.consecutive_inspect_turns,
-                    ));
+                    );
+                    self.pending_inspect_summary =
+                        Some(format_ax_diff(&diff, self.consecutive_inspect_turns));
                     if self.awaiting_nack_inspect {
                         self.awaiting_nack_inspect = false;
                         if !self.paused && !self.goal_completed {
@@ -486,28 +491,4 @@ impl SessionActor {
             })
             .await
     }
-}
-
-fn format_inspect_summary(
-    frontmost_app: &str,
-    nodes: &[skydive_proto::InteractiveNode],
-    consecutive_inspects: u8,
-) -> String {
-    use std::fmt::Write as _;
-
-    let mut out = format!("app={frontmost_app}, nodes={}", nodes.len());
-    for node in nodes.iter().take(40) {
-        let name = node.name.replace('\n', " ");
-        let _ = write!(
-            out,
-            "\n- {} {:?} @({},{},{}x{})",
-            node.role, name, node.bounds.x, node.bounds.y, node.bounds.width, node.bounds.height
-        );
-    }
-    if consecutive_inspects >= 1 {
-        out.push_str(
-            "\n[Note: UIA snapshot already provided; rely on the screenshot and nodes above rather than repeating inspect.]",
-        );
-    }
-    out
 }

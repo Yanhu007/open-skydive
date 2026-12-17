@@ -168,10 +168,10 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
   - [x] Compose the active pointer display at full resolution alongside secondary displays rendered as a compact side thumbnail strip inside one WebP observation frame (clicking a thumbnail switches active `display_id`) (`crates/skydive-platform/src/capture.rs`).
   - [x] Add monotonic `frame_generation: u64` to `ScreenFramePayload` (`skydive-proto::frame` with backward-compatible `FrameFlags::HAS_FRAME_GENERATION`) and `CommandUpdate` (`skydive-proto::events`, echoed by `SessionActor`).
   - [x] Enforce local `DisplayFrameFence` inside `ClientExecutor` so commands carrying a stale `frame_generation` are rejected pre-injection with `ClientEvent::ComputerInputNack { reason: NackReason::StaleFrame }` (`crates/skydive-platform/src/coordinates.rs`, `executor.rs`).
-- [ ] **10.2 Proactive Electron/Chromium AX Activation, 9-Pass Compaction & Incremental Diffs (`AXEnablementAssertion`)**
-  - [ ] On macOS (`crates/skydive-platform/src/macos_accessibility.rs`), set `AXManualAccessibility` / `AXEnhancedUserInterface` on target Electron/Chromium apps (`VS Code`, `Chrome`, `Slack`, etc.) prior to `inspect` so lazy AX trees are exposed.
-  - [ ] Implement shared cross-platform AX/UIA compaction pipeline (associate labels/titles with controls, flatten redundant layout containers, prune invisible/zero-area subtrees, convert links to compact Markdown).
-  - [ ] Compute incremental AX/UIA diffs against the previous turn snapshot to cut prompt token overhead while keeping KV-cache stability.
+- [x] **10.2 Proactive Electron/Chromium AX Activation, 9-Pass Compaction & Incremental Diffs (`AXEnablementAssertion`)**
+  - [x] On macOS (`crates/skydive-platform/src/macos_accessibility.rs`), set `AXManualAccessibility` / `AXEnhancedUserInterface` on target Electron/Chromium apps (`VS Code`, `Chrome`, `Slack`, etc.) prior to `inspect` so lazy AX trees are exposed.
+  - [x] Implement shared cross-platform 9-pass AX/UIA compaction pipeline (`crates/skydive-proto/src/ax_compactor.rs`: prune invisible/offscreen, flatten redundant layout containers, normalize roles, associate labels with controls, compact links to Markdown, deduplicate, deterministic order).
+  - [x] Compute incremental AX/UIA diffs (`AxDiffTracker` wired into `SessionActor`) against the previous turn snapshot to cut prompt token overhead while keeping KV-cache stability.
 - [ ] **10.3 Real-Desktop OS Input Guards & Lightweight `ClickPacing`**
   - [ ] Add macOS system-level `IsSecureEventInputEnabled()` check (`SecureInputFocus`) alongside existing `AXSecureTextField` / UIA `IsPassword` / `ES_PASSWORD` checks.
   - [ ] Add macOS `PeriodSubstitutionGuard` (guard against double-space-to-period and smart-quote substitution during synthetic text entry) and verify Windows IME/auto-correction edge cases.

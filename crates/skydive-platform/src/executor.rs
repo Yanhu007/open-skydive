@@ -972,13 +972,15 @@ impl ClientExecutor {
             .as_ref()
             .and_then(|a11y| a11y.inspect_frontmost().ok())
             .unwrap_or_default();
+        let compacted_nodes =
+            skydive_proto::compact_accessibility_nodes(&snap.interactive_nodes, snap.window_bounds);
         let _ = transport
             .send_event(ClientEvent::ComputerInspectResult {
                 id: id.to_owned(),
                 frontmost_app: snap.frontmost_app,
                 window_bounds: snap.window_bounds,
                 focused_element: snap.focused_element,
-                interactive_nodes: snap.interactive_nodes,
+                interactive_nodes: compacted_nodes,
             })
             .await;
     }

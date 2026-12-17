@@ -1,11 +1,17 @@
 //! Zero-IO wire types: streaming single-line action DSL, `SkyLink v1` binary framing,
 //! control event schemas, and bidirectional Host RPC contracts.
 
+pub mod ax_compactor;
 pub mod dsl;
 pub mod events;
 pub mod frame;
 pub mod host_rpc;
 pub mod types;
+
+pub use ax_compactor::{
+    AxDiffTracker, AxTreeDiff, MAX_COMPACT_AX_NODES, compact_accessibility_nodes, format_ax_diff,
+    is_electron_or_chromium_app,
+};
 
 pub use dsl::{CommandBody, DslLineStream, DslParseError, format_dsl_line, parse_dsl_line};
 pub use events::{

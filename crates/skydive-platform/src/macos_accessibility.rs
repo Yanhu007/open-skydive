@@ -48,11 +48,17 @@ unsafe extern "C" {
         attribute: CFStringRef,
         value: *mut CFTypeRef,
     ) -> AXError;
+    fn AXUIElementSetAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        value: CFTypeRef,
+    ) -> AXError;
     fn AXValueGetValue(value: AXValueRef, the_type: u32, value_ptr: *mut c_void) -> bool;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
+    static kCFBooleanTrue: CFBooleanRef;
     fn CFRelease(cf: CFTypeRef);
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
@@ -303,6 +309,12 @@ impl AccessibilityProvider for MacOsAccessibilityProvider {
         };
         let frontmost_app = copy_ax_string(app.as_ptr(), c"AXTitle").unwrap_or_default();
 
+        // Proactive `AXEnablementAssertion`: activate lazy accessibility trees on Electron /
+        // Chromium processes (`AXManualAccessibility` + `AXEnhancedUserInterface`) before traversal.
+        if skydive_proto::is_electron_or_chromium_app(&frontmost_app) {
+            enable_lazy_accessibility(app.as_ptr());
+        }
+
         let focused_element = copy_ax_attr(sys.as_ptr(), c"AXFocusedUIElement")
             .map(|el| ax_element_to_node(el.as_ptr()));
 
@@ -351,6 +363,15 @@ impl AccessibilityProvider for MacOsAccessibilityProvider {
         let role = copy_ax_string(el.as_ptr(), c"AXRole").unwrap_or_default();
         let subrole = copy_ax_string(el.as_ptr(), c"AXSubrole");
         is_password_element(&role, subrole.as_deref())
+    }
+}
+
+fn enable_lazy_accessibility(app: AXUIElementRef) {
+    for attr in [c"AXManualAccessibility", c"AXEnhancedUserInterface"] {
+        if let Some(key) = cf_str(attr) {
+            // SAFETY: `app`, `key`, and CoreFoundation's `kCFBooleanTrue` are valid non-null refs.
+            let _ = unsafe { AXUIElementSetAttributeValue(app, key.as_ptr(), kCFBooleanTrue) };
+        }
     }
 }
 
