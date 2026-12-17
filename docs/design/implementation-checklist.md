@@ -199,11 +199,22 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
 - [x] **11.3 Host Engineering & Unified Remote Execution (`RemoteInputExecutor`)**
   - [x] Add dynamic Settings Schema discovery (`host.get_settings_schema` / `host.update_settings`, `HostSettingsStore`) and `host.update_if_idle` graceful atomic daemon upgrade gate (`IdleUpgradeGate`) (`crates/skydive-proto/src/host_rpc.rs`, `crates/skydive-mcp/src/host_rpc_bridge.rs`, `crates/skydive-mcp/src/main.rs`).
   - [x] Abstract local and remote desktop execution behind a unified `RemoteInputExecutor` implementing `InputInjector` with constant-time SHA-256 TLS certificate-fingerprint pairing (`crates/skydive-platform/src/remote_executor.rs`).
-- [ ] **11.4 Streaming Voice Input ("Act While You Speak") & Extended Capabilities**
+- [ ] **11.4 Privacy Redaction (`SecureFieldMask`), Zero-Model `InstantRouter`, Indexed AX (`#N`), `StreamGuard` & On-Demand Tier-2 Classifier**
+  - [ ] Implement `SecureFieldMask` pre-encode pixel redaction of password fields (`AXSecureTextField` / UIA `IsPassword` / `ES_PASSWORD`) with fail-closed frame hold when Accessibility is unavailable or web page focus cannot be verified, plus Private Mode single-app capture isolation masking exterior pixels (`crates/skydive-platform/src/capture.rs`).
+  - [ ] Implement `InstantRouter` (`< 25 ms` zero-model deterministic commands: `scroll`, `next/prev tab`, `zoom`, `open`, `press`, `click`, `again / a little more`, with `is_browser()` shortcut gating) routed through the existing `Guardian` gate (`crates/skydive-server/src/`).
+  - [ ] Extend DSL and `ClientExecutor` with indexed AX/UIA element commands (`click #N`, `text #N "..."`, `focus #N`) backed by Stage 10.2 compacted node handles and Stage 10.5 background-first dispatch.
+  - [ ] Add `StreamGuard` (`(attempt, offset)` deduplication + executed-prefix divergence halt) to prevent duplicate or half-merged actions across `ws:/responses` reconnects and HTTP/2 fallbacks.
+  - [ ] Implement live on-demand `Tier2SafetyClassifier` (triggered only on Tier-1 flagged actions; compact text context; defaults to the active provider's fast tier with `SKYDIVE_GUARDIAN_MODEL` override and fail-safe `ConfirmRequired` fallback on timeout/error).
+- [ ] **11.5 Multi-Provider Adapters (Global + CN Market), Dynamic Screen Throttling, Diagnostics & Offline Clock Benchmarks**
+  - [ ] Build zero-SDK `vendor:model` HTTP/SSE `TurnRunner` adapters alongside default `copilot:` — covering `openai:`, `openrouter:`, `anthropic:`, `gemini:`, `ollama:`, `lmstudio:`, `vllm:`, `openai-compatible:`, and China-market presets `qwen:` (DashScope), `zhipu:` (BigModel), `kimi:` (Moonshot), `minimax:`, and `deepseek:` (with `*_BASE_URL` overrides, `supports_vision` capability checks, automatic WebP -> JPEG transcode when `supports_webp == false`, and fast-loop non-thinking parameter presets).
+  - [ ] Add busy-screen animated-region throttling in `SettlementDetector` (suppressing redundant frames when changes stay inside persistent animated regions with unchanged AX/UIA tree) and Target-First virtual cursor preview during Tier-2 / `ClickPacing` evaluation.
+  - [ ] Add `skydive-cli doctor [--ping]`, secret-free `readiness.json`, Per-App Notes (`~/.open-skydive/app-notes.json`), first-class visual `Dry-run` mode, and a macOS local self-signed identity script (`make app-stable`) preserving TCC grants across rebuilds.
+  - [ ] Add `skydive-lab bench-speed` offline 6-clock deterministic latency regression suite (`endpoint`, `feedback`, `pointer`, `action`, `answer`, `done` + `frames_to_model` under quiet & busy-screen fixtures).
+- [ ] **11.6 Streaming Voice Input ("Act While You Speak") & Realtime Full-Duplex Extensions**
   - [ ] Add optional `partial: bool` to `ClientEvent::InputTextAppend`.
-  - [ ] Integrate low-latency local VAD + streaming STT (Whisper/Moonshine or pluggable cloud realtime STT) feeding incremental clauses into `SessionActor`.
+  - [ ] Integrate local privacy-first STT (`whisper.cpp` loopback-only blocking redirects/proxies + ONNX Runtime Parakeet/Canary/Whisper) and noise-escaping VAD feeding incremental clauses into `SessionActor`.
   - [ ] Bind `Cmd/Ctrl + D` instant voice/text toggle, `0x05 AudioOpusFrame`, and 48 kHz UI sound cues.
-  - [ ] Implement feature-gated `webrtc-compat` adapter, offscreen/parallel background sandboxes where OS compositors permit, and Guide Mode interactive walkthrough export.
+  - [ ] Add optional realtime multimodal full-duplex lane (variable FPS + dirty-region crops + barge-in interruption + `speech_end -> first_action` negative-latency metric), feature-gated `webrtc-compat`, offscreen/parallel background sandboxes, and Guide Mode walkthrough export.
 
 ### Stage 12 — CI/CD, Security Audit, Signed Installers & Ecosystem Distribution
 - [ ] **12.1 Cross-Platform GitHub Actions CI**

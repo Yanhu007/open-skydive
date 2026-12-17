@@ -199,3 +199,37 @@ To prevent Retina (`2x`) and Windows fractional scaling (`125%`, `150%`, `175%`,
    - **Unified `RemoteInputExecutor`**: Share the `InputInjector` / `ScreenCaptureProvider` abstraction across local execution and TLS-fingerprint-paired remote desktop targets (e.g., VMs, OSWorld/WAA sandboxes, or secondary machines).
 3. **Explicit Clean-Room Anti-Patterns Rejected**:
    - `open-skydive` deliberately does **not** adopt runtime private-SPI symbol hashing (`SoftLink` into `WindowServerSPI`/`AccessibilitySPI`), compile-time log-string hash obfuscation, or macOS 26-only API lock-in, keeping the codebase auditable, MIT clean-room, and maintainable across macOS and Windows.
+
+---
+
+## 6. Planned Next-Wave Enhancements (Stages 11.4 – 11.6)
+
+### 6.1 Pre-Encode Privacy Masking (`SecureFieldMask`) & Private Mode (Stage 11.4)
+- **Pixel-Level Password Redaction (Fail-Closed)**: Prior to WebP/JPEG encoding in `skydive-platform/src/capture.rs`, query OS AX/UIA (with short per-call timeout and cached TTL) for the focused element and visible password fields (`AXSecureTextField` / UIA `IsPassword` / `ES_PASSWORD`), blacking out their pixel rectangles before any image leaves the client. If Accessibility permissions are missing or a web page (`AXWebArea`) cannot be verified free of password fields, fail closed by holding the frame and displaying a clear overlay notice.
+- **Private Mode (Single-App Isolation)**: When scoped to a single `target_app`, mask out all pixels outside that application's window bounds and restrict AX/UIA inspection strictly to that process; never fall back silently to full-display capture.
+
+### 6.2 Zero-Model `InstantRouter`, Indexed AX Commands (`#N`) & `StreamGuard` (Stage 11.4)
+- **`InstantRouter` (`< 25 ms`, Zero-Token Fast Path)**: Match high-frequency unambiguous requests (`scroll up/down [N|page]`, `next/prev tab`, `zoom in/out`, `open <app|url>`, `press <chord>`, `click/double/right click`, `again / a little more`) directly into standard DSL lines inside `SessionActor` before invoking any LLM—passing every matched action through the exact same `Guardian` safety gate and execution mode. Browser-specific shortcuts (`find`, `back`, `forward`, `reload`, `new_tab`) are gated by `is_browser(frontmost_app)` so IDE/mail shortcuts are never misfired.
+- **Indexed Semantic Element Commands (`click #N`, `text #N "..."`, `focus #N`)**: Assign compact `#N` handles to compacted AX/UIA nodes from Stage 10.2 so models can target controls semantically via background-first OS dispatch (`InvokePattern` / `ValuePattern` / `AXPress`) without pixel drift or window-occlusion failures.
+- **`StreamGuard` Exactly-Once Reconnect & Divergence Protection**: Track `(attempt, offset)` and already-dispatched DSL lines across `ws:/responses` reconnects or HTTP/2 fallbacks; emit only new lines beyond the executed prefix, and immediately halt the turn (`diverged`) for fresh observation if a retried stream disagrees with already-executed commands.
+
+### 6.3 On-Demand Same-Provider `Tier2SafetyClassifier` & Multi-Provider Adapter Layer (Stages 11.4 – 11.5)
+- **On-Demand Fast `Tier2SafetyClassifier` (Stage 11.4)**: Keep `< 2 ms` Tier-1 deterministic rules as the zero-latency path for routine actions. Trigger the live Tier-2 fast model **only** when Tier-1 flags a medium/high-risk or ambiguous action, sending compact text context (DSL + window title + target control + surrounding text, no redundant full-screen image) for `200–400 ms` classification:
+  1. **Explicit override**: `SKYDIVE_GUARDIAN_MODEL=<provider:model>` (e.g., local `ollama:` or dedicated fast model).
+  2. **Default same-provider fast tier** (zero extra API keys required): `copilot:` -> `gpt-5.4-nano` (`effort: none`); `openai:` -> nano/mini tier; `anthropic:` -> Haiku tier; `gemini:` -> Flash-Lite/Flash tier; `qwen:` -> `qwen-flash`/`qwen-turbo`; `zhipu:` -> `glm-4-flash`; `kimi:`/`minimax:`/`deepseek:`/`ollama:` -> same-provider fast tier.
+  3. **Fail-safe fallback**: Any timeout (`> 1200 ms`), parse failure, or unavailable model defaults to `ConfirmRequired` (`GuardianCard`)—never silently allowing risky actions.
+- **Thin Multi-Provider Adapter Layer (`vendor:model`, Stage 11.5)**: Extend `TurnRunner` with zero-SDK HTTP/SSE adapters while preserving GitHub Copilot `ws:/responses` as the default primary path:
+  - **Global providers**: `copilot:` (default), `openai:`, `openrouter:`, `anthropic:`, `gemini:`, `ollama:`, `lmstudio:`, `vllm:`, `openai-compatible:`.
+  - **China-market OpenAI-compatible presets** (built-in Base URLs with `*_BASE_URL` override for CN/global/enterprise endpoints):
+    - `qwen:` (`https://dashscope.aliyuncs.com/compatible-mode/v1`, `DASHSCOPE_API_KEY`) — multimodal vision + GUI grounding; supports `enable_thinking: false` for fast-loop TTFT.
+    - `zhipu:` (`https://open.bigmodel.cn/api/paas/v4`, `ZHIPU_API_KEY`) — GLM-V vision planner + `glm-4-flash` Tier-2 classifier.
+    - `kimi:` (`https://api.moonshot.cn/v1`, `MOONSHOT_API_KEY`) — multimodal vision planner.
+    - `minimax:` (`https://api.minimax.chat/v1`, `MINIMAX_API_KEY`) — multimodal vision planner (CN/global URL override).
+    - `deepseek:` (`https://api.deepseek.com/v1`, `DEEPSEEK_API_KEY`) — capability-checked (`supports_vision` flag; surfaces clear diagnostic for text-only models and supports AX-text mode / Tier-2 text safety).
+  - **Automatic capability negotiation**: Per-provider capability table handles `supports_webp` (automatic WebP -> JPEG transcode for gateways that reject `image/webp`) and provider-specific non-thinking / low-effort parameters.
+
+### 6.4 Dynamic Screen Throttling, Diagnostics & Offline Clock Benchmarks (Stage 11.5)
+- **Busy-Screen Dirty-Region Throttling**: Extend `SettlementDetector` to track persistently animating dirty regions (e.g., playing video, tickers, ad banners) and suppress redundant frame uploads when changes remain confined to known animated regions while the AX/UIA tree is unchanged.
+- **Target-First Visual Preview**: Fly the virtual cursor and render a preview halo while Tier-2 safety checks or `ClickPacing` evaluate, cutting perceived time-to-pointer feedback by ~300–400 ms.
+- **Diagnostics, Per-App Notes & Visual `Dry-run`**: Add `skydive-cli doctor [--ping]` + secret-free `readiness.json` for external agent self-diagnosis, per-app custom instructions (`~/.open-skydive/app-notes.json`, scoped strictly to the active app and never bypassing safety), first-class visual `Dry-run` mode (full planning + virtual cursor preview without OS input injection), and a local macOS self-signed identity script (`make app-stable`) to preserve TCC grants across dev rebuilds.
+- **Offline Deterministic Clock Benchmark (`skydive-lab bench-speed`)**: Measure 6 deterministic clocks (`endpoint`, `feedback`, `pointer`, `action`, `answer`, `done`) plus `frames_to_model` against an offline simulated `FixtureApp` (including busy-screen banner noise) for zero-flakiness latency regression gating.
