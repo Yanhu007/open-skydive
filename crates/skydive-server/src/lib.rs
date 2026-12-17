@@ -1,16 +1,20 @@
 //! Axum + Tokio orchestrator running as an embedded local sidecar or standalone remote server.
 
+pub mod instant_router;
 pub mod memory_vfs;
 pub mod session;
 pub mod turn_runner;
 pub mod ws;
 
+pub use instant_router::{InstantRouter, REPEAT_SCROLL_WINDOW, is_browser};
 pub use memory_vfs::{
     AttachmentChunkAssembler, DEFAULT_ATTACHMENT_CHUNK_BYTES, EncryptedMemoryVfs, HistoryPage,
     MEMORY_VFS_SCHEMA_VERSION, MemoryVfsError, PendingMutation, VfsSearchHit, normalize_vfs_path,
 };
 pub use session::{SessionActor, SessionConfig};
-pub use turn_runner::{CopilotTurnRunner, ScriptedTurnRunner, TurnFuture, TurnRunner};
+pub use turn_runner::{
+    CopilotTurnRunner, MultiProviderTurnRunner, ScriptedTurnRunner, TurnFuture, TurnRunner,
+};
 pub use ws::{AppState, build_router};
 
 #[cfg(test)]
@@ -302,6 +306,62 @@ mod tests {
         assert!(matches!(
             client.recv_event().await,
             Some(ServerEvent::TelemetryFrame { .. })
+        ));
+
+        client.send_event(ClientEvent::SessionStop).await.unwrap();
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn session_actor_executes_instant_router_without_calling_turn_runner() {
+        #[derive(Debug)]
+        struct PanicTurnRunner;
+        impl TurnRunner for PanicTurnRunner {
+            fn stream_turn<'a>(
+                &'a self,
+                _prefix: &'a skydive_copilot::ConversationPrefix,
+                _tail: &'a skydive_copilot::TemporalVisionBundle,
+                _tx: tokio::sync::mpsc::Sender<skydive_copilot::StreamedTurnItem>,
+            ) -> TurnFuture<'a> {
+                panic!("TurnRunner must not be invoked when InstantRouter handles a command");
+            }
+        }
+
+        let (mut client, server) = in_memory_pair(16);
+        let cfg = SessionConfig::sidecar("sess-instant").with_instant_router(true);
+        let actor = SessionActor::new(cfg, server, Arc::new(PanicTurnRunner));
+        let handle = tokio::spawn(actor.run());
+
+        let _ = client.recv_event().await; // SessionCreated
+        client
+            .send_event(ClientEvent::InputTextAppend {
+                client_event_id: "inst-1".to_owned(),
+                submission_id: "inst-1".to_owned(),
+                text: "please scroll down".to_owned(),
+                mode: ExecutionMode::Act,
+                steer: false,
+            })
+            .await
+            .unwrap();
+        let _ = client.recv_event().await; // InputAccepted
+
+        assert!(matches!(
+            client.recv_event().await,
+            Some(ServerEvent::ComputerCommands { ref updates, .. })
+                if matches!(updates[0].command, Some(CommandBody::Scroll { dy: -3, dx: 0 }))
+        ));
+        assert!(matches!(
+            client.recv_event().await,
+            Some(ServerEvent::ComputerCommands { ref updates, .. })
+                if matches!(updates[0].command, Some(CommandBody::Done { .. }))
+        ));
+        assert!(matches!(
+            client.recv_event().await,
+            Some(ServerEvent::TelemetryFrame {
+                ttft_ms: 0,
+                input_tokens: 0,
+                ..
+            })
         ));
 
         client.send_event(ClientEvent::SessionStop).await.unwrap();

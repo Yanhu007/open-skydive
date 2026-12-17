@@ -131,6 +131,19 @@ pub fn sanitize_command_for_log(cmd: &CommandBody, focused_is_password: bool) ->
                 format_dsl_line(cmd)
             }
         }
+        CommandBody::TextElement {
+            element_id,
+            content,
+        } => {
+            if focused_is_password || contains_secret_pattern(content) {
+                format!(
+                    "text #{element_id} \"[REDACTED:{} chars]\"",
+                    content.chars().count()
+                )
+            } else {
+                format_dsl_line(cmd)
+            }
+        }
         _ => redact_secrets(&format_dsl_line(cmd)),
     }
 }

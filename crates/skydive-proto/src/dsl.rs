@@ -28,6 +28,13 @@ pub enum CommandBody {
         /// Optional click target; if `None`, clicks at current cursor location.
         point: Option<Point>,
     },
+    /// Click a compacted AX/UIA interactive element by 1-based `#id` (`click #3`).
+    ClickElement {
+        /// Mouse button (or double-click).
+        button: MouseButton,
+        /// 1-based element handle from the latest compacted AX/UIA snapshot.
+        element_id: u32,
+    },
     /// Press-drag-release gesture between two points.
     Drag {
         /// Start point.
@@ -46,6 +53,18 @@ pub enum CommandBody {
     Text {
         /// Text payload to inject.
         content: String,
+    },
+    /// Semantic text entry into compacted AX/UIA element `#id` (`text #4 "hello"`).
+    TextElement {
+        /// 1-based element handle from the latest compacted AX/UIA snapshot.
+        element_id: u32,
+        /// Text payload to inject.
+        content: String,
+    },
+    /// Focus a compacted AX/UIA element by 1-based `#id` (`focus #4`).
+    FocusElement {
+        /// 1-based element handle from the latest compacted AX/UIA snapshot.
+        element_id: u32,
     },
     /// Single key tap (e.g. `Return`, `Tab`, `Escape`).
     Press {
@@ -224,6 +243,9 @@ pub fn parse_dsl_line(raw_line: &str) -> Result<Option<CommandBody>, DslParseErr
         "focus_app" => CommandBody::FocusApp {
             title: parse_string_arg("focus_app", rest)?,
         },
+        "focus" => CommandBody::FocusElement {
+            element_id: parse_element_ref("focus", rest)?,
+        },
         "open_uri" => CommandBody::OpenUri {
             uri: parse_string_arg("open_uri", rest)?,
         },
@@ -257,16 +279,15 @@ pub fn format_dsl_line(cmd: &CommandBody) -> String {
     match cmd {
         CommandBody::Move { point } => format!("move {}", format_point(*point)),
         CommandBody::Click { button, point } => {
-            let btn = match button {
-                MouseButton::Left => "left",
-                MouseButton::Right => "right",
-                MouseButton::Middle => "middle",
-                MouseButton::Double => "double",
-            };
+            let btn = format_button(*button);
             match point {
                 Some(p) => format!("click {btn} {}", format_point(*p)),
                 None => format!("click {btn}"),
             }
+        }
+        CommandBody::ClickElement { button, element_id } => {
+            let btn = format_button(*button);
+            format!("click {btn} #{element_id}")
         }
         CommandBody::Drag { from, to } => {
             format!("drag {} {}", format_point(*from), format_point(*to))
@@ -279,6 +300,11 @@ pub fn format_dsl_line(cmd: &CommandBody) -> String {
             }
         }
         CommandBody::Text { content } => format!("text {}", quote_json_string(content)),
+        CommandBody::TextElement {
+            element_id,
+            content,
+        } => format!("text #{element_id} {}", quote_json_string(content)),
+        CommandBody::FocusElement { element_id } => format!("focus #{element_id}"),
         CommandBody::Press { key } => format!("press {key}"),
         CommandBody::Hotkey { keys } => format!("hotkey {}", keys.join("+")),
         CommandBody::Hold { target } => format!("hold {target}"),
@@ -479,6 +505,38 @@ fn parse_move(rest: &str) -> Result<CommandBody, DslParseError> {
     })
 }
 
+fn format_button(button: MouseButton) -> &'static str {
+    match button {
+        MouseButton::Left => "left",
+        MouseButton::Right => "right",
+        MouseButton::Middle => "middle",
+        MouseButton::Double => "double",
+    }
+}
+
+fn parse_element_ref(command: &'static str, token: &str) -> Result<u32, DslParseError> {
+    let trimmed = token.trim();
+    let Some(digits) = trimmed.strip_prefix('#') else {
+        return Err(DslParseError::InvalidArguments {
+            command,
+            detail: format!("expected element handle `#<id>`, got `{trimmed}`"),
+        });
+    };
+    let id: u32 = digits
+        .parse()
+        .map_err(|_| DslParseError::InvalidArguments {
+            command,
+            detail: format!("invalid element handle `{trimmed}`"),
+        })?;
+    if id == 0 {
+        return Err(DslParseError::InvalidArguments {
+            command,
+            detail: "element handle `#id` is 1-based (`#1`, `#2`, ...)".to_owned(),
+        });
+    }
+    Ok(id)
+}
+
 fn parse_click(rest: &str) -> Result<CommandBody, DslParseError> {
     let tokens: Vec<&str> = rest.split_whitespace().collect();
     match tokens.as_slice() {
@@ -492,6 +550,11 @@ fn parse_click(rest: &str) -> Result<CommandBody, DslParseError> {
                     button,
                     point: None,
                 })
+            } else if first.starts_with('#') {
+                Ok(CommandBody::ClickElement {
+                    button: MouseButton::Left,
+                    element_id: parse_element_ref("click", first)?,
+                })
             } else {
                 Ok(CommandBody::Click {
                     button: MouseButton::Left,
@@ -499,19 +562,26 @@ fn parse_click(rest: &str) -> Result<CommandBody, DslParseError> {
                 })
             }
         }
-        [btn, pt] => {
+        [btn, target] => {
             let button = parse_button(btn).ok_or_else(|| DslParseError::InvalidArguments {
                 command: "click",
                 detail: format!("unknown mouse button `{btn}`"),
             })?;
-            Ok(CommandBody::Click {
-                button,
-                point: Some(parse_point(pt)?),
-            })
+            if target.starts_with('#') {
+                Ok(CommandBody::ClickElement {
+                    button,
+                    element_id: parse_element_ref("click", target)?,
+                })
+            } else {
+                Ok(CommandBody::Click {
+                    button,
+                    point: Some(parse_point(target)?),
+                })
+            }
         }
         _ => Err(DslParseError::InvalidArguments {
             command: "click",
-            detail: "expected `[left|right|middle|double] [<x>,<y>]`".to_owned(),
+            detail: "expected `[left|right|middle|double] [<x>,<y>|#<id>]`".to_owned(),
         }),
     }
 }
@@ -571,26 +641,44 @@ fn parse_text(rest: &str) -> Result<CommandBody, DslParseError> {
             detail: "expected a string payload".to_owned(),
         });
     }
-    let content = if rest.starts_with('"') {
+    if rest.starts_with('#')
+        && let Some((elem_tok, text_rest)) = rest.split_once(char::is_whitespace)
+    {
+        let element_id = parse_element_ref("text", elem_tok)?;
+        let content = parse_text_payload(text_rest.trim())?;
+        return Ok(CommandBody::TextElement {
+            element_id,
+            content,
+        });
+    }
+    let content = parse_text_payload(rest)?;
+    Ok(CommandBody::Text { content })
+}
+
+fn parse_text_payload(rest: &str) -> Result<String, DslParseError> {
+    if rest.is_empty() {
+        return Err(DslParseError::InvalidArguments {
+            command: "text",
+            detail: "expected a string payload".to_owned(),
+        });
+    }
+    if rest.starts_with('"') {
         match parse_leading_json_string(rest) {
-            Ok((parsed, trailing)) if trailing.trim().is_empty() => parsed,
+            Ok((parsed, trailing)) if trailing.trim().is_empty() => Ok(parsed),
             _ if rest.len() >= 2 && rest.ends_with('"') => {
                 // Graceful fallback when model mixes Windows single-backslash paths (`C:\Windows\...`)
                 // with escaped or unescaped inner quotes: unescape `\"` without breaking `\W`/`\T`.
-                rest[1..rest.len() - 1].replace("\\\"", "\"")
+                Ok(rest[1..rest.len() - 1].replace("\\\"", "\""))
             }
-            Err(err) => return Err(err),
-            Ok((_, trailing)) => {
-                return Err(DslParseError::InvalidArguments {
-                    command: "text",
-                    detail: format!("unexpected trailing text after quoted string: `{trailing}`"),
-                });
-            }
+            Err(err) => Err(err),
+            Ok((_, trailing)) => Err(DslParseError::InvalidArguments {
+                command: "text",
+                detail: format!("unexpected trailing text after quoted string: `{trailing}`"),
+            }),
         }
     } else {
-        rest.to_owned()
-    };
-    Ok(CommandBody::Text { content })
+        Ok(rest.to_owned())
+    }
 }
 
 fn strip_angle_brackets(token: &str) -> &str {
@@ -1267,6 +1355,50 @@ mod tests {
                     r##"Created C:\Windows\TEMP\skydive-waa-eval\RELEASE.md with heading "# Release Notes""##
                         .to_owned()
             }
+        );
+
+        assert_eq!(
+            parse_dsl_line("click #3").unwrap().unwrap(),
+            CommandBody::ClickElement {
+                button: MouseButton::Left,
+                element_id: 3,
+            }
+        );
+        assert_eq!(
+            parse_dsl_line("click double #7").unwrap().unwrap(),
+            CommandBody::ClickElement {
+                button: MouseButton::Double,
+                element_id: 7,
+            }
+        );
+        assert_eq!(
+            parse_dsl_line("text #4 \"hello world\"").unwrap().unwrap(),
+            CommandBody::TextElement {
+                element_id: 4,
+                content: "hello world".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_dsl_line("focus #2").unwrap().unwrap(),
+            CommandBody::FocusElement { element_id: 2 }
+        );
+        assert_eq!(
+            format_dsl_line(&CommandBody::ClickElement {
+                button: MouseButton::Left,
+                element_id: 3,
+            }),
+            "click left #3"
+        );
+        assert_eq!(
+            format_dsl_line(&CommandBody::TextElement {
+                element_id: 4,
+                content: "hi".to_owned(),
+            }),
+            "text #4 \"hi\""
+        );
+        assert_eq!(
+            format_dsl_line(&CommandBody::FocusElement { element_id: 2 }),
+            "focus #2"
         );
     }
 

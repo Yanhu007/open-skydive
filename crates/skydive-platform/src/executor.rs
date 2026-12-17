@@ -63,6 +63,7 @@ pub struct ExecutorOutcome {
 
 /// Runtime tuning parameters for [`ClientExecutor`].
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ExecutorConfig {
     /// Active display ID for coordinate mapping and screen capture.
     pub display_id: u16,
@@ -90,6 +91,12 @@ pub struct ExecutorConfig {
     /// When `true`, attempts background-first semantic OS dispatch (`UIA InvokePattern`/`ValuePattern`
     /// on Windows; `AXPress`/`AXValue` on macOS) before falling back to pointer/keyboard injection.
     pub background_first_dispatch: bool,
+    /// When `true`, blacks out password-field pixels before WebP/JPEG encoding (`SecureFieldMask`)
+    /// and fails closed when OS Secure Input is active without maskable bounds.
+    pub secure_field_mask: bool,
+    /// When `true` and `expected_app` is set, restricts capture pixels and AX inspection strictly
+    /// to `expected_app`'s window (Private Mode; never falls back to full-screen capture).
+    pub private_mode: bool,
 }
 
 impl Default for ExecutorConfig {
@@ -107,6 +114,8 @@ impl Default for ExecutorConfig {
             click_pacing_enabled: true,
             click_pacing_ms: crate::input_guards::DEFAULT_CLICK_PACING_MS,
             background_first_dispatch: false,
+            secure_field_mask: true,
+            private_mode: false,
         }
     }
 }
@@ -133,6 +142,7 @@ pub struct ClientExecutor {
     last_cursor_logical: (f32, f32),
     last_capture_ms: u32,
     last_encode_ms: u32,
+    last_compacted_nodes: Vec<skydive_proto::InteractiveNode>,
     trace_logger: Option<Arc<SessionTraceLogger>>,
     last_opened_uri: Option<String>,
     command_observer: Option<CommandObserver>,
@@ -174,6 +184,7 @@ impl ClientExecutor {
             last_cursor_logical: (0.0, 0.0),
             last_capture_ms: 0,
             last_encode_ms: 0,
+            last_compacted_nodes: Vec::new(),
             trace_logger: None,
             last_opened_uri: None,
             command_observer: None,
@@ -403,9 +414,34 @@ impl ClientExecutor {
                         let frontmost_app = self.observe_frontmost_app();
                         let focused_pw = self.is_focused_password();
                         let dsl_line = sanitize_command_for_log(&cmd, focused_pw);
-                        let res = self
-                            .execute_single_command(&upd.id, &cmd, transport, &mut overlay_commands)
-                            .await;
+                        let res = if mode == ExecutionMode::DryRun {
+                            match &cmd {
+                                CommandBody::Inspect => {
+                                    self.send_inspect_result(&upd.id, transport).await;
+                                    Ok(None)
+                                }
+                                CommandBody::Label { .. }
+                                | CommandBody::Box { .. }
+                                | CommandBody::Circle { .. }
+                                | CommandBody::Line { .. }
+                                | CommandBody::Arrow { .. }
+                                | CommandBody::Platter { .. }
+                                | CommandBody::Ink { .. }
+                                | CommandBody::Clear => {
+                                    overlay_commands.push(cmd.clone());
+                                    Ok(None)
+                                }
+                                _ => Ok(None),
+                            }
+                        } else {
+                            self.execute_single_command(
+                                &upd.id,
+                                &cmd,
+                                transport,
+                                &mut overlay_commands,
+                            )
+                            .await
+                        };
                         let exec_ms =
                             u32::try_from(exec_start.elapsed().as_millis()).unwrap_or(u32::MAX);
                         total_steps += 1;
@@ -803,6 +839,61 @@ impl ClientExecutor {
                 self.injector.click(*button, final_logical)?;
                 Ok(snapped_out)
             }
+            CommandBody::ClickElement { button, element_id } => {
+                let node = self.resolve_indexed_element(*element_id)?;
+                let cx = (node.bounds.x as f32) + (node.bounds.width as f32) * 0.5;
+                let cy = (node.bounds.y as f32) + (node.bounds.height as f32) * 0.5;
+                self.last_cursor_logical = (cx, cy);
+                if *button == skydive_proto::MouseButton::Left
+                    && let Some(a11y) = &self.accessibility
+                    && a11y.try_background_invoke(cx, cy).unwrap_or(false)
+                {
+                    return Ok(self
+                        .mapper
+                        .from_global_logical(self.config.display_id, cx, cy));
+                }
+                self.injector.click(*button, Some((cx, cy)))?;
+                Ok(self
+                    .mapper
+                    .from_global_logical(self.config.display_id, cx, cy))
+            }
+            CommandBody::FocusElement { element_id } => {
+                let node = self.resolve_indexed_element(*element_id)?;
+                let cx = (node.bounds.x as f32) + (node.bounds.width as f32) * 0.5;
+                let cy = (node.bounds.y as f32) + (node.bounds.height as f32) * 0.5;
+                self.last_cursor_logical = (cx, cy);
+                self.injector
+                    .click(skydive_proto::MouseButton::Left, Some((cx, cy)))?;
+                Ok(self
+                    .mapper
+                    .from_global_logical(self.config.display_id, cx, cy))
+            }
+            CommandBody::TextElement {
+                element_id,
+                content,
+            } => {
+                let node = self.resolve_indexed_element(*element_id)?;
+                if node.is_password || self.is_secure_input_active() {
+                    return Err(PlatformError::InputInjection(
+                        "blocked text injection: indexed target or OS secure input is a password field"
+                            .to_owned(),
+                    ));
+                }
+                let cx = (node.bounds.x as f32) + (node.bounds.width as f32) * 0.5;
+                let cy = (node.bounds.y as f32) + (node.bounds.height as f32) * 0.5;
+                self.last_cursor_logical = (cx, cy);
+                self.injector
+                    .click(skydive_proto::MouseButton::Left, Some((cx, cy)))?;
+                if let Some(a11y) = &self.accessibility
+                    && a11y.try_background_set_value(content)?
+                {
+                    return Ok(None);
+                }
+                let _period_guard =
+                    crate::input_guards::PeriodSubstitutionGuard::enter_for_text(content);
+                self.injector.inject_unicode_text(content)?;
+                Ok(None)
+            }
             CommandBody::Drag { from, to } => {
                 let (fx, fy) = self.map_point(*from)?;
                 let (tx, ty) = self.map_point(*to)?;
@@ -1046,10 +1137,44 @@ impl ClientExecutor {
             .collect()
     }
 
+    fn sanitize_captured_frame(&self, frame: &mut CapturedRgbaFrame) -> bool {
+        let policy = crate::secure_mask::PrivacyMaskPolicy {
+            secure_field_mask: self.config.secure_field_mask,
+            fail_closed_on_a11y_error: false,
+            private_target_app: if self.config.private_mode {
+                self.config.expected_app.clone()
+            } else {
+                None
+            },
+        };
+        match crate::secure_mask::evaluate_frame_privacy(&policy, self.accessibility.as_deref()) {
+            crate::secure_mask::FramePrivacyVerdict::Allow {
+                mask_rects,
+                private_keep_rect,
+            } => {
+                let disp = self.mapper.display(frame.display_id).copied();
+                crate::secure_mask::apply_privacy_masks_rgba(
+                    frame,
+                    disp,
+                    &mask_rects,
+                    private_keep_rect,
+                );
+                true
+            }
+            crate::secure_mask::FramePrivacyVerdict::Hold(reason) => {
+                tracing::warn!(reason = ?reason, "holding captured frame under SecureFieldMask / Private Mode");
+                false
+            }
+        }
+    }
+
     fn capture_and_push_frame(&mut self, transport: &ClientTransport) -> Option<Bytes> {
         let cap = self.capture.as_ref().map(Arc::clone)?;
         let cap_start = Instant::now();
-        let raw = cap.capture_display(self.config.display_id).ok()?;
+        let mut raw = cap.capture_display(self.config.display_id).ok()?;
+        if !self.sanitize_captured_frame(&mut raw) {
+            return None;
+        }
         let secondary = self.collect_secondary_frames(cap.as_ref());
         self.last_capture_ms = u32::try_from(cap_start.elapsed().as_millis()).unwrap_or(u32::MAX);
         let generation = self.frame_fence.current_generation();
@@ -1072,7 +1197,8 @@ impl ClientExecutor {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     async fn send_inspect_result(&mut self, id: &str, transport: &ClientTransport) {
         if let Some(cap) = self.capture.as_ref().map(Arc::clone)
-            && let Ok(raw) = cap.capture_display(self.config.display_id)
+            && let Ok(mut raw) = cap.capture_display(self.config.display_id)
+            && self.sanitize_captured_frame(&mut raw)
         {
             let secondary = self.collect_secondary_frames(cap.as_ref());
             let generation = self.frame_fence.current_generation();
@@ -1101,6 +1227,7 @@ impl ClientExecutor {
             .unwrap_or_default();
         let compacted_nodes =
             skydive_proto::compact_accessibility_nodes(&snap.interactive_nodes, snap.window_bounds);
+        self.last_compacted_nodes.clone_from(&compacted_nodes);
         let _ = transport
             .send_event(ClientEvent::ComputerInspectResult {
                 id: id.to_owned(),
@@ -1146,7 +1273,10 @@ impl ClientExecutor {
         }
 
         let cap_opt = self.capture.as_ref().map(Arc::clone);
-        let latest_webp = latest_raw.and_then(|raw| {
+        let latest_webp = latest_raw.and_then(|mut raw| {
+            if !self.sanitize_captured_frame(&mut raw) {
+                return None;
+            }
             let secondary = cap_opt
                 .as_deref()
                 .map(|c| self.collect_secondary_frames(c))
@@ -1246,6 +1376,31 @@ impl ClientExecutor {
                 visible.join(", ")
             )
         }
+    }
+
+    fn resolve_indexed_element(
+        &mut self,
+        element_id: u32,
+    ) -> Result<skydive_proto::InteractiveNode, PlatformError> {
+        if self.last_compacted_nodes.is_empty()
+            && let Some(a11y) = &self.accessibility
+            && let Ok(snap) = a11y.inspect_frontmost()
+        {
+            self.last_compacted_nodes = skydive_proto::compact_accessibility_nodes(
+                &snap.interactive_nodes,
+                snap.window_bounds,
+            );
+        }
+        let idx = usize::try_from(element_id.saturating_sub(1)).unwrap_or(usize::MAX);
+        self.last_compacted_nodes
+            .get(idx)
+            .cloned()
+            .ok_or_else(|| {
+                PlatformError::InputInjection(format!(
+                    "element handle #{element_id} out of range (have {} compacted AX/UIA nodes); run `inspect` first",
+                    self.last_compacted_nodes.len()
+                ))
+            })
     }
 
     fn is_focused_password(&self) -> bool {

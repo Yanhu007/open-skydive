@@ -6,8 +6,8 @@ use std::pin::Pin;
 use std::sync::Mutex;
 
 use skydive_copilot::{
-    ConversationPrefix, CopilotClientError, CopilotResponsesClient, ResponseUsage,
-    StreamedTurnItem, TemporalVisionBundle,
+    ConversationPrefix, CopilotClientError, CopilotResponsesClient, MultiProviderClient,
+    ResponseUsage, StreamedTurnItem, TemporalVisionBundle,
 };
 use skydive_proto::CommandBody;
 use tokio::sync::mpsc;
@@ -40,6 +40,31 @@ impl CopilotTurnRunner {
 }
 
 impl TurnRunner for CopilotTurnRunner {
+    fn stream_turn<'a>(
+        &'a self,
+        prefix: &'a ConversationPrefix,
+        tail: &'a TemporalVisionBundle,
+        tx: mpsc::Sender<StreamedTurnItem>,
+    ) -> TurnFuture<'a> {
+        Box::pin(async move { self.client.stream_turn(prefix, tail, tx).await })
+    }
+}
+
+/// Live multi-provider (`openai:`, `anthropic:`, `gemini:`, `qwen:`, `zhipu:`, `kimi:`,
+/// `minimax:`, `deepseek:`, `ollama:`, etc.) streaming turn runner.
+#[derive(Debug, Clone)]
+pub struct MultiProviderTurnRunner {
+    client: MultiProviderClient,
+}
+
+impl MultiProviderTurnRunner {
+    /// Wraps a [`MultiProviderClient`].
+    pub const fn new(client: MultiProviderClient) -> Self {
+        Self { client }
+    }
+}
+
+impl TurnRunner for MultiProviderTurnRunner {
     fn stream_turn<'a>(
         &'a self,
         prefix: &'a ConversationPrefix,

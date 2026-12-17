@@ -37,6 +37,8 @@ pub struct FrameDiffReport {
     pub dirty_grid_256bit: [u8; 32],
     /// Number of tiles that changed (`0..=256`).
     pub dirty_tiles: u16,
+    /// Number of dirty tiles outside persistently animated regions (video/ticker/ad banners).
+    pub novel_dirty_tiles: u16,
     /// Fraction of tiles that changed (`0.0..=1.0`).
     pub dirty_ratio: f32,
     /// `true` if `dirty_ratio >= config.major_transition_ratio` (e.g. unexpected modal/window switch).
@@ -45,11 +47,21 @@ pub struct FrameDiffReport {
     pub settled: bool,
 }
 
-/// Computes `16x16` tile hashes over RGBA frames and detects visual settlement.
+impl FrameDiffReport {
+    /// Returns `true` when every changed tile falls inside a persistently animated region and
+    /// `ax_unchanged` is `true`, allowing busy-screen frame upload suppression.
+    pub const fn should_suppress_busy_upload(&self, ax_unchanged: bool) -> bool {
+        ax_unchanged && self.dirty_tiles > 0 && self.novel_dirty_tiles == 0
+    }
+}
+
+/// Computes `16x16` tile hashes over RGBA frames, detects visual settlement, and tracks
+/// persistently animated regions for busy-screen frame throttling.
 #[derive(Debug, Clone)]
 pub struct SettlementDetector {
     config: SettlementConfig,
     prev_hashes: Option<[u64; TOTAL_TILES]>,
+    tile_change_streak: [u8; TOTAL_TILES],
     consecutive_stable: u8,
 }
 
@@ -65,6 +77,7 @@ impl SettlementDetector {
         Self {
             config,
             prev_hashes: None,
+            tile_change_streak: [0u8; TOTAL_TILES],
             consecutive_stable: 0,
         }
     }
@@ -80,10 +93,13 @@ impl SettlementDetector {
         let hashes = compute_tile_hashes_rgba(width, height, rgba);
         let Some(prev) = self.prev_hashes else {
             self.prev_hashes = Some(hashes);
+            self.tile_change_streak = [0u8; TOTAL_TILES];
             self.consecutive_stable = 0;
+            let all = u16::try_from(TOTAL_TILES).unwrap_or(256);
             return FrameDiffReport {
                 dirty_grid_256bit: [0xFF; 32],
-                dirty_tiles: u16::try_from(TOTAL_TILES).unwrap_or(256),
+                dirty_tiles: all,
+                novel_dirty_tiles: all,
                 dirty_ratio: 1.0,
                 is_major_transition: true,
                 settled: false,
@@ -92,16 +108,25 @@ impl SettlementDetector {
 
         let mut dirty_grid = [0u8; 32];
         let mut dirty_tiles: u16 = 0;
+        let mut novel_dirty_tiles: u16 = 0;
         for (idx, (&curr, &old)) in hashes.iter().zip(prev.iter()).enumerate() {
-            if curr != old {
+            if curr == old {
+                self.tile_change_streak[idx] = 0;
+            } else {
                 dirty_grid[idx / 8] |= 1 << (idx % 8);
                 dirty_tiles += 1;
+                let prev_streak = self.tile_change_streak[idx];
+                self.tile_change_streak[idx] = prev_streak.saturating_add(1);
+                // Tiles changing on 3+ consecutive frames belong to persistent animations (video/ticker).
+                if prev_streak < 2 {
+                    novel_dirty_tiles += 1;
+                }
             }
         }
         self.prev_hashes = Some(hashes);
 
         let dirty_ratio = f32::from(dirty_tiles) / TOTAL_TILES as f32;
-        if dirty_tiles <= self.config.max_ignored_dirty_tiles {
+        if novel_dirty_tiles <= self.config.max_ignored_dirty_tiles {
             self.consecutive_stable = self.consecutive_stable.saturating_add(1);
         } else {
             self.consecutive_stable = 0;
@@ -110,6 +135,7 @@ impl SettlementDetector {
         FrameDiffReport {
             dirty_grid_256bit: dirty_grid,
             dirty_tiles,
+            novel_dirty_tiles,
             dirty_ratio,
             is_major_transition: dirty_ratio >= self.config.major_transition_ratio,
             settled: self.consecutive_stable >= self.config.stable_frames_required,

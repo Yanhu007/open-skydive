@@ -2,6 +2,7 @@
 //! `16x16` perceptual settlement detection, multi-DPI coordinate mapping,
 //! and accessibility inspection.
 
+pub mod app_notes;
 pub mod capture;
 pub mod capture_ring;
 pub mod coordinates;
@@ -21,6 +22,7 @@ pub mod magic_tag;
 pub mod permissions_guide;
 pub mod recorder;
 pub mod remote_executor;
+pub mod secure_mask;
 pub mod settlement;
 pub mod trace_log;
 pub mod traits;
@@ -37,6 +39,7 @@ pub mod windows_dxgi;
 #[cfg(target_os = "windows")]
 pub mod windows_hook;
 
+pub use app_notes::{AppNotesStore, MAX_APP_NOTE_APPS, MAX_NOTES_PER_APP, ReadinessReport};
 pub use capture::{
     CapturedRgbaFrame, ComposedHit, MultiDisplayLayout, ThumbnailRegion, build_cursor_crop_payload,
     build_focused_screen_frame_payload, build_multi_display_frame_payload,
@@ -72,6 +75,10 @@ pub use remote_executor::{
     ChannelRemoteTransport, RemoteActionTransport, RemoteControlAction, RemoteInputExecutor,
     RemotePairingTicket, RemotePairingVerifier, compute_cert_sha256_fingerprint,
     dispatch_remote_action,
+};
+pub use secure_mask::{
+    FrameHoldReason, FramePrivacyVerdict, PrivacyMaskPolicy, apply_privacy_masks_rgba,
+    evaluate_frame_privacy, evaluate_snapshot_privacy,
 };
 pub use settlement::{
     FrameDiffReport, SettlementConfig, SettlementDetector, TILE_GRID_DIM, TOTAL_TILES,

@@ -7,7 +7,11 @@ pub mod tier2;
 
 pub use approval::{GuardianEngine, PendingApproval};
 pub use policy::{ActionContext, GuardianDecision, Tier1Policy};
-pub use tier2::{HeuristicTier2Classifier, Tier2Future, Tier2SafetyClassifier};
+pub use tier2::{
+    DEFAULT_TIER2_TIMEOUT_MS, HeuristicTier2Classifier, Tier2Future, Tier2ModelSelection,
+    Tier2SafetyClassifier, build_tier2_safety_prompt, evaluate_tier2_with_timeout,
+    fail_safe_confirm, parse_tier2_verdict, resolve_tier2_model,
+};
 
 #[cfg(test)]
 mod tests {
@@ -179,5 +183,33 @@ mod tests {
         assert_eq!(decision.outcome, SafetyOutcome::Allowed);
         assert_eq!(decision.rule_id, "pacing.medium_risk_click");
         assert!(decision.click_pacing_ms.is_some_and(|ms| ms >= 500));
+    }
+
+    #[test]
+    fn tier2_model_selection_follows_primary_provider_and_fails_safe_on_bad_output() {
+        let copilot = resolve_tier2_model("copilot:gpt-6.1-terra", None);
+        assert_eq!(copilot.provider, "copilot");
+        assert_eq!(copilot.model, "gpt-5.4-nano");
+
+        let qwen = resolve_tier2_model("qwen:qwen-vl-max", None);
+        assert_eq!(qwen.provider, "qwen");
+        assert_eq!(qwen.model, "qwen-flash");
+
+        let zhipu = resolve_tier2_model("zhipu:glm-4v-plus", None);
+        assert_eq!(zhipu.provider, "zhipu");
+        assert_eq!(zhipu.model, "glm-4-flash");
+
+        let overridden = resolve_tier2_model("copilot:gpt-6.1-terra", Some("ollama:qwen3-4b"));
+        assert_eq!(overridden.provider, "ollama");
+        assert_eq!(overridden.model, "qwen3-4b");
+
+        let ok_verdict =
+            parse_tier2_verdict(r#"{"outcome":"blocked","reason":"prompt injection"}"#);
+        assert_eq!(ok_verdict.outcome, SafetyOutcome::Blocked);
+
+        // Malformed output MUST fail safe to ConfirmRequired, never Allowed.
+        let bad_verdict = parse_tier2_verdict("not valid json");
+        assert_eq!(bad_verdict.outcome, SafetyOutcome::ConfirmRequired);
+        assert_eq!(bad_verdict.rule_id, "tier2.fail_safe_confirm");
     }
 }

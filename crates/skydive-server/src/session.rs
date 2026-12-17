@@ -16,6 +16,7 @@ use skydive_proto::{
 use skydive_transport::{ServerTransport, TransportError};
 use tokio::sync::mpsc;
 
+use crate::instant_router::InstantRouter;
 use crate::turn_runner::TurnRunner;
 
 /// Configuration for a [`SessionActor`].
@@ -29,11 +30,15 @@ pub struct SessionConfig {
     pub model: String,
     /// Advertised session capabilities.
     pub capabilities: SessionCapabilities,
+    /// Enables the zero-model `< 25 ms` [`InstantRouter`] fast path before invoking `TurnRunner`.
+    pub enable_instant_router: bool,
 }
 
 impl SessionConfig {
     /// Creates a default local Sidecar configuration for `gpt-6.1-terra`.
     pub fn sidecar(session_id: impl Into<String>) -> Self {
+        let enable_instant_router = std::env::var("SKYDIVE_INSTANT_ROUTER")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         Self {
             session_id: session_id.into(),
             server_mode: ServerMode::Sidecar,
@@ -45,7 +50,15 @@ impl SessionConfig {
                 supports_shm_frames: true,
                 ..SessionCapabilities::default()
             },
+            enable_instant_router,
         }
+    }
+
+    /// Enables or disables the pre-LLM [`InstantRouter`] fast path on this session.
+    #[must_use]
+    pub const fn with_instant_router(mut self, enabled: bool) -> Self {
+        self.enable_instant_router = enabled;
+        self
     }
 }
 
@@ -56,6 +69,7 @@ pub struct SessionActor {
     transport: ServerTransport,
     runner: Arc<dyn TurnRunner>,
     guardian: GuardianEngine,
+    instant_router: InstantRouter,
     prefix: Option<ConversationPrefix>,
     prev_keyframe_webp: Option<Bytes>,
     latest_action_ctx: ActionContext,
@@ -83,6 +97,7 @@ impl SessionActor {
             transport,
             runner,
             guardian: GuardianEngine::new(),
+            instant_router: InstantRouter::for_current_os(),
             prefix: None,
             prev_keyframe_webp: None,
             latest_action_ctx: ActionContext::default(),
@@ -159,7 +174,19 @@ impl SessionActor {
                     }
 
                     if !self.paused {
-                        self.execute_streaming_turn().await?;
+                        if self.config.enable_instant_router
+                            && !steer
+                            && mode == skydive_proto::ExecutionMode::Act
+                            && let Some(instant_cmds) = self.instant_router.try_route(
+                                &text,
+                                self.latest_action_ctx.target_app.as_deref(),
+                                Instant::now(),
+                            )
+                        {
+                            self.execute_instant_batch(instant_cmds).await?;
+                        } else {
+                            self.execute_streaming_turn().await?;
+                        }
                     }
                 }
                 ClientEvent::ComputerCommandResults {
@@ -294,6 +321,76 @@ impl SessionActor {
         Ok(())
     }
 
+    async fn execute_instant_batch(
+        &mut self,
+        commands: Vec<CommandBody>,
+    ) -> Result<(), TransportError> {
+        let frame = self.transport.try_take_screen_frame();
+        let capture_ntp_ms = frame.as_ref().map_or(0, |f| f.capture_ntp_ms);
+        let frame_generation = frame.as_ref().map_or(0, |f| f.frame_generation);
+        self.batch_seq += 1;
+        self.frame_seq += 1;
+
+        for cmd in commands {
+            let (decision, maybe_check_id) = self
+                .guardian
+                .evaluate_and_register(&cmd, &self.latest_action_ctx);
+            match decision.outcome {
+                SafetyOutcome::Allowed => {
+                    self.emit_ready_command(cmd, capture_ntp_ms, frame_generation)
+                        .await?;
+                }
+                SafetyOutcome::Blocked => {
+                    self.transport
+                        .send_event(ServerEvent::ComputerSafetyFinished {
+                            check_id: format!("blk-{}", self.command_seq),
+                            tier: SafetyTier::Tier1,
+                            outcome: SafetyOutcome::Blocked,
+                            explanation: decision.explanation,
+                        })
+                        .await?;
+                    break;
+                }
+                SafetyOutcome::ConfirmRequired => {
+                    let check_id =
+                        maybe_check_id.unwrap_or_else(|| format!("chk-{}", self.batch_seq));
+                    self.transport
+                        .send_event(ServerEvent::ComputerSafetyStarted {
+                            check_id: check_id.clone(),
+                            tier: SafetyTier::Tier1,
+                            target_point: self.latest_action_ctx.target_point,
+                        })
+                        .await?;
+                    self.transport
+                        .send_event(ServerEvent::ComputerSafetyFinished {
+                            check_id,
+                            tier: SafetyTier::Tier1,
+                            outcome: SafetyOutcome::ConfirmRequired,
+                            explanation: decision.explanation,
+                        })
+                        .await?;
+                    break;
+                }
+                SafetyOutcome::Cancelled => break,
+            }
+        }
+
+        self.transport
+            .send_event(ServerEvent::TelemetryFrame {
+                frame_id: self.frame_seq,
+                capture_to_first_action_ms: 0,
+                ttft_ms: 0,
+                cached_input_tokens: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+                stage_timings: Some(skydive_proto::StageTimings {
+                    capture_ntp_ms,
+                    ..skydive_proto::StageTimings::default()
+                }),
+            })
+            .await
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn execute_streaming_turn(&mut self) -> Result<(), TransportError> {
         let Some(prefix) = self.prefix.clone() else {
@@ -365,8 +462,11 @@ impl SessionActor {
                     if matches!(
                         cmd,
                         CommandBody::Click { .. }
+                            | CommandBody::ClickElement { .. }
                             | CommandBody::Drag { .. }
                             | CommandBody::Text { .. }
+                            | CommandBody::TextElement { .. }
+                            | CommandBody::FocusElement { .. }
                             | CommandBody::Press { .. }
                             | CommandBody::Hotkey { .. }
                             | CommandBody::OpenApp { .. }
