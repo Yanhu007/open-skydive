@@ -1,10 +1,16 @@
 //! Axum + Tokio orchestrator running as an embedded local sidecar or standalone remote server.
 
+pub mod duplex;
 pub mod instant_router;
 pub mod memory_vfs;
 pub mod session;
 pub mod turn_runner;
 pub mod ws;
+
+pub use duplex::{
+    BackgroundSandboxPool, DirtyCropRegion, FullDuplexConfig, FullDuplexController,
+    SandboxTaskOutcome, SandboxTaskSpec, WalkthroughExporter, WalkthroughStep,
+};
 
 pub use instant_router::{InstantRouter, REPEAT_SCROLL_WINDOW, is_browser};
 pub use memory_vfs::{
@@ -79,6 +85,7 @@ mod tests {
                 text: "Format Q4 table".to_owned(),
                 mode: ExecutionMode::Act,
                 steer: false,
+                partial: false,
             })
             .await
             .unwrap();
@@ -142,6 +149,7 @@ mod tests {
                 text: "Place legend at bottom".to_owned(),
                 mode: ExecutionMode::Act,
                 steer: true,
+                partial: false,
             })
             .await
             .unwrap();
@@ -208,6 +216,7 @@ mod tests {
                 text: "Verify Calculator".to_owned(),
                 mode: ExecutionMode::Act,
                 steer: false,
+                partial: false,
             })
             .await
             .unwrap();
@@ -293,6 +302,7 @@ mod tests {
                 text: "Type hello".to_owned(),
                 mode: ExecutionMode::Act,
                 steer: false,
+                partial: false,
             })
             .await
             .unwrap();
@@ -340,6 +350,7 @@ mod tests {
                 text: "please scroll down".to_owned(),
                 mode: ExecutionMode::Act,
                 steer: false,
+                partial: false,
             })
             .await
             .unwrap();
@@ -362,6 +373,65 @@ mod tests {
                 input_tokens: 0,
                 ..
             })
+        ));
+
+        client.send_event(ClientEvent::SessionStop).await.unwrap();
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn session_actor_handles_partial_voice_clauses_and_barge_in_preemption() {
+        let runner = Arc::new(ScriptedTurnRunner::new(vec![
+            vec![CommandBody::Move {
+                point: Point::new(200.0, 200.0),
+            }],
+            vec![CommandBody::Click {
+                button: MouseButton::Left,
+                point: Some(Point::new(200.0, 200.0)),
+            }],
+        ]));
+        let (mut client, server) = in_memory_pair(16);
+        let actor = SessionActor::new(SessionConfig::sidecar("sess-voice"), server, runner);
+        let handle = tokio::spawn(actor.run());
+
+        let _ = client.recv_event().await; // SessionCreated
+        // Mid-utterance partial voice clause starts acting before user finishes speaking.
+        client
+            .send_event(ClientEvent::InputTextAppend {
+                client_event_id: "v1".to_owned(),
+                submission_id: "v1".to_owned(),
+                text: "move to the search bar".to_owned(),
+                mode: ExecutionMode::Act,
+                steer: false,
+                partial: true,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_event().await,
+            Some(ServerEvent::InputAccepted { .. })
+        ));
+        assert!(matches!(
+            client.recv_event().await,
+            Some(ServerEvent::ComputerCommands { .. })
+        ));
+        assert!(matches!(
+            client.recv_event().await,
+            Some(ServerEvent::TelemetryFrame { .. })
+        ));
+
+        // Full-duplex barge-in immediately cancels any pending batch.
+        client
+            .send_event(ClientEvent::VoiceBargeIn {
+                speech_start_ntp_ms: 4_200,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_event().await,
+            Some(ServerEvent::ComputerCommands { ref updates, .. })
+                if updates[0].op == CommandUpdateOp::Cancelled
+                    && updates[0].input_video_capture_ntp_ms == 4_200
         ));
 
         client.send_event(ClientEvent::SessionStop).await.unwrap();

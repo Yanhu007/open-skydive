@@ -78,6 +78,11 @@ pub enum DesktopUiEvent {
         /// Verification URL.
         verification_uri: String,
     },
+    /// Toggles streaming voice listening mode (`Cmd/Ctrl + D` or HUD mic button).
+    VoiceModeToggled {
+        /// `true` when voice capture/VAD is actively listening.
+        listening: bool,
+    },
 }
 
 /// Cloneable command handle for sending HUD / Guardian / yield commands without blocking event polling.
@@ -121,6 +126,7 @@ impl DesktopCommandHandle {
                 text,
                 mode,
                 steer,
+                partial: false,
             })
             .await
             .map_err(|_| TransportError::Closed)
@@ -241,6 +247,7 @@ impl DesktopSessionController {
                 text,
                 mode,
                 steer,
+                partial: false,
             })
             .await
     }

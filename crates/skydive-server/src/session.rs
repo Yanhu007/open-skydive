@@ -134,6 +134,7 @@ impl SessionActor {
                     text,
                     mode,
                     steer,
+                    partial,
                 } => {
                     self.submission_seq += 1;
                     let sub_id = if submission_id.is_empty() {
@@ -148,9 +149,11 @@ impl SessionActor {
                         })
                         .await?;
 
-                    if steer && let Some(prefix) = &mut self.prefix {
+                    if (steer || partial)
+                        && let Some(prefix) = &mut self.prefix
+                    {
                         prefix.append_steer(&text);
-                        if self.batch_seq > 0 {
+                        if steer && self.batch_seq > 0 {
                             self.transport
                                 .send_event(ServerEvent::ComputerCommands {
                                     batch_seq: self.batch_seq,
@@ -187,6 +190,26 @@ impl SessionActor {
                         } else {
                             self.execute_streaming_turn().await?;
                         }
+                    }
+                }
+                ClientEvent::VoiceBargeIn {
+                    speech_start_ntp_ms,
+                } => {
+                    // Full-duplex human voice barge-in: immediately cancel any pending batch.
+                    self.goal_completed = false;
+                    if self.batch_seq > 0 {
+                        self.transport
+                            .send_event(ServerEvent::ComputerCommands {
+                                batch_seq: self.batch_seq,
+                                updates: vec![CommandUpdate {
+                                    op: CommandUpdateOp::Cancelled,
+                                    id: format!("cmd-{}", self.command_seq),
+                                    input_video_capture_ntp_ms: speech_start_ntp_ms,
+                                    frame_generation: 0,
+                                    command: None,
+                                }],
+                            })
+                            .await?;
                     }
                 }
                 ClientEvent::ComputerCommandResults {

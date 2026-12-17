@@ -150,6 +150,7 @@ impl SidecarMcpBackend {
                     text,
                     mode,
                     steer,
+                    partial: false,
                 })
                 .await
             {

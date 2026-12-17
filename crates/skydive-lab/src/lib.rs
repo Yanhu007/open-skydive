@@ -231,6 +231,7 @@ pub async fn run_local_sidecar_ttfa_benchmark() -> Duration {
             text: "Move to center".to_owned(),
             mode: ExecutionMode::Act,
             steer: false,
+            partial: false,
         })
         .await
         .expect("send goal");

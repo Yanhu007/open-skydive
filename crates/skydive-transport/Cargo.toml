@@ -6,6 +6,10 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+webrtc-compat = []
+
 [dependencies]
 bytes.workspace = true
 futures-util.workspace = true

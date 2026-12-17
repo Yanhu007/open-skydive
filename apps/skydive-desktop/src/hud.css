@@ -272,6 +272,13 @@ body {
   color: #fecaca;
 }
 
+.icon-btn-voice-active {
+  color: #38bdf8;
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(56, 189, 248, 0.16);
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.3);
+}
+
 .auth-banner {
   margin-top: 8px;
   display: flex;

@@ -6,6 +6,8 @@ pub mod error;
 pub mod latest_slot;
 pub mod shm;
 pub mod stream_mux;
+#[cfg(feature = "webrtc-compat")]
+pub mod webrtc_compat;
 pub mod ws_client;
 
 pub use channel::{
@@ -15,6 +17,8 @@ pub use error::TransportError;
 pub use latest_slot::LatestFrameSlot;
 pub use shm::OsSharedFrameRing;
 pub use stream_mux::StreamMux;
+#[cfg(feature = "webrtc-compat")]
+pub use webrtc_compat::{WebRtcCompatAdapter, WebRtcCompatConfig, WebRtcPacket};
 pub use ws_client::connect_remote_skylink;
 
 #[cfg(test)]
@@ -47,6 +51,7 @@ mod tests {
                 text: "steer".to_owned(),
                 mode: ExecutionMode::Act,
                 steer: true,
+                partial: false,
             })
             .await
             .unwrap();
