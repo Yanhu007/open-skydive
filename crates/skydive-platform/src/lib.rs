@@ -21,6 +21,7 @@ pub mod magic_tag;
 pub mod permissions_guide;
 pub mod recorder;
 pub mod remote_executor;
+pub mod secure_mask;
 pub mod settlement;
 pub mod trace_log;
 pub mod traits;
@@ -72,6 +73,10 @@ pub use remote_executor::{
     ChannelRemoteTransport, RemoteActionTransport, RemoteControlAction, RemoteInputExecutor,
     RemotePairingTicket, RemotePairingVerifier, compute_cert_sha256_fingerprint,
     dispatch_remote_action,
+};
+pub use secure_mask::{
+    FrameHoldReason, FramePrivacyVerdict, PrivacyMaskPolicy, apply_privacy_masks_rgba,
+    evaluate_frame_privacy, evaluate_snapshot_privacy,
 };
 pub use settlement::{
     FrameDiffReport, SettlementConfig, SettlementDetector, TILE_GRID_DIM, TOTAL_TILES,

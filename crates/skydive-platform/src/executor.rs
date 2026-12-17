@@ -63,6 +63,7 @@ pub struct ExecutorOutcome {
 
 /// Runtime tuning parameters for [`ClientExecutor`].
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ExecutorConfig {
     /// Active display ID for coordinate mapping and screen capture.
     pub display_id: u16,
@@ -90,6 +91,12 @@ pub struct ExecutorConfig {
     /// When `true`, attempts background-first semantic OS dispatch (`UIA InvokePattern`/`ValuePattern`
     /// on Windows; `AXPress`/`AXValue` on macOS) before falling back to pointer/keyboard injection.
     pub background_first_dispatch: bool,
+    /// When `true`, blacks out password-field pixels before WebP/JPEG encoding (`SecureFieldMask`)
+    /// and fails closed when OS Secure Input is active without maskable bounds.
+    pub secure_field_mask: bool,
+    /// When `true` and `expected_app` is set, restricts capture pixels and AX inspection strictly
+    /// to `expected_app`'s window (Private Mode; never falls back to full-screen capture).
+    pub private_mode: bool,
 }
 
 impl Default for ExecutorConfig {
@@ -107,6 +114,8 @@ impl Default for ExecutorConfig {
             click_pacing_enabled: true,
             click_pacing_ms: crate::input_guards::DEFAULT_CLICK_PACING_MS,
             background_first_dispatch: false,
+            secure_field_mask: true,
+            private_mode: false,
         }
     }
 }
@@ -1046,10 +1055,44 @@ impl ClientExecutor {
             .collect()
     }
 
+    fn sanitize_captured_frame(&self, frame: &mut CapturedRgbaFrame) -> bool {
+        let policy = crate::secure_mask::PrivacyMaskPolicy {
+            secure_field_mask: self.config.secure_field_mask,
+            fail_closed_on_a11y_error: false,
+            private_target_app: if self.config.private_mode {
+                self.config.expected_app.clone()
+            } else {
+                None
+            },
+        };
+        match crate::secure_mask::evaluate_frame_privacy(&policy, self.accessibility.as_deref()) {
+            crate::secure_mask::FramePrivacyVerdict::Allow {
+                mask_rects,
+                private_keep_rect,
+            } => {
+                let disp = self.mapper.display(frame.display_id).copied();
+                crate::secure_mask::apply_privacy_masks_rgba(
+                    frame,
+                    disp,
+                    &mask_rects,
+                    private_keep_rect,
+                );
+                true
+            }
+            crate::secure_mask::FramePrivacyVerdict::Hold(reason) => {
+                tracing::warn!(reason = ?reason, "holding captured frame under SecureFieldMask / Private Mode");
+                false
+            }
+        }
+    }
+
     fn capture_and_push_frame(&mut self, transport: &ClientTransport) -> Option<Bytes> {
         let cap = self.capture.as_ref().map(Arc::clone)?;
         let cap_start = Instant::now();
-        let raw = cap.capture_display(self.config.display_id).ok()?;
+        let mut raw = cap.capture_display(self.config.display_id).ok()?;
+        if !self.sanitize_captured_frame(&mut raw) {
+            return None;
+        }
         let secondary = self.collect_secondary_frames(cap.as_ref());
         self.last_capture_ms = u32::try_from(cap_start.elapsed().as_millis()).unwrap_or(u32::MAX);
         let generation = self.frame_fence.current_generation();
@@ -1072,7 +1115,8 @@ impl ClientExecutor {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     async fn send_inspect_result(&mut self, id: &str, transport: &ClientTransport) {
         if let Some(cap) = self.capture.as_ref().map(Arc::clone)
-            && let Ok(raw) = cap.capture_display(self.config.display_id)
+            && let Ok(mut raw) = cap.capture_display(self.config.display_id)
+            && self.sanitize_captured_frame(&mut raw)
         {
             let secondary = self.collect_secondary_frames(cap.as_ref());
             let generation = self.frame_fence.current_generation();
@@ -1146,7 +1190,10 @@ impl ClientExecutor {
         }
 
         let cap_opt = self.capture.as_ref().map(Arc::clone);
-        let latest_webp = latest_raw.and_then(|raw| {
+        let latest_webp = latest_raw.and_then(|mut raw| {
+            if !self.sanitize_captured_frame(&mut raw) {
+                return None;
+            }
             let secondary = cap_opt
                 .as_deref()
                 .map(|c| self.collect_secondary_frames(c))
