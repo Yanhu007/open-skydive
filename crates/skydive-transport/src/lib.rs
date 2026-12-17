@@ -4,6 +4,7 @@
 pub mod channel;
 pub mod error;
 pub mod latest_slot;
+pub mod shm;
 pub mod stream_mux;
 pub mod ws_client;
 
@@ -12,6 +13,7 @@ pub use channel::{
 };
 pub use error::TransportError;
 pub use latest_slot::LatestFrameSlot;
+pub use shm::OsSharedFrameRing;
 pub use stream_mux::StreamMux;
 pub use ws_client::connect_remote_skylink;
 

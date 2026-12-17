@@ -85,6 +85,7 @@ unsafe extern "C" {
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     fn CGEventPost(tap: u32, event: CGEventRef);
+    fn CGEventPostToPid(pid: i32, event: CGEventRef);
     fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
 }
@@ -284,6 +285,47 @@ pub fn apply_click_through_overlay_window(ns_window_ptr: isize) -> Result<(), Pl
         send_void(obj, sel_registerName(c"orderFrontRegardless".as_ptr()));
     }
     exclude_ns_window_from_capture(ns_window_ptr)
+}
+
+/// Posts a synthetic `CGEvent` tagged with `tag` directly to `pid` (`CGEventPostToPid`)
+/// for background-first targeted app delivery without stealing focus.
+pub fn post_key_tap_to_pid(
+    pid: i32,
+    virtual_key: u16,
+    tag: SyntheticEventTag,
+) -> Result<(), PlatformError> {
+    if pid <= 0 {
+        return Err(PlatformError::InputInjection(
+            "invalid target pid".to_owned(),
+        ));
+    }
+    let src = create_event_source();
+    // SAFETY: Standard CoreGraphics key event creation + tagged `CGEventPostToPid`.
+    unsafe {
+        let down = CGEventCreateKeyboardEvent(src, virtual_key, true);
+        let up = CGEventCreateKeyboardEvent(src, virtual_key, false);
+        release_source(src);
+        if down.is_null() || up.is_null() {
+            if !down.is_null() {
+                CFRelease(down.cast_const());
+            }
+            if !up.is_null() {
+                CFRelease(up.cast_const());
+            }
+            return Err(PlatformError::InputInjection(
+                "CGEventCreateKeyboardEvent returned null".to_owned(),
+            ));
+        }
+        #[allow(clippy::cast_possible_wrap)]
+        let tag_i64 = tag.raw() as i64;
+        CGEventSetIntegerValueField(down, K_CG_EVENT_SOURCE_USER_DATA, tag_i64);
+        CGEventSetIntegerValueField(up, K_CG_EVENT_SOURCE_USER_DATA, tag_i64);
+        CGEventPostToPid(pid, down);
+        CGEventPostToPid(pid, up);
+        CFRelease(down.cast_const());
+        CFRelease(up.cast_const());
+    }
+    Ok(())
 }
 
 /// Splits a UTF-8 string into UTF-16 chunks (<= 20 code units each) suitable for

@@ -10,12 +10,14 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, TreeScope_Descendants,
-    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
-    UIA_EditControlTypeId, UIA_HyperlinkControlTypeId, UIA_ListItemControlTypeId,
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
+    IUIAutomationValuePattern, TreeScope_Descendants, UIA_ButtonControlTypeId,
+    UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_EditControlTypeId,
+    UIA_HyperlinkControlTypeId, UIA_InvokePatternId, UIA_ListItemControlTypeId,
     UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_TabItemControlTypeId,
-    UIA_TextControlTypeId, UIA_TreeItemControlTypeId,
+    UIA_TextControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
 };
+use windows::core::BSTR;
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -116,6 +118,58 @@ impl AccessibilityProvider for Win32AccessibilityProvider {
         // SAFETY: Read-only Win32 query.
         let fg = unsafe { GetForegroundWindow() };
         !fg.is_null() && hwnd_to_node(fg).is_some_and(|n| n.is_password)
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn try_background_invoke(&self, x: f32, y: f32) -> Result<bool, PlatformError> {
+        let Some(uia) = create_uia() else {
+            return Ok(false);
+        };
+        let pt = WinPoint {
+            x: x.round() as i32,
+            y: y.round() as i32,
+        };
+        // SAFETY: Read-only UIA hit-test followed by standard `InvokePattern::Invoke`.
+        let Ok(el) = (unsafe { uia.ElementFromPoint(pt) }) else {
+            return Ok(false);
+        };
+        let Ok(invoke) =
+            (unsafe { el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) })
+        else {
+            return Ok(false);
+        };
+        match unsafe { invoke.Invoke() } {
+            Ok(()) => Ok(true),
+            Err(_) => Ok(false),
+        }
+    }
+
+    fn try_background_set_value(&self, text: &str) -> Result<bool, PlatformError> {
+        let Some(uia) = create_uia() else {
+            return Ok(false);
+        };
+        // SAFETY: Queries focused element and guards against password or read-only controls.
+        let Ok(el) = (unsafe { uia.GetFocusedElement() }) else {
+            return Ok(false);
+        };
+        if unsafe { el.CurrentIsPassword() }.is_ok_and(windows::core::BOOL::as_bool) {
+            return Err(PlatformError::InputInjection(
+                "blocked UIA ValuePattern write on password control".to_owned(),
+            ));
+        }
+        let Ok(val_pat) =
+            (unsafe { el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) })
+        else {
+            return Ok(false);
+        };
+        if unsafe { val_pat.CurrentIsReadOnly() }.is_ok_and(windows::core::BOOL::as_bool) {
+            return Ok(false);
+        }
+        let bstr = BSTR::from(text);
+        match unsafe { val_pat.SetValue(&bstr) } {
+            Ok(()) => Ok(true),
+            Err(_) => Ok(false),
+        }
     }
 }
 

@@ -98,6 +98,22 @@ pub trait AccessibilityProvider: Send + Sync {
     fn is_secure_input_active(&self) -> bool {
         crate::input_guards::is_os_secure_input_enabled() || self.is_focused_password()
     }
+
+    /// Background-first semantic click dispatch (`IUIAutomationInvokePattern::Invoke` on Windows;
+    /// `AXPress` on macOS) that activates a control without warping the user's physical pointer.
+    ///
+    /// Returns `Ok(true)` when invoked semantically, or `Ok(false)` to fall back to OS pointer injection.
+    fn try_background_invoke(&self, _x: f32, _y: f32) -> Result<bool, PlatformError> {
+        Ok(false)
+    }
+
+    /// Background-first semantic text entry (`IUIAutomationValuePattern::SetValue` on Windows;
+    /// `AXValue` write on macOS) for editable non-password controls.
+    ///
+    /// Returns `Ok(true)` when written semantically, or `Ok(false)` to fall back to OS keyboard injection.
+    fn try_background_set_value(&self, _text: &str) -> Result<bool, PlatformError> {
+        Ok(false)
+    }
 }
 
 /// Abstraction over live multi-monitor display topology discovery.

@@ -321,6 +321,86 @@ impl ScreenCaptureProvider for DxgiD3d11Capture {
     }
 }
 
+/// Captures a single visible Win32 window via DWM-composited `PrintWindow(PW_RENDERFULLCONTENT)`
+/// as an optional per-window fallback honoring `WDA_EXCLUDEFROMCAPTURE`.
+#[allow(clippy::cast_sign_loss)]
+pub fn capture_window_rgba(hwnd_raw: isize) -> Result<CapturedRgbaFrame, PlatformError> {
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject,
+    };
+    use windows_sys::Win32::Storage::Xps::PrintWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+    if hwnd_raw == 0 {
+        return Err(PlatformError::Capture("null HWND".to_owned()));
+    }
+    let hwnd = hwnd_raw as HWND;
+    let mut rect = RECT::default();
+    // SAFETY: Valid Win32 HWND query.
+    if unsafe { GetWindowRect(hwnd, &raw mut rect) } == 0 {
+        return Err(PlatformError::Capture("GetWindowRect failed".to_owned()));
+    }
+    let w = (rect.right - rect.left).max(1) as u32;
+    let h = (rect.bottom - rect.top).max(1) as u32;
+    // SAFETY: Standard Win32 offscreen DIB creation + `PrintWindow(PW_RENDERFULLCONTENT)`.
+    unsafe {
+        let hdc_screen = GetDC(std::ptr::null_mut());
+        let hdc_mem = CreateCompatibleDC(hdc_screen);
+        let hbm = CreateCompatibleBitmap(
+            hdc_screen,
+            i32::try_from(w).unwrap_or(1),
+            i32::try_from(h).unwrap_or(1),
+        );
+        let old = SelectObject(hdc_mem, hbm);
+        let ok = PrintWindow(hwnd, hdc_mem, PW_RENDERFULLCONTENT);
+        let mut bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: u32::try_from(size_of::<BITMAPINFOHEADER>()).unwrap_or(40),
+                biWidth: i32::try_from(w).unwrap_or(1),
+                biHeight: -i32::try_from(h).unwrap_or(1),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            },
+            bmiColors: [std::mem::zeroed()],
+        };
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        if ok != 0 {
+            let _ = GetDIBits(
+                hdc_mem,
+                hbm,
+                0,
+                h,
+                rgba.as_mut_ptr().cast(),
+                &raw mut bi,
+                DIB_RGB_COLORS,
+            );
+            for px in rgba.chunks_exact_mut(4) {
+                px.swap(0, 2);
+                px[3] = 255;
+            }
+        }
+        SelectObject(hdc_mem, old);
+        DeleteObject(hbm);
+        DeleteDC(hdc_mem);
+        ReleaseDC(std::ptr::null_mut(), hdc_screen);
+        if ok == 0 {
+            return Err(PlatformError::Capture("PrintWindow returned 0".to_owned()));
+        }
+        Ok(CapturedRgbaFrame {
+            capture_ntp_ms: current_unix_ms(),
+            display_id: 0,
+            width: w,
+            height: h,
+            rgba,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

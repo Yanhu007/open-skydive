@@ -62,6 +62,14 @@ unsafe extern "C" {
         active_displays: *mut CGDirectDisplayID,
         display_count: *mut u32,
     ) -> CGError;
+    fn CGDisplayRegisterReconfigurationCallback(
+        callback: unsafe extern "C" fn(CGDirectDisplayID, u32, *mut c_void),
+        user_info: *mut c_void,
+    ) -> CGError;
+    fn CGDisplayRemoveReconfigurationCallback(
+        callback: unsafe extern "C" fn(CGDirectDisplayID, u32, *mut c_void),
+        user_info: *mut c_void,
+    ) -> CGError;
     fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
     fn CGDisplayIsMain(display: CGDirectDisplayID) -> bool;
     fn CGDisplayCopyDisplayMode(display: CGDirectDisplayID) -> CGDisplayModeRef;
@@ -196,6 +204,87 @@ fn query_display_scale(cg_id: CGDirectDisplayID, logical_width: f64) -> f32 {
         1.0
     } else {
         (pixel_width as f64 / logical_width).clamp(1.0, 4.0) as f32
+    }
+}
+
+/// Returns `true` when Apple's `ScreenCaptureKit` (`SCStream`) runtime class is available on
+/// this macOS version (macOS 12.3+).
+pub fn is_screencapturekit_available() -> bool {
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const std::ffi::c_char) -> *mut c_void;
+    }
+    // SAFETY: Read-only Objective-C runtime class lookup.
+    !unsafe { objc_getClass(c"SCStream".as_ptr()) }.is_null()
+}
+
+/// RAII listener bound to `CGDisplayRegisterReconfigurationCallback` that automatically refreshes
+/// [`crate::LiveCoordinateMapper`] and increments [`crate::DisplayFrameFence`] whenever displays
+/// attach, detach, or change Retina scaling.
+pub struct MacOsDisplayReconfigurationMonitor {
+    ctx_ptr: *mut std::sync::Arc<crate::LiveCoordinateMapper>,
+}
+
+impl std::fmt::Debug for MacOsDisplayReconfigurationMonitor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MacOsDisplayReconfigurationMonitor")
+            .finish_non_exhaustive()
+    }
+}
+
+// SAFETY: `ctx_ptr` owns a heap-allocated `Arc<LiveCoordinateMapper>` unregistered before freeing.
+unsafe impl Send for MacOsDisplayReconfigurationMonitor {}
+
+unsafe extern "C" fn display_reconfig_cb(
+    _display: CGDirectDisplayID,
+    flags: u32,
+    user_info: *mut c_void,
+) {
+    // Bit 0 (`kCGDisplayBeginConfigurationFlag`) fires before reconfiguration completes; wait for commit.
+    if (flags & 1) != 0 || user_info.is_null() {
+        return;
+    }
+    // SAFETY: `user_info` was created via `Box::into_raw` and lives until `Drop`.
+    let mapper = unsafe { &*(user_info.cast::<std::sync::Arc<crate::LiveCoordinateMapper>>()) };
+    if let Ok(displays) = MacOsDisplayTopology::new().displays() {
+        mapper.update_displays(displays);
+    }
+}
+
+impl MacOsDisplayReconfigurationMonitor {
+    /// Registers `CGDisplayRegisterReconfigurationCallback` targeting `live_mapper`.
+    pub fn start(
+        live_mapper: std::sync::Arc<crate::LiveCoordinateMapper>,
+    ) -> Result<Self, PlatformError> {
+        let ctx_ptr = Box::into_raw(Box::new(live_mapper));
+        // SAFETY: `display_reconfig_cb` and `ctx_ptr` remain valid until `Drop` calls remove.
+        let err = unsafe {
+            CGDisplayRegisterReconfigurationCallback(display_reconfig_cb, ctx_ptr.cast())
+        };
+        if err != 0 {
+            // SAFETY: Registration failed, reclaim boxed `Arc`.
+            unsafe { drop(Box::from_raw(ctx_ptr)) };
+            return Err(PlatformError::Capture(format!(
+                "CGDisplayRegisterReconfigurationCallback failed (err={err})"
+            )));
+        }
+        Ok(Self { ctx_ptr })
+    }
+}
+
+impl Drop for MacOsDisplayReconfigurationMonitor {
+    fn drop(&mut self) {
+        if !self.ctx_ptr.is_null() {
+            // SAFETY: Unregister callback before dropping the context allocation.
+            unsafe {
+                let _ = CGDisplayRemoveReconfigurationCallback(
+                    display_reconfig_cb,
+                    self.ctx_ptr.cast(),
+                );
+                drop(Box::from_raw(self.ctx_ptr));
+            }
+            self.ctx_ptr = std::ptr::null_mut();
+        }
     }
 }
 

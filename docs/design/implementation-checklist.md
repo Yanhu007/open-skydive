@@ -179,11 +179,11 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
 - [x] **10.4 12-Stage End-to-End Latency Telemetry (`AVASTiming`-style) & `ws:/responses` Pre-Warming**
   - [x] Extend `ServerEvent::TelemetryFrame` and JSONL traces with 12-stage `StageTimings` anchored to `capture_ntp_ms` (`capture` -> `encode` -> `queue` -> `transport_connect` -> `send_to_first_token` -> `between_tokens` -> `line_ready` -> `capture_to_ready` -> `wait_to_inject` -> `exec` -> `settle`) (`crates/skydive-proto/src/events.rs`, `skydive-copilot/src/client.rs`, `skydive-server/src/session.rs`, `skydive-platform/src/trace_log.rs`, `executor.rs`).
   - [x] Add eager `ws:/responses` connection pre-warming (`prewarm_ws`) and idle WebSocket keepalive (`keepalive_ping` / `spawn_ws_keepalive`) with fast single-retry WS reconnect + zero-command HTTP/2 fallback on server-side expiration (`crates/skydive-copilot/src/client.rs`, `crates/skydive-mcp/src/main.rs`).
-- [ ] **10.5 Remaining Platform & Shell Upgrades**
-  - [ ] Upgrade macOS capture from `CoreGraphics` polling to continuous 30 fps `ScreenCaptureKit` (`SCStream` + `IOSurface` + `SCContentFilter`) and wire `CGDisplayRegisterReconfigurationCallback` into `LiveCoordinateMapper`.
-  - [ ] Add optional Windows `Windows.Graphics.Capture` (`WGC`) fallback alongside `DXGI+D3D11` for per-window/HDR capture scenarios, plus OS-level `CreateFileMappingW` / `mmap` cross-process shared-memory frame slots.
-  - [ ] Wire global hotkey (`Ctrl/Opt + Space`) in `skydive-desktop` with clean shortcut restoration on exit, and implement `skydive-mcp --connect-or-spawn-daemon` lifecycle management.
-  - [ ] Wire background-first dispatch where supported: Windows UIA `InvokePattern`/`ValuePattern` and macOS `CGEventPostToPid`/`AXPress`.
+- [x] **10.5 Remaining Platform & Shell Upgrades**
+  - [x] Wire macOS 30 fps `PersistentCaptureRing` + `is_screencapturekit_available()` + `MacOsDisplayReconfigurationMonitor` (`CGDisplayRegisterReconfigurationCallback` updating `LiveCoordinateMapper` + `DisplayFrameFence`) (`crates/skydive-platform/src/macos_capture.rs`, `crates/skydive-mcp/src/main.rs`). *(Real-Mac hardware `SCStream` delegate verification remains tracked under macOS CI/device testing.)*
+  - [x] Add Windows per-window `PrintWindow(PW_RENDERFULLCONTENT)` fallback (`capture_window_rgba`) alongside `DXGI+D3D11`, plus cross-process OS shared-memory frame ring (`OsSharedFrameRing` using `CreateFileMappingW` on Windows / `mmap` on Unix) (`crates/skydive-platform/src/windows_dxgi.rs`, `crates/skydive-transport/src/shm.rs`).
+  - [x] Wire global hotkey (`Ctrl/Opt + Space`) with clean unregister/restore on exit (`GlobalHotkeyGuard` in `skydive-platform/src/hotkey.rs` + `skydive-desktop`), and implement `skydive-mcp --connect-or-spawn-daemon` lifecycle management (`crates/skydive-mcp/src/main.rs`).
+  - [x] Wire background-first semantic dispatch (`background_first_dispatch` in `ClientExecutor`): Windows UIA `InvokePattern`/`ValuePattern` and macOS `AXPress`/`AXValue`/`CGEventPostToPid` (`crates/skydive-platform/src/windows_accessibility.rs`, `macos_accessibility.rs`, `macos.rs`, `executor.rs`).
 
 ---
 

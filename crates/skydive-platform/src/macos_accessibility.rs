@@ -53,6 +53,7 @@ unsafe extern "C" {
         attribute: CFStringRef,
         value: CFTypeRef,
     ) -> AXError;
+    fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXError;
     fn AXValueGetValue(value: AXValueRef, the_type: u32, value_ptr: *mut c_void) -> bool;
 }
 
@@ -363,6 +364,67 @@ impl AccessibilityProvider for MacOsAccessibilityProvider {
         let role = copy_ax_string(el.as_ptr(), c"AXRole").unwrap_or_default();
         let subrole = copy_ax_string(el.as_ptr(), c"AXSubrole");
         is_password_element(&role, subrole.as_deref())
+    }
+
+    fn try_background_invoke(&self, x: f32, y: f32) -> Result<bool, PlatformError> {
+        if !Self::is_trusted() {
+            return Ok(false);
+        }
+        // SAFETY: Hit-test element at `(x, y)` and attempt `AXPress` without warping cursor.
+        let Some(sys) = OwnedCf::from_raw(unsafe { AXUIElementCreateSystemWide() }) else {
+            return Ok(false);
+        };
+        let mut hit: AXUIElementRef = null();
+        if unsafe { AXUIElementCopyElementAtPosition(sys.as_ptr(), x, y, &raw mut hit) }
+            != K_AX_ERROR_SUCCESS
+        {
+            return Ok(false);
+        }
+        let Some(el) = OwnedCf::from_raw(hit) else {
+            return Ok(false);
+        };
+        let Some(action) = cf_str(c"AXPress") else {
+            return Ok(false);
+        };
+        let err = unsafe { AXUIElementPerformAction(el.as_ptr(), action.as_ptr()) };
+        Ok(err == K_AX_ERROR_SUCCESS)
+    }
+
+    fn try_background_set_value(&self, text: &str) -> Result<bool, PlatformError> {
+        if !Self::is_trusted() {
+            return Ok(false);
+        }
+        if crate::input_guards::is_os_secure_input_enabled() {
+            return Err(PlatformError::InputInjection(
+                "blocked AXValue write while macOS Secure Input is active".to_owned(),
+            ));
+        }
+        let Some(sys) = OwnedCf::from_raw(unsafe { AXUIElementCreateSystemWide() }) else {
+            return Ok(false);
+        };
+        let Some(el) = copy_ax_attr(sys.as_ptr(), c"AXFocusedUIElement") else {
+            return Ok(false);
+        };
+        let role = copy_ax_string(el.as_ptr(), c"AXRole").unwrap_or_default();
+        let subrole = copy_ax_string(el.as_ptr(), c"AXSubrole");
+        if is_password_element(&role, subrole.as_deref()) {
+            return Err(PlatformError::InputInjection(
+                "blocked AXValue write on AXSecureTextField".to_owned(),
+            ));
+        }
+        let Ok(c_text) = std::ffi::CString::new(text) else {
+            return Ok(false);
+        };
+        let Some(val_cf) = cf_str(&c_text) else {
+            return Ok(false);
+        };
+        let Some(attr_cf) = cf_str(c"AXValue") else {
+            return Ok(false);
+        };
+        // SAFETY: Valid retained AX/CF references.
+        let err =
+            unsafe { AXUIElementSetAttributeValue(el.as_ptr(), attr_cf.as_ptr(), val_cf.as_ptr()) };
+        Ok(err == K_AX_ERROR_SUCCESS)
     }
 }
 

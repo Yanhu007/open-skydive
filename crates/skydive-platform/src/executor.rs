@@ -87,6 +87,9 @@ pub struct ExecutorConfig {
     pub click_pacing_enabled: bool,
     /// Countdown duration in milliseconds for `ClickPacing` before committing a medium-risk click.
     pub click_pacing_ms: u32,
+    /// When `true`, attempts background-first semantic OS dispatch (`UIA InvokePattern`/`ValuePattern`
+    /// on Windows; `AXPress`/`AXValue` on macOS) before falling back to pointer/keyboard injection.
+    pub background_first_dispatch: bool,
 }
 
 impl Default for ExecutorConfig {
@@ -103,6 +106,7 @@ impl Default for ExecutorConfig {
             multi_display_composition: true,
             click_pacing_enabled: true,
             click_pacing_ms: crate::input_guards::DEFAULT_CLICK_PACING_MS,
+            background_first_dispatch: false,
         }
     }
 }
@@ -787,6 +791,15 @@ impl ClientExecutor {
                     }
                 }
 
+                if self.config.background_first_dispatch
+                    && *button == skydive_proto::MouseButton::Left
+                    && let Some((gx, gy)) = final_logical
+                    && let Some(a11y) = &self.accessibility
+                    && a11y.try_background_invoke(gx, gy).unwrap_or(false)
+                {
+                    return Ok(snapped_out);
+                }
+
                 self.injector.click(*button, final_logical)?;
                 Ok(snapped_out)
             }
@@ -823,6 +836,12 @@ impl ClientExecutor {
                         "blocked text injection: OS secure input or password field is active"
                             .to_owned(),
                     ));
+                }
+                if self.config.background_first_dispatch
+                    && let Some(a11y) = &self.accessibility
+                    && a11y.try_background_set_value(content)?
+                {
+                    return Ok(None);
                 }
                 let _period_guard =
                     crate::input_guards::PeriodSubstitutionGuard::enter_for_text(content);

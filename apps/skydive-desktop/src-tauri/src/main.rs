@@ -214,6 +214,23 @@ fn main() {
             approve_safety_check,
         ])
         .setup(move |app| {
+            if !opts.overlay_daemon {
+                let app_for_hotkey = app.handle().clone();
+                if let Ok(guard) = skydive_platform::GlobalHotkeyGuard::register(
+                    skydive_platform::GlobalHotkeySpec::default(),
+                    move || {
+                        if let Some(hud) = app_for_hotkey.get_webview_window("hud") {
+                            if hud.is_visible().unwrap_or(false) {
+                                let _ = hud.hide();
+                            } else {
+                                let _ = hud.show();
+                            }
+                        }
+                    },
+                ) {
+                    app.manage(guard);
+                }
+            }
             #[cfg(target_os = "windows")]
             {
                 if let Some(hud) = app.get_webview_window("hud") {

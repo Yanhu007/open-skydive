@@ -6,6 +6,7 @@ pub mod capture;
 pub mod capture_ring;
 pub mod coordinates;
 pub mod executor;
+pub mod hotkey;
 pub mod input_guards;
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -48,6 +49,7 @@ pub use executor::{
     ClickPacingObserver, ClientExecutor, CommandObserver, ExecutorConfig, ExecutorOutcome,
     ExecutorStatus,
 };
+pub use hotkey::{GlobalHotkeyGuard, GlobalHotkeySpec};
 pub use input_guards::{
     DEFAULT_CLICK_PACING_MS, PeriodSubstitutionGuard, is_click_pacing_target,
     is_os_secure_input_enabled, needs_period_substitution_guard,
@@ -832,5 +834,155 @@ mod tests {
             .unwrap();
         let outcome = exec_task.await.unwrap();
         assert_eq!(outcome.status, ExecutorStatus::Completed);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn background_first_dispatch_prefers_semantic_invoke_and_value_without_pointer_warp() {
+        use std::sync::{Arc, Mutex};
+
+        use skydive_proto::{
+            ClientEvent, CommandBody, CommandUpdate, CommandUpdateOp, ExecutionMode, MouseButton,
+            ServerEvent,
+        };
+        use skydive_transport::in_memory_pair;
+
+        struct SemanticA11y {
+            invokes: Arc<Mutex<usize>>,
+            values: Arc<Mutex<Vec<String>>>,
+        }
+        impl AccessibilityProvider for SemanticA11y {
+            fn element_at_point(
+                &self,
+                _x: f32,
+                _y: f32,
+            ) -> Result<Option<InteractiveNode>, PlatformError> {
+                Ok(None)
+            }
+            fn inspect_frontmost(&self) -> Result<AccessibilitySnapshot, PlatformError> {
+                Ok(AccessibilitySnapshot::default())
+            }
+            fn try_background_invoke(&self, _x: f32, _y: f32) -> Result<bool, PlatformError> {
+                *self.invokes.lock().unwrap() += 1;
+                Ok(true)
+            }
+            fn try_background_set_value(&self, text: &str) -> Result<bool, PlatformError> {
+                self.values.lock().unwrap().push(text.to_owned());
+                Ok(true)
+            }
+        }
+
+        struct PanicIfUsedInjector;
+        impl InputInjector for PanicIfUsedInjector {
+            fn event_tag(&self) -> SyntheticEventTag {
+                SyntheticEventTag::from_nonce(9)
+            }
+            fn move_cursor(&self, _x: f32, _y: f32) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn click(&self, _: MouseButton, _: Option<(f32, f32)>) -> Result<(), PlatformError> {
+                panic!("physical click should be bypassed by background_first_dispatch")
+            }
+            fn scroll(&self, _: i32, _: i32) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn inject_unicode_text(&self, _: &str) -> Result<(), PlatformError> {
+                panic!("physical text injection should be bypassed by background_first_dispatch")
+            }
+            fn press_key(&self, _: &str) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn hotkey(&self, _: &[String]) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn release_all(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
+        }
+
+        let invokes = Arc::new(Mutex::new(0usize));
+        let values = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mapper = CoordinateMapper::new(vec![DisplayInfo {
+            id: 0,
+            origin_x: 0,
+            origin_y: 0,
+            logical_width: 1000,
+            logical_height: 1000,
+            scale_factor: 1.0,
+            is_primary: true,
+        }]);
+        let (mut client, mut server) = in_memory_pair(16);
+
+        let inv_c = Arc::clone(&invokes);
+        let val_c = Arc::clone(&values);
+        let exec_task = tokio::spawn(async move {
+            let cfg = ExecutorConfig {
+                background_first_dispatch: true,
+                ..ExecutorConfig::default()
+            };
+            let mut exec = ClientExecutor::new(
+                cfg,
+                mapper,
+                Arc::new(PanicIfUsedInjector),
+                Some(Arc::new(SemanticA11y {
+                    invokes: inv_c,
+                    values: val_c,
+                })),
+                None,
+            );
+            exec.run_goal(
+                &mut client,
+                "Semantic click and type",
+                ExecutionMode::Act,
+                5,
+            )
+            .await
+        });
+
+        assert!(matches!(
+            server.recv_event().await,
+            Some(ClientEvent::InputTextAppend { .. })
+        ));
+        server
+            .send_event(ServerEvent::ComputerCommands {
+                batch_seq: 1,
+                updates: vec![
+                    CommandUpdate {
+                        op: CommandUpdateOp::Ready,
+                        id: "c1".to_owned(),
+                        input_video_capture_ntp_ms: 1,
+                        frame_generation: 1,
+                        command: Some(CommandBody::Click {
+                            button: MouseButton::Left,
+                            point: Some(Point::new(200.0, 200.0)),
+                        }),
+                    },
+                    CommandUpdate {
+                        op: CommandUpdateOp::Ready,
+                        id: "c2".to_owned(),
+                        input_video_capture_ntp_ms: 1,
+                        frame_generation: 1,
+                        command: Some(CommandBody::Text {
+                            content: "BackgroundValue".to_owned(),
+                        }),
+                    },
+                    CommandUpdate {
+                        op: CommandUpdateOp::Ready,
+                        id: "c3".to_owned(),
+                        input_video_capture_ntp_ms: 1,
+                        frame_generation: 1,
+                        command: Some(CommandBody::Done {
+                            summary: "Done".to_owned(),
+                        }),
+                    },
+                ],
+            })
+            .await
+            .unwrap();
+
+        let outcome = exec_task.await.unwrap();
+        assert_eq!(outcome.status, ExecutorStatus::Completed);
+        assert_eq!(*invokes.lock().unwrap(), 1);
+        assert_eq!(*values.lock().unwrap(), vec!["BackgroundValue".to_owned()]);
     }
 }
