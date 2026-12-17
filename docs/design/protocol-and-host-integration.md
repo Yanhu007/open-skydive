@@ -11,10 +11,11 @@ To minimize Time-to-First-Action (TTFA) on Copilot `ws:/responses` (and HTTP/2 `
 | DSL Line Syntax | Semantics | Execution Notes |
 | --- | --- | --- |
 | `move <x>,<y>` | Glide virtual/target cursor to normalized `(x, y)` in `[0, 1000]` | Animates at configured `Deliberate` / `Balanced` / `Fast` speed |
-| `click [left\|right\|middle\|double] [<x>,<y>]` | Click at current or specified point | Applies `< 1 ms` AX/UIA magnetic sub-pixel snap (`<= 160×64 px` controls) when enabled |
+| `click [left\|right\|middle\|double] [<x>,<y>\|#<id>]` | Click at current point, normalized `(x, y)`, or compacted AX/UIA node `#<id>` *(Stage 11.4)* | Applies `< 1 ms` AX/UIA magnetic sub-pixel snap (`<= 160×64 px`) or background-first semantic invoke on `#<id>` |
 | `drag <x1>,<y1> <x2>,<y2>` | Smooth press-drag-release gesture | Automatically releases on physical user interruption or abort |
 | `scroll <dy>[,<dx>]` | Pixel/wheel scroll at current cursor location (`negative=down`, `positive=up`) | Auto-centers cursor inside foreground window before scrolling; uses smooth wheel deltas |
-| `text <json_or_raw_string>` | Instant IME-immune Unicode text entry | Blocked automatically if focused element is a secure password field or macOS Secure Input is active |
+| `text [#<id>] <json_or_raw_string>` | Instant IME-immune Unicode text entry (focused element or AX/UIA node `#<id>` *(Stage 11.4)*) | Blocked automatically if focused element is a secure password field or macOS Secure Input is active |
+| `focus #<id>` *(Stage 11.4)* | Focus compacted AX/UIA element `#<id>` semantically | Enables reliable background-first field targeting without cursor warping |
 | `press <Key>` | Single key tap (e.g., `Return`, `Tab`, `Escape`, `ArrowDown`) | Normalizes cross-platform key names (`CmdOrCtrl` -> `Cmd` / `Ctrl`); clears stale modifiers |
 | `hotkey <Mod+Key>` | Shortcut chord (e.g., `cmd+k`, `ctrl+shift+p`, `win+r`) | Checked by `Guardian` Tier-1 before injection |
 | `hold <KeyOrButton>` / `release` | Hold modifier/button across commands; `release` clears all holds | Guaranteed `release` on session close, error, or double-`Esc` |
@@ -40,6 +41,12 @@ To minimize Time-to-First-Action (TTFA) on Copilot `ws:/responses` (and HTTP/2 `
 | `platter <x>,<y> "<markdown_note>"` | Translucent floating note card | Supports customizable background/text colors and click-through |
 | `ink stroke [(x,y)...] [tool=pen] [color=#hex]` | Freehand smooth spline stroke | GPU-rendered tapered ink curve |
 | `clear` | `annotations.clear` | Clears all active screen drawings and callouts |
+
+### 1.3 Execution Modes, Zero-Model `InstantRouter` & Per-App Notes (Planned — Stages 11.4–11.5)
+
+- **Execution Modes**: Extends `act` and `guide` with a first-class visual **`dry_run`** mode (full screen capture, planning, and virtual cursor/annotation preview with zero OS input injection) and an optional **Private Mode** flag restricting capture/AX inspection strictly to `target_app` with exterior pixels masked out.
+- **Zero-Model `InstantRouter`**: Deterministic pre-LLM matcher translating unambiguous commands (`scroll up/down [N|page]`, `next/prev tab`, `zoom in/out`, `open <app|url>`, `press <chord>`, `click/double/right click`, `again / a little more`, and browser-gated `find`/`back`/`forward`/`reload`/`new_tab`) directly into DSL lines routed through the same `Guardian` safety gate.
+- **Diagnostics & Per-App Notes**: `skydive-cli doctor [--ping]` + secret-free `readiness.json` report OS permissions, display topology, and provider health; `~/.open-skydive/app-notes.json` injects per-app instructions strictly when that app is frontmost/targeted without weakening safety confirmations.
 
 ---
 

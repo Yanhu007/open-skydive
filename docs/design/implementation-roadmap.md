@@ -96,12 +96,23 @@ Directly absorbs high-leverage architectural insights from comparative Skydive a
 4. **12-Stage Latency Telemetry (`AVASTiming`-style) & `ws:/responses` Pre-Warming**: Decompose `capture_ntp_ms` -> `settle` into 12 granular spans in `telemetry.frame`/JSONL traces, and add eager `ws:/responses` pre-warming + idle keepalive probes.
 5. **Remaining Phase-1 Platform & Shell Polish**: Upgrade macOS capture to 30 fps `ScreenCaptureKit` (`SCStream` + `IOSurface` + `CGDisplayRegisterReconfigurationCallback`), optional Windows `WGC` + OS `mmap`/`CreateFileMappingW` frame slots, global hotkey (`Ctrl/Opt + Space`) with clean restore, `skydive-mcp --connect-or-spawn-daemon`, and background-first UIA `InvokePattern`/`ValuePattern` & macOS `CGEventPostToPid`/`AXPress`.
 
-### Phase 2 (Stages 11–12 — Long-Horizon Memory, Visual Polish, Voice, Remote Execution & Production Distribution)
+### Phase 2 (Stages 11–12 — Long-Horizon Memory, Privacy Masking, Multi-Provider Ecosystem, Voice & Production Distribution)
 
-- **Local Encrypted SQLite VFS Memory & Paginated History**: Task-scoped encrypted VFS (`notes.md`/`memory.md`/`preferences.md`, `list`/`read`/`write`/`append`/`search`/`patch`, optimistic revision lock) + on-demand `memory.history.request` chunking for 100–500 step L3 workflows (OSWorld 2.0).
-- **Window-Tracked Annotations (`InkTracking`) & Guided TCC Onboarding (`SkyPermissions`-style)**: Anchor overlay drawings to target window geometry and add macOS System Settings guided setup arrows.
-- **Host Engineering & Unified `RemoteInputExecutor`**: Dynamic Settings Schema RPC (`host.get_settings_schema`), `update-if-idle` atomic daemon upgrades, and TLS-fingerprint-paired remote desktop execution sharing the local executor abstraction.
-- **Streaming Voice Input ("Act While You Speak") & Extended Capabilities**: Local VAD + streaming STT (`input.text.append(partial=true)`), `Cmd/Ctrl + D` toggle, `0x05 AudioOpusFrame`, 48 kHz UI sound cues, optional `webrtc-compat` adapter, parallel background sandboxes, and Guide Mode walkthrough export.
+- **Completed (Stages 11.1 – 11.3)**:
+  - Local encrypted SQLite VFS (`PRAGMA user_version = 4`, AES-256-GCM `files`, optimistic-lock `state`, durable `pending` queue, paginated history & `<= 8 MiB` chunked attachments);
+  - `InkTracking` window-anchored annotations & `SkyPermissions`-style guided TCC onboarding;
+  - Dynamic Settings Schema RPC (`host.get_settings_schema`/`host.update_settings`), `host.update_if_idle` atomic upgrade gate, and SHA-256 TLS-fingerprint-paired `RemoteInputExecutor`.
+- **Stage 11.4 — Privacy Redaction, Instant Fast Path, Indexed AX Commands, `StreamGuard` & On-Demand Tier-2 Classifier**:
+  - `SecureFieldMask` (fail-closed pre-encode password-field pixel redaction) + Private Mode (single-app capture masking);
+  - `InstantRouter` (`< 25 ms` zero-model deterministic commands with `is_browser()` shortcut gating);
+  - Indexed AX/UIA element commands (`click #N`, `text #N "..."`, `focus #N`) backed by background-first dispatch;
+  - `StreamGuard` reconnect deduplication & divergence detection;
+  - On-demand same-provider fast `Tier2SafetyClassifier` (with `SKYDIVE_GUARDIAN_MODEL` override and fail-safe `ConfirmRequired` fallback).
+- **Stage 11.5 — Multi-Provider Adapters (Global + CN Market), Dynamic Screen Throttling, Diagnostics & Offline Clock Benchmarks**:
+  - Zero-SDK `vendor:model` HTTP/SSE adapters (`copilot:` default, `openai:`, `openrouter:`, `anthropic:`, `gemini:`, `ollama:`, `lmstudio:`, `vllm:`, `openai-compatible:`, plus China-market presets `qwen:`, `zhipu:`, `kimi:`, `minimax:`, `deepseek:` with automatic WebP -> JPEG negotiation, `supports_vision` capability checks, and non-thinking fast-loop defaults);
+  - Busy-screen animated-region throttling, Target-First virtual cursor preview during safety checks, `skydive-cli doctor [--ping]` + `readiness.json`, Per-App Notes, visual `Dry-run` mode, macOS stable local signing script, and `skydive-lab bench-speed` 6-clock offline regression suite.
+- **Stage 11.6 — Streaming Voice Input ("Act While You Speak") & Realtime Full-Duplex Extensions**:
+  - Local privacy-first STT (`whisper.cpp` loopback-only with redirect/proxy rejection + ONNX Runtime Parakeet/Canary/Whisper), noise-escaping VAD with mid-utterance trigger (`partial: bool`), `Cmd/Ctrl + D` toggle, `0x05 AudioOpusFrame`, optional realtime multimodal full-duplex lane (variable FPS + dirty-region crops + barge-in + `speech_end -> first_action` negative-latency metric), feature-gated `webrtc-compat`, parallel background sandboxes, and Guide Mode walkthrough export.
 - **Production Release (Stage 12)**: Cross-platform GitHub Actions CI (`windows-latest` + `macos-latest`), credential-hygiene & `cargo-deny` audit, signed Windows MSI/NSIS + macOS Universal notarized `.dmg` installers, and multi-host integration guides.
 
 ---
