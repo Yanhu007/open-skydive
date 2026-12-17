@@ -675,14 +675,19 @@ fn parse_string_arg(command: &'static str, rest: &str) -> Result<String, DslPars
         });
     }
     if rest.starts_with('"') {
-        let (parsed, trailing) = parse_leading_json_string(rest)?;
-        if !trailing.trim().is_empty() {
-            return Err(DslParseError::InvalidArguments {
+        match parse_leading_json_string(rest) {
+            Ok((parsed, trailing)) if trailing.trim().is_empty() => Ok(parsed),
+            _ if rest.len() >= 2 && rest.ends_with('"') => {
+                // Graceful fallback when model emits Windows single-backslash paths (`C:\Windows\...`)
+                // or unescaped inner quotes inside `done`, `verify_uia`, `open_app`, etc.
+                Ok(rest[1..rest.len() - 1].replace("\\\"", "\""))
+            }
+            Err(err) => Err(err),
+            Ok((_, trailing)) => Err(DslParseError::InvalidArguments {
                 command,
                 detail: format!("unexpected trailing arguments: `{trailing}`"),
-            });
+            }),
         }
-        Ok(parsed)
     } else {
         Ok(rest.to_owned())
     }
@@ -1246,6 +1251,20 @@ mod tests {
             CommandBody::Text {
                 content:
                     r#"powershell -Command "$p='C:\Windows\TEMP\note.txt'; Set-Content $p 'ok'""#
+                        .to_owned()
+            }
+        );
+
+        let done_win = parse_dsl_line(
+            r##"done "Created C:\Windows\TEMP\skydive-waa-eval\RELEASE.md with heading \"# Release Notes\"""##,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            done_win,
+            CommandBody::Done {
+                summary:
+                    r##"Created C:\Windows\TEMP\skydive-waa-eval\RELEASE.md with heading "# Release Notes""##
                         .to_owned()
             }
         );
