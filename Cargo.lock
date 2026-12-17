@@ -3387,6 +3387,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "image",
+ "ring",
  "serde",
  "serde_json",
  "skydive-proto",

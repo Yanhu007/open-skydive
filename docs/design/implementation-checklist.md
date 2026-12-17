@@ -196,9 +196,9 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
 - [x] **11.2 Window-Tracked Annotations (`InkTracking`) & Guided Onboarding (`SkyPermissions`-style)**
   - [x] Anchor screen annotations (`box`, `circle`, `arrow`, `platter`, `ink`) to target window geometry (`InkTracker` + `transform_command_for_window` in `crates/skydive-platform/src/ink_tracking.rs` + `DesktopUiEvent::UpdateAnchoredAnnotations` in `overlay.js`) so overlays track window moves and resizes dynamically.
   - [x] Add OS System Settings Accessibility observer + side-docked guide arrow overlay (`detect_system_settings_page` + `build_permission_guide` in `crates/skydive-platform/src/permissions_guide.rs` + `DesktopUiEvent::PermissionGuide` in `overlay.js`) for first-time Screen Recording & Accessibility TCC onboarding.
-- [ ] **11.3 Host Engineering & Unified Remote Execution (`RemoteInputExecutor`)**
-  - [ ] Add dynamic Settings Schema discovery (`host.get_settings_schema` / `host.update_settings`) and `host.update_if_idle` graceful atomic daemon upgrade support.
-  - [ ] Abstract local and remote desktop execution behind a unified `RemoteInputExecutor` interface with TLS certificate-fingerprint pairing for controlling remote VMs, sandboxes, or secondary machines.
+- [x] **11.3 Host Engineering & Unified Remote Execution (`RemoteInputExecutor`)**
+  - [x] Add dynamic Settings Schema discovery (`host.get_settings_schema` / `host.update_settings`, `HostSettingsStore`) and `host.update_if_idle` graceful atomic daemon upgrade gate (`IdleUpgradeGate`) (`crates/skydive-proto/src/host_rpc.rs`, `crates/skydive-mcp/src/host_rpc_bridge.rs`, `crates/skydive-mcp/src/main.rs`).
+  - [x] Abstract local and remote desktop execution behind a unified `RemoteInputExecutor` implementing `InputInjector` with constant-time SHA-256 TLS certificate-fingerprint pairing (`crates/skydive-platform/src/remote_executor.rs`).
 - [ ] **11.4 Streaming Voice Input ("Act While You Speak") & Extended Capabilities**
   - [ ] Add optional `partial: bool` to `ClientEvent::InputTextAppend`.
   - [ ] Integrate low-latency local VAD + streaming STT (Whisper/Moonshine or pluggable cloud realtime STT) feeding incremental clauses into `SessionActor`.

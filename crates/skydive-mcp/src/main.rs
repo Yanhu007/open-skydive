@@ -76,6 +76,8 @@ fn main() -> io::Result<()> {
 
     let _yield_monitor = start_yield_monitor(tag, backend.human_interrupt_flag(), dry_run);
     let dispatcher = McpDispatcher::new(backend);
+    let settings_store = skydive_mcp::HostSettingsStore::new();
+    let upgrade_gate = skydive_mcp::IdleUpgradeGate::new();
 
     let stdin = io::stdin();
 
@@ -124,7 +126,99 @@ fn main() -> io::Result<()> {
             }
             continue;
         }
-        if let Some(resp) = dispatcher.handle(req) {
+        if req.method == "host/get_settings_schema" {
+            if let Some(id) = req.id {
+                let resp = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": settings_store.schema(),
+                });
+                if let Ok(out_line) = serde_json::to_string(&resp)
+                    && let Ok(mut out) = stdout.lock()
+                {
+                    writeln!(out, "{out_line}")?;
+                    out.flush()?;
+                }
+            }
+            continue;
+        }
+        if req.method == "host/update_settings" {
+            let outcome = req.params.as_object().map_or_else(
+                || Err("params must be a JSON object".to_owned()),
+                |map| settings_store.apply_updates(map),
+            );
+            if let Some(id) = req.id {
+                let resp = match outcome {
+                    Ok(applied_keys) => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "applied_keys": applied_keys },
+                    }),
+                    Err(msg) => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": msg },
+                    }),
+                };
+                if let Ok(out_line) = serde_json::to_string(&resp)
+                    && let Ok(mut out) = stdout.lock()
+                {
+                    writeln!(out, "{out_line}")?;
+                    out.flush()?;
+                }
+            }
+            continue;
+        }
+        if req.method == "host/update_if_idle" {
+            let target_version = req
+                .params
+                .get("target_version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let staging_path = req
+                .params
+                .get("staging_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let outcome = upgrade_gate.try_begin_upgrade(target_version, staging_path);
+            let should_exit = outcome == skydive_proto::UpgradeOutcome::ReadyToSwap;
+            if let Some(id) = req.id {
+                let resp = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": outcome,
+                });
+                if let Ok(out_line) = serde_json::to_string(&resp)
+                    && let Ok(mut out) = stdout.lock()
+                {
+                    writeln!(out, "{out_line}")?;
+                    out.flush()?;
+                }
+            }
+            if should_exit {
+                break;
+            }
+            continue;
+        }
+        if !upgrade_gate.enter_task() {
+            if let Some(id) = req.id {
+                let resp = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32001, "message": "daemon upgrading" },
+                });
+                if let Ok(out_line) = serde_json::to_string(&resp)
+                    && let Ok(mut out) = stdout.lock()
+                {
+                    writeln!(out, "{out_line}")?;
+                    out.flush()?;
+                }
+            }
+            continue;
+        }
+        let maybe_resp = dispatcher.handle(req);
+        upgrade_gate.leave_task();
+        if let Some(resp) = maybe_resp {
             let out_line = serde_json::to_string(&resp)?;
             if let Ok(mut out) = stdout.lock() {
                 writeln!(out, "{out_line}")?;

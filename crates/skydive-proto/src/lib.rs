@@ -25,7 +25,10 @@ pub use frame::{
     FrameFlags, FrameType, MAX_CONTROL_JSON_LEN, MAX_PAYLOAD_LEN, SKYLINK_MAGIC, SKYLINK_VERSION,
     ScreenFramePayload, SharedMemoryDescriptorPayload,
 };
-pub use host_rpc::{HostAuthLease, HostRpcNotification, HostRpcRequest, HostRpcResponse};
+pub use host_rpc::{
+    HostAuthLease, HostRpcNotification, HostRpcRequest, HostRpcResponse, HostSettingsSchema,
+    SettingControlDescriptor, SettingControlKind, UpgradeOutcome, default_host_settings_schema,
+};
 pub use types::{
     CoordMode, CursorSpeed, ExecutionMode, InkTool, MouseButton, Point, ReasoningEffort, Rect,
     ServerMode, is_valid_hex_color,

@@ -20,6 +20,7 @@ pub mod macos_hook;
 pub mod magic_tag;
 pub mod permissions_guide;
 pub mod recorder;
+pub mod remote_executor;
 pub mod settlement;
 pub mod trace_log;
 pub mod traits;
@@ -66,6 +67,11 @@ pub use permissions_guide::{
 };
 pub use recorder::{
     DEFAULT_RECORDINGS_DIR, RecordedFrameMeta, RecorderOverlayHandle, SessionRecorder,
+};
+pub use remote_executor::{
+    ChannelRemoteTransport, RemoteActionTransport, RemoteControlAction, RemoteInputExecutor,
+    RemotePairingTicket, RemotePairingVerifier, compute_cert_sha256_fingerprint,
+    dispatch_remote_action,
 };
 pub use settlement::{
     FrameDiffReport, SettlementConfig, SettlementDetector, TILE_GRID_DIM, TOTAL_TILES,

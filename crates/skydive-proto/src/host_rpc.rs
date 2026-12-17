@@ -34,7 +34,127 @@ impl fmt::Debug for HostAuthLease {
     }
 }
 
-/// RPC requests initiated by `open-skydive` toward a managing host.
+/// UI control kind described by [`SettingControlDescriptor`] for dynamic host settings rendering.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SettingControlKind {
+    /// Boolean on/off switch.
+    Toggle {
+        /// Current boolean value.
+        value: bool,
+    },
+    /// Bounded numeric slider.
+    Slider {
+        /// Current numeric value.
+        value: f64,
+        /// Minimum permitted value.
+        min: f64,
+        /// Maximum permitted value.
+        max: f64,
+        /// UI step increment.
+        step: f64,
+    },
+    /// Discrete single-choice enum picker.
+    Select {
+        /// Currently selected option.
+        value: String,
+        /// Allowed option identifiers.
+        options: Vec<String>,
+    },
+}
+
+/// Single dynamically rendered setting descriptor exposed over `host.get_settings_schema`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingControlDescriptor {
+    /// Stable setting identifier key.
+    pub key: String,
+    /// Human-readable control label.
+    pub label: String,
+    /// Concise helper text for the host settings UI.
+    pub description: String,
+    /// Typed control definition and current value.
+    pub control: SettingControlKind,
+}
+
+/// Dynamic settings schema fetched by desktop hosts rather than hardcoding native settings UIs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostSettingsSchema {
+    /// Monotonic schema version.
+    pub version: u32,
+    /// Ordered setting control definitions.
+    pub controls: Vec<SettingControlDescriptor>,
+}
+
+/// Returns the default dynamic settings schema advertised by `open-skydive`.
+pub fn default_host_settings_schema() -> HostSettingsSchema {
+    HostSettingsSchema {
+        version: 1,
+        controls: vec![
+            SettingControlDescriptor {
+                key: "cursor_speed".to_owned(),
+                label: "Virtual Cursor Speed".to_owned(),
+                description: "Controls virtual cursor animation cadence without slowing model inference.".to_owned(),
+                control: SettingControlKind::Select {
+                    value: "balanced".to_owned(),
+                    options: vec![
+                        "deliberate".to_owned(),
+                        "balanced".to_owned(),
+                        "fast".to_owned(),
+                    ],
+                },
+            },
+            SettingControlDescriptor {
+                key: "click_pacing_enabled".to_owned(),
+                label: "Pre-Click Pacing Guard".to_owned(),
+                description: "Show a short cancellable countdown ring before medium-risk clicks.".to_owned(),
+                control: SettingControlKind::Toggle { value: true },
+            },
+            SettingControlDescriptor {
+                key: "click_pacing_ms".to_owned(),
+                label: "Click Pacing Duration (ms)".to_owned(),
+                description: "Countdown window before committing medium-risk clicks.".to_owned(),
+                control: SettingControlKind::Slider {
+                    value: 800.0,
+                    min: 200.0,
+                    max: 2500.0,
+                    step: 100.0,
+                },
+            },
+            SettingControlDescriptor {
+                key: "multi_display_composition".to_owned(),
+                label: "Multi-Display Side Strip".to_owned(),
+                description: "Compose secondary monitors as side thumbnails alongside the active display.".to_owned(),
+                control: SettingControlKind::Toggle { value: true },
+            },
+            SettingControlDescriptor {
+                key: "background_first_dispatch".to_owned(),
+                label: "Background-First Semantic Dispatch".to_owned(),
+                description: "Prefer UIA/AX semantic invoke and value writes when supported by the target control.".to_owned(),
+                control: SettingControlKind::Toggle { value: false },
+            },
+        ],
+    }
+}
+
+/// Outcome returned for an idle-safe atomic upgrade request (`host.update_if_idle`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum UpgradeOutcome {
+    /// Daemon is idle and latched for atomic binary swap.
+    ReadyToSwap,
+    /// Active tasks are still running; upgrade deferred until session drains.
+    DeferredBusy {
+        /// Number of currently running tasks preventing immediate swap.
+        active_tasks: u32,
+    },
+    /// Upgrade request rejected (invalid staging path or already upgrading).
+    Rejected {
+        /// Human-readable rejection reason.
+        reason: String,
+    },
+}
+
+/// RPC requests initiated between `open-skydive` and a managing host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params")]
 pub enum HostRpcRequest {
@@ -62,10 +182,27 @@ pub enum HostRpcRequest {
         /// Guardian policy explanation.
         explanation: String,
     },
+    /// Fetches dynamic setting descriptors for host-side settings UI rendering.
+    #[serde(rename = "host.get_settings_schema")]
+    GetSettingsSchema,
+    /// Applies validated setting key/value updates back to the native process.
+    #[serde(rename = "host.update_settings")]
+    UpdateSettings {
+        /// Map of setting key -> updated JSON value.
+        updates: serde_json::Map<String, serde_json::Value>,
+    },
+    /// Requests an idle-safe atomic daemon/overlay upgrade (`update-if-idle`).
+    #[serde(rename = "host.update_if_idle")]
+    UpdateIfIdle {
+        /// Target version identifier being staged.
+        target_version: String,
+        /// Verified staging bundle/executable path.
+        staging_path: String,
+    },
 }
 
-/// Responses returned by the host to `HostRpcRequest`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Responses returned to `HostRpcRequest`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum HostRpcResponse {
     /// Auth lease response for `host.get_auth`.
@@ -80,6 +217,21 @@ pub enum HostRpcResponse {
         approved: bool,
         /// Scope of the approval.
         scope: ApprovalScope,
+    },
+    /// Dynamic settings schema response for `host.get_settings_schema`.
+    #[serde(rename = "settings_schema")]
+    SettingsSchema(HostSettingsSchema),
+    /// Confirmation of applied setting keys for `host.update_settings`.
+    #[serde(rename = "settings_updated")]
+    SettingsUpdated {
+        /// Setting keys accepted and persisted.
+        applied_keys: Vec<String>,
+    },
+    /// Outcome of an `host.update_if_idle` upgrade probe.
+    #[serde(rename = "upgrade_status")]
+    UpgradeStatus {
+        /// Whether the daemon can swap immediately or must wait for active tasks.
+        outcome: UpgradeOutcome,
     },
     /// RPC error response.
     #[serde(rename = "error")]
