@@ -317,7 +317,7 @@ pub fn post_key_tap_to_pid(
             ));
         }
         #[allow(clippy::cast_possible_wrap)]
-        let tag_i64 = tag.raw() as i64;
+        let tag_i64 = tag.as_u64() as i64;
         CGEventSetIntegerValueField(down, K_CG_EVENT_SOURCE_USER_DATA, tag_i64);
         CGEventSetIntegerValueField(up, K_CG_EVENT_SOURCE_USER_DATA, tag_i64);
         CGEventPostToPid(pid, down);

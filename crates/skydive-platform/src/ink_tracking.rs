@@ -178,7 +178,7 @@ pub fn transform_command_for_window(
             color,
         } => CommandBody::Circle {
             center: remap(*center),
-            radius: (*radius) * ((scale_x + scale_y) * 0.5),
+            radius: (*radius) * f32::midpoint(scale_x, scale_y),
             color: color.clone(),
         },
         CommandBody::Line { from, to, color } => CommandBody::Line {

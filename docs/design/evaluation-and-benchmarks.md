@@ -1,6 +1,6 @@
 # Community Computer Use Evaluation & `skydive-lab` Integration Plan
 
-<!-- Last verified: 2026-12-16 -->
+<!-- Last verified: 2026-12-18 -->
 
 ## 1. Four-Tier Community Evaluation Taxonomy
 
@@ -129,3 +129,10 @@ Code Change
 | Suite | Scope | Result | Key Metrics |
 | --- | --- | --- | --- |
 | **G3. `OSWorld-Verified` (`test_small.json` full)** | All 39 tasks across 10 domains (`OpenSkydiveOSWorldAgent` + `skydive-server` on Azure `Standard_D8s_v5` KVM) | **`56.37%` avg score** (`62.8%` on 35 runnable tasks; **`81.8%` across 22 single-app tasks**) | `vs_code` 3/3 (100%), `gimp` 2/2 (100%), `thunderbird` 2/2 (100%), `libreoffice_writer` 1.999/2 (99.9%), `vlc` 1.987/2 (99.3%), `chrome` 3/4 (75%), `libreoffice_calc` 2/3 (66.7%), `libreoffice_impress` 1/2 (50%), `os` 1/2 (50%), `multi_apps` 4/17 (4 external setup unavailable); `0` OOB crashes after adapter recovery fix |
+| **G3. `OSWorld-Verified` (`test_all.json` full 368)** | All 368 tasks across 10 domains (`max_steps=30`, persistent `ws:/responses` + 120s turn deadline, full `trace.jsonl` + `replay.html`) | **`50.23%` avg score** (`180 / 368 = 48.91%` Pass@1; **`51.49%`** avg across 359 runnable tasks) | `thunderbird` 11/15 (73.3%), `os` 17/24 (70.8%), `libreoffice_impress` 31/47 (67.9% avg), `vs_code` 14/23 (60.9%), `libreoffice_writer` 13/23 (60.9% avg), `vlc` 9/17 (58.7% avg), `chrome` 22/45 (48.9%), `gimp` 12/26 (46.2%), `multi_apps` 37/101 (38.6% avg; 8 Google Drive OAuth + 1 Scholar blocked), `libreoffice_calc` 14/47 (29.8%); `test_small` subset `20 / 39 (51.28% Pass@1, 53.81% avg)` |
+
+### 5.4 Windows 11 (`dockurr/windows` KVM Docker, Official `WindowsAgentArena` WAA 154) Baseline
+
+| Suite | Scope | Result | Key Metrics |
+| --- | --- | --- | --- |
+| **G3. `WAA 154` (full 154 tasks, converged)** | All 154 Windows 11 tasks across 12 domains (`1280×800`, `max_steps=30`, `OpenSkydiveOSWorldAgent` + `skydive-server` on Azure `Standard_D8s_v5` KVM, full `trace.jsonl` + `replay.html`) | **`55 / 154` (`35.71% Pass@1`)** (improved from `46 / 154 = 29.87%` Pass-1 after installing LibreOffice 26.8 + Chrome 136+ `--user-data-dir` CDP fix) | `settings` 5/5 (100%), `notepad` 2/2 (100%), `windows_calc` 2/3 (66.7%), `file_explorer` 12/19 (63.2%), `msedge` 6/13 (46.2%), `vs_code` 10/24 (41.7%), `microsoft_paint` 1/3 (33.3%), `chrome` 5/17 (29.4%, up from 1/17), `vlc` 6/21 (28.6%), `clock` 1/4 (25.0%), `libreoffice_writer` 3/19 (15.8%, up from 0/19), `libreoffice_calc` 2/24 (8.3%, up from 0/24) |
