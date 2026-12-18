@@ -479,8 +479,8 @@ mod tests {
 
         // Clicking inside secondary thumbnail switches display to 1.
         let thumb = layout.thumbnails[0];
-        let mid_x = (thumb.norm_x0 + thumb.norm_x1) * 0.5;
-        let mid_y = (thumb.norm_y0 + thumb.norm_y1) * 0.5;
+        let mid_x = f32::midpoint(thumb.norm_x0, thumb.norm_x1);
+        let mid_y = f32::midpoint(thumb.norm_y0, thumb.norm_y1);
         match layout.resolve_point(Point::new(mid_x, mid_y)) {
             ComposedHit::SwitchDisplay {
                 display_id,

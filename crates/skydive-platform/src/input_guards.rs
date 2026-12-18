@@ -13,6 +13,7 @@ pub fn needs_period_substitution_guard(text: &str) -> bool {
 /// Checks whether the OS currently enforces system-wide Secure Event Input (for example a macOS
 /// password prompt, sudo TTY, or locked keychain dialog).
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 pub fn is_os_secure_input_enabled() -> bool {
     #[link(name = "Carbon", kind = "framework")]
     unsafe extern "C" {

@@ -280,8 +280,11 @@ impl CopilotResponsesClient {
             );
         }
 
-        let (stream, _resp) = connect_async(req)
+        let (stream, _resp) = tokio::time::timeout(Duration::from_secs(30), connect_async(req))
             .await
+            .map_err(|_| {
+                CopilotClientError::StreamError("ws connect timed out after 30s".to_owned())
+            })?
             .map_err(|e| CopilotClientError::StreamError(format!("ws connect failed: {e}")))?;
         Ok(PersistentWs {
             stream,
@@ -326,11 +329,25 @@ impl CopilotResponsesClient {
 
         let started = Instant::now();
         let conn = guard.as_mut().expect("ws connection initialized");
-        if let Err(err) = conn.stream.send(WsMessage::Text(wire_text.into())).await {
-            *guard = None;
-            return Err(CopilotClientError::StreamError(format!(
-                "ws send failed: {err}"
-            )));
+        match tokio::time::timeout(
+            Duration::from_secs(30),
+            conn.stream.send(WsMessage::Text(wire_text.into())),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                *guard = None;
+                return Err(CopilotClientError::StreamError(format!(
+                    "ws send failed: {err}"
+                )));
+            }
+            Err(_) => {
+                *guard = None;
+                return Err(CopilotClientError::StreamError(
+                    "ws send timed out after 30s".to_owned(),
+                ));
+            }
         }
         conn.last_activity = Instant::now();
 
@@ -339,9 +356,22 @@ impl CopilotResponsesClient {
         let mut first_token_at: Option<Instant> = None;
         let mut first_line_ms: Option<u32> = None;
         let mut usage = ResponseUsage::default();
+        let mut completed = false;
+        let turn_deadline = tokio::time::Instant::now() + Duration::from_secs(120);
 
-        while let Some(frame) = conn.stream.next().await {
-            let msg = match frame {
+        loop {
+            let next_frame = match tokio::time::timeout_at(turn_deadline, conn.stream.next()).await
+            {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                Err(_) => {
+                    *guard = None;
+                    return Err(CopilotClientError::StreamError(
+                        "ws turn timed out after 120s".to_owned(),
+                    ));
+                }
+            };
+            let msg = match next_frame {
                 Ok(m) => m,
                 Err(err) => {
                     *guard = None;
@@ -390,7 +420,10 @@ impl CopilotResponsesClient {
                                 }
                             }
                         }
-                        "response.completed" | "response.done" => {
+                        "response.completed"
+                        | "response.done"
+                        | "response.incomplete"
+                        | "response.cancelled" => {
                             if let Some(u) = val
                                 .get("response")
                                 .and_then(|r| r.get("usage"))
@@ -410,6 +443,7 @@ impl CopilotResponsesClient {
                                     .and_then(serde_json::Value::as_u64)
                                     .unwrap_or(0);
                             }
+                            completed = true;
                             break;
                         }
                         "error" | "response.failed" => {
@@ -436,6 +470,13 @@ impl CopilotResponsesClient {
                 }
                 _ => {}
             }
+        }
+
+        if !completed {
+            *guard = None;
+            return Err(CopilotClientError::StreamError(
+                "ws stream ended before response.completed".to_owned(),
+            ));
         }
 
         if let Some(tail_cmd) = dsl.finish() {
@@ -533,8 +574,14 @@ impl CopilotResponsesClient {
         let mut first_line_ms: Option<u32> = None;
         let mut usage = ResponseUsage::default();
         let mut byte_stream = resp.bytes_stream();
+        let turn_deadline = tokio::time::Instant::now() + Duration::from_secs(120);
 
-        while let Some(chunk_res) = byte_stream.next().await {
+        while let Some(chunk_res) = tokio::time::timeout_at(turn_deadline, byte_stream.next())
+            .await
+            .map_err(|_| {
+                CopilotClientError::StreamError("http2 sse turn timed out after 120s".to_owned())
+            })?
+        {
             let chunk = chunk_res?;
             let text = String::from_utf8_lossy(&chunk);
             for ev in sse.push_chunk(&text) {
