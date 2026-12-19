@@ -310,6 +310,7 @@ const fn is_non_mutating_command(command: &CommandBody) -> bool {
             | CommandBody::VerifyUia { .. }
             | CommandBody::Inspect
             | CommandBody::Done { .. }
+            | CommandBody::Fail { .. }
             | CommandBody::Label { .. }
             | CommandBody::Box { .. }
             | CommandBody::Circle { .. }

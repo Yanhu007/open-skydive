@@ -22,7 +22,9 @@ pub use device_auth::{
     HostRpcTokenProvider, TOKEN_REFRESH_LEAD_MS,
 };
 pub use kv_cache::{
-    ConversationPrefix, DEFAULT_COMPACTION_INTERVAL, SKYDIVE_SYSTEM_PROMPT, TemporalVisionBundle,
+    ConversationPrefix, DEFAULT_COMPACTION_INTERVAL, SKYDIVE_SYSTEM_PROMPT,
+    SKYDIVE_SYSTEM_PROMPT_LINUX, SKYDIVE_SYSTEM_PROMPT_MACOS, SKYDIVE_SYSTEM_PROMPT_WINDOWS,
+    TemporalVisionBundle, system_prompt_for_os,
 };
 pub use providers::{
     MultiProviderClient, ProviderKind, ProviderPreset, ProviderSpec, WireApiStyle,
@@ -60,8 +62,9 @@ mod tests {
         let snap1 = input1[1].clone();
 
         prefix.append_completed_step("Excel", "click(318,942)", 88);
-        prefix.append_nack("modal_detected", "cmd-4");
         assert_eq!(prefix.reasoning_effort(), ReasoningEffort::Low);
+        prefix.append_nack("modal_detected", "cmd-4");
+        assert_eq!(prefix.reasoning_effort(), ReasoningEffort::Medium);
 
         let (p2, _) = prefix.build_responses_payload(&bundle);
         let input2 = p2["input"].as_array().unwrap();
@@ -77,7 +80,7 @@ mod tests {
         // Only the final tail item contains the 3-image temporal bundle.
         let tail_str = serde_json::to_string(&input2[4]).unwrap();
         assert!(tail_str.contains("input_image"));
-        assert_eq!(p2["reasoning"]["effort"], "low");
+        assert_eq!(p2["reasoning"]["effort"], "medium");
 
         // Empty image buffers must never produce invalid `data:image/webp;base64,` URLs.
         let empty_bundle = TemporalVisionBundle {
@@ -88,6 +91,28 @@ mod tests {
         };
         let (p_empty, has_vision_empty) = prefix.build_responses_payload(&empty_bundle);
         assert!(!has_vision_empty);
+        assert!(
+            serde_json::to_string(&p_empty)
+                .unwrap()
+                .contains("input_text")
+        );
+
+        // Dynamic target_os prompt dispatch must work independent of host compilation OS.
+        assert_eq!(
+            system_prompt_for_os(Some("windows")),
+            SKYDIVE_SYSTEM_PROMPT_WINDOWS
+        );
+        assert_eq!(
+            system_prompt_for_os(Some("linux")),
+            SKYDIVE_SYSTEM_PROMPT_LINUX
+        );
+        assert_eq!(
+            system_prompt_for_os(Some("macos")),
+            SKYDIVE_SYSTEM_PROMPT_MACOS
+        );
+        assert!(SKYDIVE_SYSTEM_PROMPT_WINDOWS.contains("Windows"));
+        assert!(SKYDIVE_SYSTEM_PROMPT_LINUX.contains("Linux"));
+        assert!(SKYDIVE_SYSTEM_PROMPT_MACOS.contains("macOS"));
         assert!(
             !serde_json::to_string(&p_empty)
                 .unwrap()

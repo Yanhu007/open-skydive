@@ -387,6 +387,9 @@ pub enum ClientEvent {
         /// If `true`, this is an incremental mid-utterance voice clause ("Act While You Speak").
         #[serde(default)]
         partial: bool,
+        /// Optional target OS identifier (`"windows"`, `"linux"`, `"macos"`) for cross-OS remote sessions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_os: Option<String>,
     },
     /// Signals that the user began speaking again (full-duplex barge-in), cancelling pending
     /// queued actions immediately so the new voice instruction takes priority.
@@ -504,6 +507,7 @@ mod tests {
             mode: ExecutionMode::Act,
             steer: true,
             partial: false,
+            target_os: Some("windows".to_owned()),
         };
         let cli_json = serde_json::to_string(&cli).unwrap();
         assert!(cli_json.contains("\"type\":\"input.text.append\""));

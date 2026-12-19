@@ -151,6 +151,7 @@ impl SidecarMcpBackend {
                     mode,
                     steer,
                     partial: false,
+                    target_os: Some(std::env::consts::OS.to_owned()),
                 })
                 .await
             {
@@ -497,6 +498,9 @@ fn serialize_overlay_command(task_id: &str, cmd: &skydive_proto::CommandBody) ->
         })),
         CommandBody::Done { summary } => Some(json!({
             "task_id": task_id, "kind": "done", "label": summary
+        })),
+        CommandBody::Fail { reason } => Some(json!({
+            "task_id": task_id, "kind": "fail", "label": reason
         })),
         _ => None,
     }

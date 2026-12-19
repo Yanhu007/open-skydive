@@ -127,6 +127,7 @@ impl DesktopCommandHandle {
                 mode,
                 steer,
                 partial: false,
+                target_os: Some(std::env::consts::OS.to_owned()),
             })
             .await
             .map_err(|_| TransportError::Closed)
@@ -248,6 +249,7 @@ impl DesktopSessionController {
                 mode,
                 steer,
                 partial: false,
+                target_os: Some(std::env::consts::OS.to_owned()),
             })
             .await
     }

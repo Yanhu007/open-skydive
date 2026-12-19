@@ -120,6 +120,11 @@ pub enum CommandBody {
         /// Completion summary.
         summary: String,
     },
+    /// Abort current goal as infeasible/impossible with a concise explanation.
+    Fail {
+        /// Failure / infeasibility reason.
+        reason: String,
+    },
     /// Floating status pill or callout badge near an optional point.
     Label {
         /// Callout or status text.
@@ -259,6 +264,9 @@ pub fn parse_dsl_line(raw_line: &str) -> Result<Option<CommandBody>, DslParseErr
         "done" => CommandBody::Done {
             summary: parse_string_arg("done", rest)?,
         },
+        "fail" => CommandBody::Fail {
+            reason: parse_string_arg("fail", rest)?,
+        },
         "label" => parse_label(rest)?,
         "box" => parse_box(rest)?,
         "circle" => parse_circle(rest)?,
@@ -319,6 +327,7 @@ pub fn format_dsl_line(cmd: &CommandBody) -> String {
         CommandBody::Inspect => "inspect".to_owned(),
         CommandBody::Confirm { reason } => format!("confirm {}", quote_json_string(reason)),
         CommandBody::Done { summary } => format!("done {}", quote_json_string(summary)),
+        CommandBody::Fail { reason } => format!("fail {}", quote_json_string(reason)),
         CommandBody::Label { title, at } => match at {
             Some(p) => format!("label {} @{}", quote_json_string(title), format_point(*p)),
             None => format!("label {}", quote_json_string(title)),

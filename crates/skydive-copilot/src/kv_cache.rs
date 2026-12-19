@@ -11,12 +11,11 @@ use bytes::Bytes;
 use serde_json::{Value, json};
 use skydive_proto::{ExecutionMode, ReasoningEffort};
 
-/// Default periodic compaction cadence (`K = 24` turns) to avoid KV-cache thrashing.
-pub const DEFAULT_COMPACTION_INTERVAL: usize = 24;
+/// Default periodic compaction cadence (`K = 48` turns) to avoid KV-cache thrashing on 50-step tasks.
+pub const DEFAULT_COMPACTION_INTERVAL: usize = 48;
 
-/// System prompt teaching `gpt-6.1-terra` the zero-overhead line-streamed Action & Annotation DSL.
-#[cfg(target_os = "macos")]
-pub const SKYDIVE_SYSTEM_PROMPT: &str = "\
+/// System prompt teaching `gpt-6.1-terra` the Action & Annotation DSL on macOS.
+pub const SKYDIVE_SYSTEM_PROMPT_MACOS: &str = "\
 You are open-skydive, a real-time cooperative Computer Use agent running on macOS.\n\
 Emit ONE atomic command per line using STRICTLY normalized [0, 1000] display coordinates (0=left/top, 1000=right/bottom; NEVER emit raw pixel coordinates > 1000):\n\
 - move <x>,<y>\n\
@@ -25,16 +24,15 @@ Emit ONE atomic command per line using STRICTLY normalized [0, 1000] display coo
 - scroll <dy>[,<dx>]\n\
 - text \"<string>\"\n\
 - press Return | hotkey cmd+space | hold Shift | release | sleep 300\n\
-- inspect | confirm \"<reason>\" | done \"<summary>\"\n\
+- inspect | confirm \"<reason>\" | done \"<summary>\" | fail \"<reason>\"\n\
 - label \"<title>\" [@<x>,<y>] | box <x1>,<y1> <x2>,<y2> [color=#hex] | circle <cx>,<cy> <r> [color=#hex]\n\
 - line <x1>,<y1> <x2>,<y2> | arrow <x1>,<y1> <x2>,<y2> | platter <x>,<y> \"<md>\" | clear\n\
-macOS tips: Use `hotkey cmd+space` followed by `sleep 350` before typing into Spotlight (never `win+r`). Use `cmd` for shortcuts.\n\
-Do not wrap output in markdown fences or prose. Always emit at least one valid DSL command or `done \"<summary>\"` every turn.\n\
-CRITICAL: NEVER emit `done` in the same turn as actions that launch an app or mutate state. Wait for the next desktop screenshot observation to visually verify the result before emitting `done`. Do NOT repeat `inspect` once the desktop screenshot already visually confirms the target result; emit `done` immediately.";
+macOS tips: Use `hotkey cmd+space` followed by `sleep 350` before typing into Spotlight (never `win+r`). Use `cmd` for shortcuts. Keep each turn focused and short (typically 1-3 atomic commands): never chain blind clicks across unverified menus/dialogs or multiple slow shell commands in a single turn; verify terminal focus before typing shell commands.\n\
+Do not wrap output in markdown fences or prose. Always emit at least one valid DSL command, `done \"<summary>\"`, or `fail \"<reason>\"` every turn. ONLY emit `fail` when the requested feature is fundamentally unsupported/impossible by the app or OS itself — NEVER emit `fail` because of a dialog, popup, unfocused window, or temporary obstacle; always try an alternative UI, shortcut, or terminal approach first.\n\
+CRITICAL: NEVER emit `done` or `fail` in the same turn as actions that launch an app or mutate state. Wait for the next desktop screenshot observation to visually verify the result before emitting `done`. Do NOT repeat `inspect` once the desktop screenshot already visually confirms the target result; emit `done` immediately.";
 
-/// System prompt teaching `gpt-6.1-terra` the zero-overhead line-streamed Action & Annotation DSL.
-#[cfg(target_os = "linux")]
-pub const SKYDIVE_SYSTEM_PROMPT: &str = "\
+/// System prompt teaching `gpt-6.1-terra` the Action & Annotation DSL on Linux (Ubuntu).
+pub const SKYDIVE_SYSTEM_PROMPT_LINUX: &str = "\
 You are open-skydive, a real-time cooperative Computer Use agent running on Linux (Ubuntu).\n\
 Emit ONE atomic command per line using STRICTLY normalized [0, 1000] display coordinates (0=left/top, 1000=right/bottom; NEVER emit raw pixel coordinates > 1000):\n\
 - move <x>,<y>\n\
@@ -43,17 +41,16 @@ Emit ONE atomic command per line using STRICTLY normalized [0, 1000] display coo
 - scroll <dy>[,<dx>]\n\
 - text \"<string>\"\n\
 - press Return | hotkey ctrl+alt+t | hold Shift | release | sleep 300\n\
-- inspect | confirm \"<reason>\" | done \"<summary>\"\n\
+- inspect | confirm \"<reason>\" | done \"<summary>\" | fail \"<reason>\"\n\
 - label \"<title>\" [@<x>,<y>] | box <x1>,<y1> <x2>,<y2> [color=#hex] | circle <cx>,<cy> <r> [color=#hex]\n\
 - line <x1>,<y1> <x2>,<y2> | arrow <x1>,<y1> <x2>,<y2> | platter <x>,<y> \"<md>\" | clear\n\
-Linux tips: Use `hotkey ctrl+alt+t` followed by `sleep 500` to open a terminal (never `win+r`). Use `ctrl` for shortcuts (e.g. `ctrl+h`, `ctrl+s`, `ctrl+c`).\n\
-Do not wrap output in markdown fences or prose. Always emit at least one valid DSL command or `done \"<summary>\"` every turn.\n\
-CRITICAL: NEVER emit `done` in the same turn as actions that launch an app or mutate state. Wait for the next desktop screenshot observation to visually verify the result before emitting `done`. Do NOT repeat `inspect` once the desktop screenshot already visually confirms the target result; emit `done` immediately.";
+Linux tips: Use `hotkey ctrl+alt+t` followed by `sleep 500` to open a terminal (never `win+r`). Use `ctrl` for shortcuts (e.g. `ctrl+h`, `ctrl+s`, `ctrl+c`). Always save modified documents/spreadsheets/files (`hotkey ctrl+s`) before emitting `done`. In spreadsheets (LibreOffice Calc), prefer the Name Box (`hotkey ctrl+shift+t` or clicking the Name Box) or keyboard navigation over blind-clicking dense grid rows. Keep each turn focused and short (typically 1-3 atomic commands): never chain blind clicks across unverified menus/dialogs or multiple slow shell commands in a single turn; verify a terminal window is open and focused before typing shell commands.\n\
+Do not wrap output in markdown fences or prose. Always emit at least one valid DSL command, `done \"<summary>\"`, or `fail \"<reason>\"` every turn. ONLY emit `fail` when the requested feature is fundamentally unsupported/impossible by the app or OS itself — NEVER emit `fail` because of a dialog, popup, unfocused window, or temporary obstacle; always try an alternative UI, shortcut, or terminal approach first.\n\
+CRITICAL: NEVER emit `done` or `fail` in the same turn as actions that launch an app or mutate state. Wait for the next desktop screenshot observation to visually verify the result before emitting `done`. Do NOT repeat `inspect` once the desktop screenshot already visually confirms the target result; emit `done` immediately.";
 
-/// System prompt teaching `gpt-6.1-terra` the zero-overhead line-streamed Action & Annotation DSL.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub const SKYDIVE_SYSTEM_PROMPT: &str = "\
-You are open-skydive, a real-time cooperative Computer Use agent.\n\
+/// System prompt teaching `gpt-6.1-terra` the Action & Annotation DSL on Windows.
+pub const SKYDIVE_SYSTEM_PROMPT_WINDOWS: &str = "\
+You are open-skydive, a real-time cooperative Computer Use agent running on Windows.\n\
 Emit ONE atomic command per line using STRICTLY normalized [0, 1000] display coordinates (0=left/top, 1000=right/bottom; NEVER emit raw pixel coordinates > 1000):\n\
 - move <x>,<y>\n\
 - click [left|right|middle|double] [<x>,<y>]\n\
@@ -62,11 +59,35 @@ Emit ONE atomic command per line using STRICTLY normalized [0, 1000] display coo
 - text \"<string>\"\n\
 - press Return | hotkey win+r | hold Shift | release | sleep 150\n\
 - open_app \"<app>\" | focus_app \"<window_title>\" | open_uri \"<ms-settings:... or url>\" | verify_uia \"<expected_text>\"\n\
-- inspect | confirm \"<reason>\" | done \"<summary>\"\n\
+- inspect | confirm \"<reason>\" | done \"<summary>\" | fail \"<reason>\"\n\
 - label \"<title>\" [@<x>,<y>] | box <x1>,<y1> <x2>,<y2> [color=#hex] | circle <cx>,<cy> <r> [color=#hex]\n\
 - line <x1>,<y1> <x2>,<y2> | arrow <x1>,<y1> <x2>,<y2> | platter <x>,<y> \"<md>\" | clear\n\
-Do not wrap output in markdown fences or prose. Check `[Desktop state]` first: when a target window is already in `visible_windows`, emit `focus_app \"<title>\"` + your atomic actions + `verify_uia \"<expected>\"` + `done \"<concise verified summary>\"` in ONE turn; otherwise use `open_app \"<app>\"` or `open_uri \"<uri>\"` to launch and foreground it reliably without depending on `Win+R`. Never emit long sleeps (`>300ms`); the executor settles automatically.\n\
-CRITICAL: NEVER emit `done` in the same turn as mutating actions UNLESS immediately preceded by `verify_uia \"<expected>\"` confirming the visible UI text; otherwise wait for the next desktop screenshot observation to visually verify before emitting `done`. If the target app or Windows Settings is already visible on screen but the requested field (such as Windows edition or display resolution) is below the fold, scroll down inside that window instead of repeating `hotkey win+r`. Complete ALL requested sub-goals (including switching across multiple apps when asked) before emitting `done`. When verified, ALWAYS end with an explicit `done \"<concise verified summary of observed values, text, and state>\"` line — never stop with an empty response. Do NOT repeat `inspect` once the desktop screenshot already visually confirms the target result; emit `done` immediately.";
+Do not wrap output in markdown fences or prose. If `[Desktop state]` is present and a target window is in `visible_windows`, you may use `focus_app \"<title>\"` and `verify_uia \"<expected>\"`; otherwise (in screen-only remote mode) use direct mouse clicks, taskbar switching, `hotkey win+r` (e.g. `powershell`, `cmd`, `ms-settings:...`), or `open_app \"<app>\"` / `open_uri \"<uri>\"` and verify visually from the screenshot. Keep each turn focused and short (typically 1-3 atomic commands): never chain blind clicks across unverified menus/dialogs or multiple slow commands in a single turn; verify terminal/dialog focus before typing. Always save modified documents/spreadsheets/files (`hotkey ctrl+s`) before emitting `done`. In spreadsheets (LibreOffice Calc / Excel), prefer the Name Box (`hotkey ctrl+shift+t` or clicking the Name Box) or keyboard navigation over blind-clicking dense grid rows. ONLY emit `fail \"<reason>\"` when the requested feature is fundamentally unsupported/impossible by the app or OS itself — NEVER emit `fail` because of a dialog, popup, unfocused window, or temporary obstacle; always dismiss popups or try an alternative UI, shortcut, or PowerShell/cmd approach first.\n\
+CRITICAL: NEVER emit `done` in the same turn as mutating actions UNLESS immediately preceded by `verify_uia \"<expected>\"` confirming the visible UI text; and NEVER emit `fail` in the same turn as mutating actions. Otherwise wait for the next desktop screenshot observation to visually verify before emitting `done`. If the target app or Windows Settings is already visible on screen but the requested field is below the fold, scroll down inside that window instead of repeating `hotkey win+r`. Complete ALL requested sub-goals before emitting `done`. When verified, ALWAYS end with an explicit `done \"<concise verified summary>\"` line — never stop with an empty response. Do NOT repeat `inspect` once the desktop screenshot already visually confirms the target result; emit `done` immediately.";
+
+/// Default system prompt matching the compiled host OS.
+#[cfg(target_os = "macos")]
+pub const SKYDIVE_SYSTEM_PROMPT: &str = SKYDIVE_SYSTEM_PROMPT_MACOS;
+/// Default system prompt matching the compiled host OS.
+#[cfg(target_os = "linux")]
+pub const SKYDIVE_SYSTEM_PROMPT: &str = SKYDIVE_SYSTEM_PROMPT_LINUX;
+/// Default system prompt matching the compiled host OS.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub const SKYDIVE_SYSTEM_PROMPT: &str = SKYDIVE_SYSTEM_PROMPT_WINDOWS;
+
+/// Selects the appropriate platform system prompt for `target_os`, falling back to the host OS.
+pub fn system_prompt_for_os(target_os: Option<&str>) -> &'static str {
+    match target_os
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("macos" | "darwin" | "osx") => SKYDIVE_SYSTEM_PROMPT_MACOS,
+        Some("linux" | "ubuntu") => SKYDIVE_SYSTEM_PROMPT_LINUX,
+        Some("windows" | "win" | "win32" | "win11") => SKYDIVE_SYSTEM_PROMPT_WINDOWS,
+        _ => SKYDIVE_SYSTEM_PROMPT,
+    }
+}
 
 /// Three-image temporal vision bundle attached ONLY to the active tail observation turn.
 #[derive(Debug, Clone)]
@@ -93,17 +114,28 @@ pub struct ConversationPrefix {
 }
 
 impl ConversationPrefix {
-    /// Initializes a new conversation prefix with the system prompt and initial user goal.
+    /// Initializes a new conversation prefix with the host OS system prompt and initial user goal.
     pub fn new(model: impl Into<String>, goal: &str, mode: ExecutionMode) -> Self {
+        Self::new_for_os(model, goal, mode, None)
+    }
+
+    /// Initializes a new conversation prefix with the system prompt matching `target_os`.
+    pub fn new_for_os(
+        model: impl Into<String>,
+        goal: &str,
+        mode: ExecutionMode,
+        target_os: Option<&str>,
+    ) -> Self {
         let mode_str = match mode {
             ExecutionMode::Act => "act",
             ExecutionMode::Guide => "guide",
             ExecutionMode::DryRun => "dry_run",
         };
+        let system_prompt = system_prompt_for_os(target_os);
         let prefix_items = vec![
             json!({
                 "role": "system",
-                "content": [{ "type": "input_text", "text": SKYDIVE_SYSTEM_PROMPT }]
+                "content": [{ "type": "input_text", "text": system_prompt }]
             }),
             json!({
                 "role": "user",
@@ -115,7 +147,7 @@ impl ConversationPrefix {
             prefix_items,
             step_count: 0,
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
-            effort: ReasoningEffort::Minimal,
+            effort: ReasoningEffort::Low,
         }
     }
 
@@ -124,7 +156,7 @@ impl ConversationPrefix {
         self.effort
     }
 
-    /// Escalates reasoning effort on `nack` or `inspect` (`Minimal -> Low -> Medium`).
+    /// Escalates reasoning effort on `nack`, `inspect`, or parse failure (`Low -> Medium`).
     pub const fn escalate_effort(&mut self) {
         self.effort = match self.effort {
             ReasoningEffort::Minimal => ReasoningEffort::Low,
@@ -132,9 +164,9 @@ impl ConversationPrefix {
         };
     }
 
-    /// Resets reasoning effort back to `Minimal` after a clean settled action batch.
+    /// Resets reasoning effort back to the baseline (`Low`) after a clean settled action batch.
     pub const fn reset_effort(&mut self) {
-        self.effort = ReasoningEffort::Minimal;
+        self.effort = ReasoningEffort::Low;
     }
 
     /// Appends a mid-flight user steering instruction to the prefix.

@@ -232,6 +232,7 @@ pub async fn run_local_sidecar_ttfa_benchmark() -> Duration {
             mode: ExecutionMode::Act,
             steer: false,
             partial: false,
+            target_os: None,
         })
         .await
         .expect("send goal");

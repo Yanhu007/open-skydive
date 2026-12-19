@@ -128,6 +128,7 @@ def dsl_command_to_pyautogui(
     cmd: Dict[str, Any],
     screen_width: int = 1920,
     screen_height: int = 1080,
+    target_os: str = "linux",
 ) -> Optional[str]:
     """Translates an `open-skydive` `CommandBody` JSON dict into an OSWorld/WAA `pyautogui` string."""
     kind = cmd.get("kind")
@@ -162,19 +163,32 @@ def dsl_command_to_pyautogui(
     if kind == "text":
         content = str(cmd.get("content", ""))
         normalized = content.replace("\r\n", "\n").replace("\r", "\n")
-        if "\n" not in normalized:
+        if "\n" not in normalized and "\t" not in normalized:
             return f"pyautogui.write({normalized!r}, interval=0.01)"
         parts: List[str] = []
         lines = normalized.split("\n")
         for idx, line in enumerate(lines):
-            if line:
+            if "\t" in line:
+                cells = line.split("\t")
+                for c_idx, cell in enumerate(cells):
+                    if cell:
+                        parts.append(f"pyautogui.write({cell!r}, interval=0.01)")
+                    if c_idx < len(cells) - 1:
+                        parts.append("pyautogui.press('tab')")
+            elif line:
                 parts.append(f"pyautogui.write({line!r}, interval=0.01)")
             if idx < len(lines) - 1:
                 parts.append("pyautogui.press('enter')")
         return "; ".join(parts) if parts else None
 
     if kind == "press":
-        key = _map_key(str(cmd.get("key", "")))
+        raw_key = str(cmd.get("key", "")).strip()
+        if "+" in raw_key:
+            keys = [_map_key(k) for k in raw_key.split("+") if k.strip()]
+            if len(keys) >= 2:
+                args = ", ".join(repr(k) for k in keys)
+                return f"pyautogui.hotkey({args})"
+        key = _map_key(raw_key)
         return f"pyautogui.press({key!r})"
 
     if kind == "hotkey":
@@ -186,8 +200,45 @@ def dsl_command_to_pyautogui(
         ms = int(cmd.get("ms", 300))
         return f"time.sleep({ms / 1000.0:.3f})"
 
+    if kind == "open_app":
+        target = str(cmd.get("target", "")).strip()
+        if not target:
+            return None
+        if target_os.lower() == "windows":
+            return (
+                f"pyautogui.hotkey('win', 'r'); time.sleep(0.400); "
+                f"pyautogui.write({target!r}, interval=0.01); "
+                f"pyautogui.press('enter'); time.sleep(0.800)"
+            )
+        if target.lower() in ("terminal", "gnome-terminal", "bash", "sh", "xterm", "konsole"):
+            return "pyautogui.hotkey('ctrl', 'alt', 't'); time.sleep(0.800)"
+        return (
+            f"pyautogui.hotkey('alt', 'f2'); time.sleep(0.400); "
+            f"pyautogui.write({target!r}, interval=0.01); "
+            f"pyautogui.press('enter'); time.sleep(0.800)"
+        )
+
+    if kind == "open_uri":
+        uri = str(cmd.get("uri", "")).strip()
+        if not uri:
+            return None
+        if target_os.lower() == "windows":
+            return (
+                f"pyautogui.hotkey('win', 'r'); time.sleep(0.400); "
+                f"pyautogui.write({uri!r}, interval=0.01); "
+                f"pyautogui.press('enter'); time.sleep(0.800)"
+            )
+        return (
+            f"pyautogui.hotkey('ctrl', 'l'); time.sleep(0.250); "
+            f"pyautogui.write({uri!r}, interval=0.01); "
+            f"pyautogui.press('enter'); time.sleep(0.800)"
+        )
+
     if kind == "done":
         return "DONE"
+
+    if kind == "fail":
+        return "FAIL"
 
     if kind in ("inspect", "confirm"):
         return "WAIT"
@@ -205,15 +256,19 @@ class OpenSkydiveOSWorldAgent:
         screen_width: int = 1920,
         screen_height: int = 1080,
         auto_approve_sandbox: bool = False,
+        target_os: str = "linux",
     ) -> None:
         self.server_ws_url = server_ws_url
         self.screen_width = screen_width
         self.screen_height = screen_height
         self.auto_approve_sandbox = auto_approve_sandbox
+        self.target_os = target_os
         self._ws: Any = None
         self._step_seq = 0
         self._goal_submitted = False
         self._pending_batch_error: Optional[str] = None
+        self._last_actions_sig: Optional[Tuple[str, ...]] = None
+        self._repeat_action_count: int = 0
         self.last_safety_events: List[Dict[str, Any]] = []
 
     def reset(self, _logger: Any = None) -> None:
@@ -230,6 +285,8 @@ class OpenSkydiveOSWorldAgent:
         self._step_seq = 0
         self._goal_submitted = False
         self._pending_batch_error = None
+        self._last_actions_sig = None
+        self._repeat_action_count = 0
 
     def _ensure_connected(self) -> None:
         if self._ws is not None:
@@ -270,6 +327,7 @@ class OpenSkydiveOSWorldAgent:
                         "text": instruction,
                         "mode": "act",
                         "steer": False,
+                        "target_os": self.target_os,
                     }
                 )
             )
@@ -314,9 +372,26 @@ class OpenSkydiveOSWorldAgent:
                     cmd = upd.get("command")
                     if upd.get("op") == "ready" and isinstance(cmd, dict):
                         raw_commands.append(cmd)
+                        cmd_kind = cmd.get("kind")
+                        if cmd_kind in ("focus_app", "verify_uia", "inspect"):
+                            self._pending_batch_error = (
+                                f"`{cmd_kind}` is unavailable in remote screen-only mode; "
+                                "use direct mouse/keyboard actions (click window/taskbar, hotkeys) "
+                                "or verify visually from the screenshot"
+                            )
+                            continue
+                        if cmd_kind == "confirm" and self.auto_approve_sandbox:
+                            self._pending_batch_error = (
+                                "`confirm` is not needed in autonomous sandbox mode; "
+                                "emit direct mouse/keyboard actions to inspect or complete the goal"
+                            )
+                            continue
                         try:
                             act = dsl_command_to_pyautogui(
-                                cmd, self.screen_width, self.screen_height
+                                cmd,
+                                self.screen_width,
+                                self.screen_height,
+                                target_os=self.target_os,
                             )
                             if act is not None:
                                 actions.append(act)
@@ -350,4 +425,17 @@ class OpenSkydiveOSWorldAgent:
 
         if not actions:
             actions.append("WAIT")
+
+        if actions not in (["DONE"], ["FAIL"]):
+            sig = tuple(actions)
+            if sig == self._last_actions_sig:
+                self._repeat_action_count += 1
+            else:
+                self._last_actions_sig = sig
+                self._repeat_action_count = 1
+            if self._repeat_action_count >= 3 and self._pending_batch_error is None:
+                self._pending_batch_error = (
+                    f"stuck_loop: repeated the exact same action {self._repeat_action_count} times "
+                    "without completing the goal; try a different UI element, shortcut, or approach"
+                )
         return json.dumps(raw_commands), actions

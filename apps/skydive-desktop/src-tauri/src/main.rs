@@ -127,7 +127,7 @@ fn parse_cli_options() -> CliOptions {
     let mut goal = None;
     let mut exit_on_done = false;
     let mut record_video = false;
-    let mut max_steps = 30u32;
+    let mut max_steps = 50u32;
     let mut overlay_daemon = false;
     let mut overlay_port = 19425u16;
     let mut i = 0;
@@ -146,7 +146,7 @@ fn parse_cli_options() -> CliOptions {
                 i += 1;
             }
             "--max-steps" if i + 1 < args.len() => {
-                max_steps = args[i + 1].parse().unwrap_or(30);
+                max_steps = args[i + 1].parse().unwrap_or(50);
                 i += 2;
             }
             "--overlay-daemon" => {

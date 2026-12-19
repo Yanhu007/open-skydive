@@ -12,12 +12,75 @@ use skydive_guardian::{ActionContext, GuardianEngine};
 use skydive_proto::{
     AxDiffTracker, ClientEvent, CommandBody, CommandUpdate, CommandUpdateOp, InspectScope,
     SafetyOutcome, SafetyTier, ServerEvent, ServerMode, SessionCapabilities, format_ax_diff,
+    format_dsl_line,
 };
 use skydive_transport::{ServerTransport, TransportError};
 use tokio::sync::mpsc;
 
 use crate::instant_router::InstantRouter;
 use crate::turn_runner::TurnRunner;
+
+/// Hard per-turn cap on mutating desktop actions to prevent blind speculative over-batching.
+const MAX_MUTATING_ACTIONS_PER_TURN: usize = 6;
+
+fn is_window_launch_hotkey(keys: &[String]) -> bool {
+    let lower: Vec<String> = keys.iter().map(|k| k.to_ascii_lowercase()).collect();
+    let has = |k: &str| lower.iter().any(|x| x == k);
+    // Terminal / app switcher shortcuts always change active window focus.
+    (has("ctrl") && has("alt") && has("t"))
+        || ((has("alt") || has("cmd") || has("command") || has("super") || has("win"))
+            && has("tab"))
+}
+
+fn is_run_dialog_hotkey(keys: &[String]) -> bool {
+    let lower: Vec<String> = keys.iter().map(|k| k.to_ascii_lowercase()).collect();
+    let has = |k: &str| lower.iter().any(|x| x == k);
+    ((has("win") || has("super") || has("meta") || has("cmd") || has("command")) && has("r"))
+        || ((has("cmd") || has("command")) && has("space"))
+}
+
+/// Counts embedded `\t` / `\n` cell/line transitions inside a `text` payload toward the per-turn
+/// mutation budget and truncates at a separator boundary when the payload exceeds `remaining`.
+fn cap_text_separators(content: &mut String, remaining: usize) -> (usize, bool) {
+    let max_seps = remaining.saturating_sub(1);
+    let mut seen_seps = 0usize;
+    for (idx, ch) in content.char_indices() {
+        if ch == '\t' || ch == '\n' {
+            if seen_seps == max_seps {
+                let cut = if ch == '\n' && idx > 0 && content.as_bytes()[idx - 1] == b'\r' {
+                    idx - 1
+                } else {
+                    idx
+                };
+                content.truncate(cut);
+                return (remaining, true);
+            }
+            seen_seps += 1;
+        }
+    }
+    (1 + seen_seps, false)
+}
+
+/// Formats a dispatched command as a compact single-line DSL record for append-only step history.
+fn compact_dsl_for_history(cmd: &CommandBody) -> Option<String> {
+    const MAX_LEN: usize = 160;
+    if matches!(
+        cmd,
+        CommandBody::Sleep { .. }
+            | CommandBody::Label { .. }
+            | CommandBody::Box { .. }
+            | CommandBody::Ink { .. }
+    ) {
+        return None;
+    }
+    let formatted = format_dsl_line(cmd);
+    if formatted.chars().count() <= MAX_LEN {
+        Some(formatted)
+    } else {
+        let truncated: String = formatted.chars().take(MAX_LEN).collect();
+        Some(format!("{truncated}..."))
+    }
+}
 
 /// Configuration for a [`SessionActor`].
 #[derive(Debug, Clone)]
@@ -75,6 +138,8 @@ pub struct SessionActor {
     latest_action_ctx: ActionContext,
     ax_diff_tracker: AxDiffTracker,
     pending_inspect_summary: Option<String>,
+    last_turn_dsl: Vec<String>,
+    last_turn_truncated_count: usize,
     batch_seq: u64,
     command_seq: u64,
     frame_seq: u64,
@@ -103,6 +168,8 @@ impl SessionActor {
             latest_action_ctx: ActionContext::default(),
             ax_diff_tracker: AxDiffTracker::new(),
             pending_inspect_summary: None,
+            last_turn_dsl: Vec::new(),
+            last_turn_truncated_count: 0,
             batch_seq: 0,
             command_seq: 0,
             frame_seq: 0,
@@ -135,6 +202,7 @@ impl SessionActor {
                     mode,
                     steer,
                     partial,
+                    target_os,
                 } => {
                     self.submission_seq += 1;
                     let sub_id = if submission_id.is_empty() {
@@ -169,10 +237,11 @@ impl SessionActor {
                         }
                     } else {
                         self.goal_completed = false;
-                        self.prefix = Some(ConversationPrefix::new(
+                        self.prefix = Some(ConversationPrefix::new_for_os(
                             self.config.model.clone(),
                             &text,
                             mode,
+                            target_os.as_deref(),
                         ));
                     }
 
@@ -225,7 +294,7 @@ impl SessionActor {
                                 r.error.as_ref().map(|e| format!("{}:{e}", r.command_id))
                             })
                             .collect();
-                        let summary = if errors.is_empty() {
+                        let status_part = if errors.is_empty() {
                             format!("{ok_count}/{} ok", results.len())
                         } else {
                             format!(
@@ -234,12 +303,24 @@ impl SessionActor {
                                 errors.join("; ")
                             )
                         };
+                        let actions = std::mem::take(&mut self.last_turn_dsl);
+                        let was_truncated = std::mem::take(&mut self.last_turn_truncated_count) > 0;
+                        let summary = if actions.is_empty() {
+                            status_part
+                        } else {
+                            let mut actions_str = actions.join("; ");
+                            if was_truncated {
+                                actions_str.push_str(" [truncated]");
+                            }
+                            format!("{actions_str} ({status_part})")
+                        };
                         let app = self
                             .latest_action_ctx
                             .target_app
                             .as_deref()
                             .unwrap_or("unknown");
                         prefix.append_completed_step(app, &summary, settled_in_ms);
+                        prefix.compact_if_due(16);
                         if errors.is_empty() {
                             prefix.reset_effort();
                         } else {
@@ -416,9 +497,9 @@ impl SessionActor {
 
     #[allow(clippy::too_many_lines)]
     async fn execute_streaming_turn(&mut self) -> Result<(), TransportError> {
-        let Some(prefix) = self.prefix.clone() else {
+        if self.prefix.is_none() {
             return Ok(());
-        };
+        }
 
         let frame = self.transport.try_take_screen_frame();
         let capture_ntp_ms = frame.as_ref().map_or(0, |f| f.capture_ntp_ms);
@@ -428,19 +509,9 @@ impl SessionActor {
             .map_or_else(Bytes::new, |f| f.webp_bytes.clone());
         let crop_webp = self.transport.try_take_cursor_crop().map(|c| c.webp_bytes);
 
-        let include_prev = prefix.reasoning_effort() != skydive_proto::ReasoningEffort::Minimal;
-        let tail = TemporalVisionBundle {
-            prev_keyframe_webp: if include_prev {
-                self.prev_keyframe_webp.clone()
-            } else {
-                None
-            },
-            curr_screen_webp: curr_webp.clone(),
-            cursor_crop_2x_webp: crop_webp,
-            inspect_summary: self.pending_inspect_summary.take(),
-        };
+        let prev_webp = self.prev_keyframe_webp.clone();
         if !curr_webp.is_empty() {
-            self.prev_keyframe_webp = Some(curr_webp);
+            self.prev_keyframe_webp = Some(curr_webp.clone());
         }
 
         self.batch_seq += 1;
@@ -456,121 +527,206 @@ impl SessionActor {
         };
         let mut first_action_ms: Option<u64> = None;
 
-        let (tx, mut rx) = mpsc::channel(32);
-        let runner = Arc::clone(&self.runner);
-        let turn_handle = tokio::spawn(async move { runner.stream_turn(&prefix, &tail, tx).await });
-        let mut saw_inspect = false;
-        let mut saw_non_inspect = false;
-        let mut saw_mutating_action = false;
-        let mut saw_local_verify = false;
+        for attempt in 0..2 {
+            let Some(prefix) = self.prefix.clone() else {
+                return Ok(());
+            };
+            self.last_turn_dsl.clear();
+            self.last_turn_truncated_count = 0;
+            let tail = TemporalVisionBundle {
+                prev_keyframe_webp: prev_webp.clone(),
+                curr_screen_webp: curr_webp.clone(),
+                cursor_crop_2x_webp: crop_webp.clone(),
+                inspect_summary: self.pending_inspect_summary.take(),
+            };
 
-        while let Some(item) = rx.recv().await {
-            match item {
-                StreamedTurnItem::Command(cmd) => {
-                    if first_action_ms.is_none() {
-                        first_action_ms =
-                            Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-                    }
-                    // Hard guard: never accept a speculative `done` in the same turn as mutating
-                    // desktop actions unless preceded by an explicit local `verify_uia` assertion.
-                    if matches!(cmd, CommandBody::Done { .. })
-                        && saw_mutating_action
-                        && !saw_local_verify
-                    {
-                        continue;
-                    }
-                    if matches!(cmd, CommandBody::VerifyUia { .. }) {
-                        saw_local_verify = true;
-                    }
-                    if matches!(
-                        cmd,
-                        CommandBody::Click { .. }
-                            | CommandBody::ClickElement { .. }
-                            | CommandBody::Drag { .. }
-                            | CommandBody::Text { .. }
-                            | CommandBody::TextElement { .. }
-                            | CommandBody::FocusElement { .. }
-                            | CommandBody::Press { .. }
-                            | CommandBody::Hotkey { .. }
-                            | CommandBody::OpenApp { .. }
-                            | CommandBody::FocusApp { .. }
-                            | CommandBody::OpenUri { .. }
-                    ) {
-                        saw_mutating_action = true;
-                        saw_local_verify = false;
-                    }
-                    if matches!(cmd, CommandBody::Inspect) {
-                        // Throttle redundant `inspect` emissions within the same streamed turn.
-                        if saw_inspect {
-                            continue;
-                        }
-                        saw_inspect = true;
-                        // Hard guard: suppress consecutive inspect-only loops after 2 turns.
-                        if self.consecutive_inspect_turns >= 2 {
-                            self.pending_inspect_summary = Some(
-                                "Guard: consecutive inspect limit reached. Rely on the current desktop screenshot and previously returned UIA nodes; perform the next action or emit `done` now."
-                                    .to_owned(),
+            let (tx, mut rx) = mpsc::channel(32);
+            let runner = Arc::clone(&self.runner);
+            let turn_handle =
+                tokio::spawn(async move { runner.stream_turn(&prefix, &tail, tx).await });
+            let mut saw_inspect = false;
+            let mut saw_non_inspect = false;
+            let mut saw_mutating_action = false;
+            let mut saw_local_verify = false;
+            let mut mutating_action_count: usize = 0;
+            let mut awaiting_run_dialog_enter = false;
+            let mut saw_text_this_turn = false;
+            let mut batch_truncated = false;
+            let mut truncated_commands_dropped = false;
+            let mut parse_errors: Vec<String> = Vec::new();
+            let mut completed_telemetry: Option<ServerEvent> = None;
+
+            while let Some(item) = rx.recv().await {
+                match item {
+                    StreamedTurnItem::Command(mut cmd) => {
+                        if first_action_ms.is_none() {
+                            first_action_ms = Some(
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                             );
+                        }
+                        // Hard guard: once a turn hits the per-turn mutation cap or crosses an
+                        // app/window-launch boundary, drop speculative trailing commands so the
+                        // model observes the settled screenshot before continuing.
+                        if batch_truncated {
+                            truncated_commands_dropped = true;
                             continue;
                         }
-                    } else {
-                        saw_non_inspect = true;
+                        // Hard guard: never accept a speculative `done` or `fail` in the same turn as
+                        // mutating desktop actions unless `done` is preceded by an explicit local
+                        // `verify_uia` assertion.
+                        if matches!(cmd, CommandBody::Fail { .. }) && saw_mutating_action {
+                            continue;
+                        }
+                        if matches!(cmd, CommandBody::Done { .. })
+                            && saw_mutating_action
+                            && !saw_local_verify
+                        {
+                            continue;
+                        }
+                        if matches!(cmd, CommandBody::VerifyUia { .. }) {
+                            saw_local_verify = true;
+                        }
+                        let is_mutating = matches!(
+                            cmd,
+                            CommandBody::Click { .. }
+                                | CommandBody::ClickElement { .. }
+                                | CommandBody::Drag { .. }
+                                | CommandBody::Text { .. }
+                                | CommandBody::TextElement { .. }
+                                | CommandBody::FocusElement { .. }
+                                | CommandBody::Press { .. }
+                                | CommandBody::Hotkey { .. }
+                                | CommandBody::OpenApp { .. }
+                                | CommandBody::FocusApp { .. }
+                                | CommandBody::OpenUri { .. }
+                        );
+                        let mut text_truncated_here = false;
+                        if is_mutating {
+                            if mutating_action_count >= MAX_MUTATING_ACTIONS_PER_TURN {
+                                batch_truncated = true;
+                                truncated_commands_dropped = true;
+                                continue;
+                            }
+                            let remaining = MAX_MUTATING_ACTIONS_PER_TURN - mutating_action_count;
+                            let action_cost = match &mut cmd {
+                                CommandBody::Text { content }
+                                | CommandBody::TextElement { content, .. } => {
+                                    saw_text_this_turn = true;
+                                    let (cost, was_trunc) = cap_text_separators(content, remaining);
+                                    if was_trunc {
+                                        text_truncated_here = true;
+                                        truncated_commands_dropped = true;
+                                        if content.is_empty() {
+                                            batch_truncated = true;
+                                            continue;
+                                        }
+                                    }
+                                    cost
+                                }
+                                _ => 1,
+                            };
+                            mutating_action_count += action_cost;
+                            saw_mutating_action = true;
+                            saw_local_verify = false;
+                        }
+                        let triggers_boundary_after_emit = text_truncated_here
+                            || match &cmd {
+                                CommandBody::OpenApp { .. }
+                                | CommandBody::FocusApp { .. }
+                                | CommandBody::OpenUri { .. } => true,
+                                CommandBody::Hotkey { keys } if is_window_launch_hotkey(keys) => {
+                                    true
+                                }
+                                CommandBody::Hotkey { keys } if is_run_dialog_hotkey(keys) => {
+                                    awaiting_run_dialog_enter = true;
+                                    false
+                                }
+                                CommandBody::Press { key }
+                                    if (awaiting_run_dialog_enter || saw_text_this_turn)
+                                        && (key.eq_ignore_ascii_case("enter")
+                                            || key.eq_ignore_ascii_case("return")) =>
+                                {
+                                    true
+                                }
+                                _ => false,
+                            };
+                        if matches!(cmd, CommandBody::Inspect) {
+                            // Throttle redundant `inspect` emissions within the same streamed turn.
+                            if saw_inspect {
+                                continue;
+                            }
+                            saw_inspect = true;
+                            // Hard guard: suppress consecutive inspect-only loops after 2 turns.
+                            if self.consecutive_inspect_turns >= 2 {
+                                self.pending_inspect_summary = Some(
+                                    "Guard: consecutive inspect limit reached. Rely on the current desktop screenshot and previously returned UIA nodes; perform the next action or emit `done` now."
+                                        .to_owned(),
+                                );
+                                continue;
+                            }
+                        } else {
+                            saw_non_inspect = true;
+                        }
+                        let (decision, maybe_check_id) = self
+                            .guardian
+                            .evaluate_and_register(&cmd, &self.latest_action_ctx);
+                        match decision.outcome {
+                            SafetyOutcome::Allowed => {
+                                self.emit_ready_command(cmd, capture_ntp_ms, frame_generation)
+                                    .await?;
+                                if triggers_boundary_after_emit {
+                                    batch_truncated = true;
+                                }
+                            }
+                            SafetyOutcome::Blocked => {
+                                self.transport
+                                    .send_event(ServerEvent::ComputerSafetyFinished {
+                                        check_id: format!("blk-{}", self.command_seq),
+                                        tier: SafetyTier::Tier1,
+                                        outcome: SafetyOutcome::Blocked,
+                                        explanation: decision.explanation,
+                                    })
+                                    .await?;
+                            }
+                            SafetyOutcome::ConfirmRequired => {
+                                let check_id = maybe_check_id
+                                    .unwrap_or_else(|| format!("chk-{}", self.batch_seq));
+                                self.transport
+                                    .send_event(ServerEvent::ComputerSafetyStarted {
+                                        check_id: check_id.clone(),
+                                        tier: SafetyTier::Tier1,
+                                        target_point: self.latest_action_ctx.target_point,
+                                    })
+                                    .await?;
+                                self.transport
+                                    .send_event(ServerEvent::ComputerSafetyFinished {
+                                        check_id,
+                                        tier: SafetyTier::Tier1,
+                                        outcome: SafetyOutcome::ConfirmRequired,
+                                        explanation: decision.explanation,
+                                    })
+                                    .await?;
+                            }
+                            SafetyOutcome::Cancelled => {}
+                        }
                     }
-                    let (decision, maybe_check_id) = self
-                        .guardian
-                        .evaluate_and_register(&cmd, &self.latest_action_ctx);
-                    match decision.outcome {
-                        SafetyOutcome::Allowed => {
-                            self.emit_ready_command(cmd, capture_ntp_ms, frame_generation)
-                                .await?;
+                    StreamedTurnItem::ParseError(err) => {
+                        tracing::warn!(error = %err, "skipping malformed DSL line from upstream stream");
+                        if parse_errors.len() < 3 {
+                            parse_errors.push(err.to_string());
                         }
-                        SafetyOutcome::Blocked => {
-                            self.transport
-                                .send_event(ServerEvent::ComputerSafetyFinished {
-                                    check_id: format!("blk-{}", self.command_seq),
-                                    tier: SafetyTier::Tier1,
-                                    outcome: SafetyOutcome::Blocked,
-                                    explanation: decision.explanation,
-                                })
-                                .await?;
-                        }
-                        SafetyOutcome::ConfirmRequired => {
-                            let check_id =
-                                maybe_check_id.unwrap_or_else(|| format!("chk-{}", self.batch_seq));
-                            self.transport
-                                .send_event(ServerEvent::ComputerSafetyStarted {
-                                    check_id: check_id.clone(),
-                                    tier: SafetyTier::Tier1,
-                                    target_point: self.latest_action_ctx.target_point,
-                                })
-                                .await?;
-                            self.transport
-                                .send_event(ServerEvent::ComputerSafetyFinished {
-                                    check_id,
-                                    tier: SafetyTier::Tier1,
-                                    outcome: SafetyOutcome::ConfirmRequired,
-                                    explanation: decision.explanation,
-                                })
-                                .await?;
-                        }
-                        SafetyOutcome::Cancelled => {}
                     }
-                }
-                StreamedTurnItem::ParseError(err) => {
-                    tracing::warn!(error = %err, "skipping malformed DSL line from upstream stream");
-                }
-                StreamedTurnItem::Completed {
-                    ttft_ms,
-                    usage,
-                    mut stage_timings,
-                } => {
-                    let first_ms = first_action_ms.unwrap_or(ttft_ms);
-                    stage_timings.capture_ntp_ms = capture_ntp_ms;
-                    stage_timings.queue_ms = queue_ms;
-                    stage_timings.capture_to_ready_ms =
-                        queue_ms.saturating_add(u32::try_from(first_ms).unwrap_or(u32::MAX));
-                    self.transport
-                        .send_event(ServerEvent::TelemetryFrame {
+                    StreamedTurnItem::Completed {
+                        ttft_ms,
+                        usage,
+                        mut stage_timings,
+                    } => {
+                        let first_ms = first_action_ms.unwrap_or(ttft_ms);
+                        stage_timings.capture_ntp_ms = capture_ntp_ms;
+                        stage_timings.queue_ms = queue_ms;
+                        stage_timings.capture_to_ready_ms =
+                            queue_ms.saturating_add(u32::try_from(first_ms).unwrap_or(u32::MAX));
+                        completed_telemetry = Some(ServerEvent::TelemetryFrame {
                             frame_id: self.frame_seq,
                             capture_to_first_action_ms: first_ms,
                             ttft_ms,
@@ -578,35 +734,67 @@ impl SessionActor {
                             input_tokens: usage.input_tokens,
                             output_tokens: usage.output_tokens,
                             stage_timings: Some(stage_timings),
-                        })
-                        .await?;
+                        });
+                    }
                 }
             }
-        }
 
-        if saw_inspect && !saw_non_inspect {
-            self.consecutive_inspect_turns = self.consecutive_inspect_turns.saturating_add(1);
-        } else if saw_non_inspect {
-            self.consecutive_inspect_turns = 0;
-        } else {
-            // Model emitted zero valid DSL commands; escalate reasoning effort and nudge on retry.
-            if let Some(prefix) = &mut self.prefix {
-                prefix.escalate_effort();
+            let upstream_err = match turn_handle.await {
+                Ok(Err(err)) => Some(err.to_string()),
+                _ => None,
+            };
+
+            if let Some(err_msg) = upstream_err {
+                if let Some(ev) = completed_telemetry {
+                    self.transport.send_event(ev).await?;
+                }
+                self.transport
+                    .send_event(ServerEvent::Error {
+                        code: "upstream_error".to_owned(),
+                        reason: "copilot_stream_failed".to_owned(),
+                        message: err_msg,
+                    })
+                    .await?;
+                break;
             }
-            self.pending_inspect_summary = Some(
-                "No valid DSL command was emitted in the previous turn. Emit the next atomic DSL command or `done \"<summary>\"` now."
-                    .to_owned(),
-            );
-        }
 
-        if let Ok(Err(err)) = turn_handle.await {
-            self.transport
-                .send_event(ServerEvent::Error {
-                    code: "upstream_error".to_owned(),
-                    reason: "copilot_stream_failed".to_owned(),
-                    message: err.to_string(),
-                })
-                .await?;
+            if saw_inspect && !saw_non_inspect {
+                self.consecutive_inspect_turns = self.consecutive_inspect_turns.saturating_add(1);
+            } else if saw_non_inspect {
+                self.consecutive_inspect_turns = 0;
+                if truncated_commands_dropped {
+                    self.last_turn_truncated_count += 1;
+                    if self.pending_inspect_summary.is_none() {
+                        self.pending_inspect_summary = Some(
+                            "Guard: trailing speculative commands in the previous turn were truncated at a batch/window boundary. Inspect the updated screenshot before issuing the next atomic actions."
+                                .to_owned(),
+                        );
+                    }
+                }
+            } else {
+                // Model emitted zero valid DSL commands (prose or malformed DSL). Escalate
+                // reasoning effort and retry once immediately within this turn instead of
+                // returning an empty turn that forces the client into a wasted WAIT cycle.
+                if let Some(prefix) = &mut self.prefix {
+                    prefix.escalate_effort();
+                }
+                let err_hint = if parse_errors.is_empty() {
+                    "empty output".to_owned()
+                } else {
+                    parse_errors.join("; ")
+                };
+                self.pending_inspect_summary = Some(format!(
+                    "Previous output contained no valid DSL commands ({err_hint}). Emit ONLY raw valid DSL lines (e.g. `click left 500,500`, `text \"...\"`, `hotkey ctrl+s`, `done \"...\"`) with zero prose or markdown."
+                ));
+                if attempt == 0 {
+                    continue;
+                }
+            }
+
+            if let Some(ev) = completed_telemetry {
+                self.transport.send_event(ev).await?;
+            }
+            break;
         }
 
         Ok(())
@@ -620,8 +808,11 @@ impl SessionActor {
     ) -> Result<(), TransportError> {
         self.command_seq += 1;
         let cmd_id = format!("cmd-{}", self.command_seq);
-        if matches!(cmd, CommandBody::Done { .. }) {
+        if matches!(cmd, CommandBody::Done { .. } | CommandBody::Fail { .. }) {
             self.goal_completed = true;
+        }
+        if let Some(line) = compact_dsl_for_history(&cmd) {
+            self.last_turn_dsl.push(line);
         }
         if let CommandBody::Label {
             ref title,
