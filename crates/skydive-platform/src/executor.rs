@@ -294,6 +294,7 @@ impl ClientExecutor {
                 mode,
                 steer: false,
                 partial: false,
+                target_os: Some(std::env::consts::OS.to_owned()),
             })
             .await
         {
@@ -340,6 +341,19 @@ impl ClientExecutor {
                             return self.finish_outcome(
                                 ExecutorStatus::Completed,
                                 summary,
+                                total_steps,
+                                started,
+                                latest_webp,
+                                overlay_commands,
+                                trace,
+                            );
+                        }
+                        if let CommandBody::Fail { reason } = cmd {
+                            latest_webp = self.capture_and_push_frame(transport);
+                            let _ = self.injector.release_all();
+                            return self.finish_outcome(
+                                ExecutorStatus::Failed,
+                                reason,
                                 total_steps,
                                 started,
                                 latest_webp,
@@ -598,6 +612,7 @@ impl ClientExecutor {
                                     mode,
                                     steer: true,
                                     partial: false,
+                                    target_os: None,
                                 })
                                 .await
                                 .is_ok()
@@ -992,9 +1007,10 @@ impl ClientExecutor {
                 }
                 Ok(None)
             }
-            CommandBody::Hold { .. } | CommandBody::Confirm { .. } | CommandBody::Done { .. } => {
-                Ok(None)
-            }
+            CommandBody::Hold { .. }
+            | CommandBody::Confirm { .. }
+            | CommandBody::Done { .. }
+            | CommandBody::Fail { .. } => Ok(None),
             CommandBody::Release => {
                 self.injector.release_all()?;
                 Ok(None)

@@ -45,10 +45,36 @@ class TestOSWorldAdapter(unittest.TestCase):
             dsl_command_to_pyautogui({"kind": "done", "summary": "ok"}),
             "DONE",
         )
-        # Multi-line text must split on newlines into write + press('enter') for X11 reliability.
+        self.assertEqual(
+            dsl_command_to_pyautogui({"kind": "fail", "reason": "impossible"}),
+            "FAIL",
+        )
+        # Multi-line text must split on newlines and tabs into write + press('enter'/'tab').
         self.assertEqual(
             dsl_command_to_pyautogui({"kind": "text", "content": "line1\nline2"}),
             "pyautogui.write('line1', interval=0.01); pyautogui.press('enter'); pyautogui.write('line2', interval=0.01)",
+        )
+        self.assertEqual(
+            dsl_command_to_pyautogui({"kind": "text", "content": "A\t=SUM(B2:B5)"}),
+            "pyautogui.write('A', interval=0.01); pyautogui.press('tab'); pyautogui.write('=SUM(B2:B5)', interval=0.01)",
+        )
+        # Press with '+' chord must translate to hotkey.
+        self.assertEqual(
+            dsl_command_to_pyautogui({"kind": "press", "key": "win+r"}),
+            "pyautogui.hotkey('win', 'r')",
+        )
+        # open_app and open_uri translate into OS-appropriate launch sequences.
+        self.assertIn(
+            "pyautogui.hotkey('win', 'r')",
+            dsl_command_to_pyautogui({"kind": "open_app", "target": "notepad"}, target_os="windows") or "",
+        )
+        self.assertEqual(
+            dsl_command_to_pyautogui({"kind": "open_app", "target": "terminal"}, target_os="linux"),
+            "pyautogui.hotkey('ctrl', 'alt', 't'); time.sleep(0.800)",
+        )
+        self.assertIn(
+            "pyautogui.hotkey('ctrl', 'l')",
+            dsl_command_to_pyautogui({"kind": "open_uri", "uri": "https://example.com"}, target_os="linux") or "",
         )
         # Overlay annotations must return None (no OS mutation).
         self.assertIsNone(
@@ -132,6 +158,64 @@ class TestOSWorldAdapter(unittest.TestCase):
         ][-1]
         self.assertIn('"ok":false', last_ctrl)
         self.assertIn("normalized [0, 1000]", last_ctrl)
+
+    def test_agent_flags_unsupported_focus_app_and_stuck_loops(self) -> None:
+        class FakeWs:
+            def __init__(self, turns: list) -> None:
+                self.sent = []
+                self.incoming = []
+                for idx, cmds in enumerate(turns, start=1):
+                    self.incoming.append(
+                        SkyLinkV1Codec.encode_control_json(
+                            {
+                                "type": "computer.commands",
+                                "batch_seq": idx,
+                                "updates": [
+                                    {"id": f"cmd-{idx}", "op": "ready", "command": c}
+                                    for c in cmds
+                                ],
+                            }
+                        )
+                    )
+                    self.incoming.append(
+                        SkyLinkV1Codec.encode_control_json(
+                            {"type": "telemetry.frame", "frame_id": idx}
+                        )
+                    )
+
+            def send(self, data: bytes) -> None:
+                self.sent.append(data)
+
+            def recv(self) -> bytes:
+                return self.incoming.pop(0)
+
+            def close(self) -> None:
+                pass
+
+        # 1. focus_app and sandbox confirm must set _pending_batch_error rather than silent ok.
+        agent = OpenSkydiveOSWorldAgent(target_os="windows", auto_approve_sandbox=True)
+        agent._ws = FakeWs(
+            [
+                [{"kind": "focus_app", "title": "Calc"}],
+                [{"kind": "confirm", "reason": "show desktop"}],
+            ]
+        )
+        _, actions = agent.predict("goal", {"screenshot": b"RIFF\x00\x00\x00\x00WEBP"})
+        self.assertEqual(actions, ["WAIT"])
+        self.assertIn("focus_app", agent._pending_batch_error or "")
+        _, actions_c = agent.predict("goal", {"screenshot": b"RIFF\x00\x00\x00\x00WEBP"})
+        self.assertEqual(actions_c, ["WAIT"])
+        self.assertIn("confirm", agent._pending_batch_error or "")
+
+        # 2. Repeating the exact same action 3 times must trigger stuck_loop feedback.
+        agent2 = OpenSkydiveOSWorldAgent(target_os="linux")
+        click = {"kind": "click", "button": "left", "point": {"x": 500, "y": 500}}
+        agent2._ws = FakeWs([[click], [click], [click]])
+        for _ in range(2):
+            agent2.predict("goal", {"screenshot": b"RIFF\x00\x00\x00\x00WEBP"})
+            self.assertIsNone(agent2._pending_batch_error)
+        agent2.predict("goal", {"screenshot": b"RIFF\x00\x00\x00\x00WEBP"})
+        self.assertIn("stuck_loop", agent2._pending_batch_error or "")
 
 
 if __name__ == "__main__":

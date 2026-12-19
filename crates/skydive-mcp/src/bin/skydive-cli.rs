@@ -353,7 +353,7 @@ fn cmd_inspect() -> Result<(), Box<dyn std::error::Error>> {
 fn cmd_run(rt: &tokio::runtime::Handle, args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut goal = String::new();
     let mut dry_run = false;
-    let mut max_steps = 30u32;
+    let mut max_steps = 50u32;
 
     let mut i = 0;
     while i < args.len() {
@@ -363,7 +363,7 @@ fn cmd_run(rt: &tokio::runtime::Handle, args: &[String]) -> Result<(), Box<dyn s
                 i += 1;
             }
             "--max-steps" if i + 1 < args.len() => {
-                max_steps = args[i + 1].parse().unwrap_or(30);
+                max_steps = args[i + 1].parse().unwrap_or(50);
                 i += 2;
             }
             other => {

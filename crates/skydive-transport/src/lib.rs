@@ -52,6 +52,7 @@ mod tests {
                 mode: ExecutionMode::Act,
                 steer: true,
                 partial: false,
+                target_os: None,
             })
             .await
             .unwrap();

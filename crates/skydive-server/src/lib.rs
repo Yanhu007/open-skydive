@@ -86,6 +86,7 @@ mod tests {
                 mode: ExecutionMode::Act,
                 steer: false,
                 partial: false,
+                target_os: None,
             })
             .await
             .unwrap();
@@ -150,6 +151,7 @@ mod tests {
                 mode: ExecutionMode::Act,
                 steer: true,
                 partial: false,
+                target_os: None,
             })
             .await
             .unwrap();
@@ -217,6 +219,7 @@ mod tests {
                 mode: ExecutionMode::Act,
                 steer: false,
                 partial: false,
+                target_os: None,
             })
             .await
             .unwrap();
@@ -303,6 +306,7 @@ mod tests {
                 mode: ExecutionMode::Act,
                 steer: false,
                 partial: false,
+                target_os: None,
             })
             .await
             .unwrap();
@@ -351,6 +355,7 @@ mod tests {
                 mode: ExecutionMode::Act,
                 steer: false,
                 partial: false,
+                target_os: None,
             })
             .await
             .unwrap();
@@ -404,6 +409,7 @@ mod tests {
                 mode: ExecutionMode::Act,
                 steer: false,
                 partial: true,
+                target_os: None,
             })
             .await
             .unwrap();
@@ -436,5 +442,377 @@ mod tests {
 
         client.send_event(ClientEvent::SessionStop).await.unwrap();
         let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn session_actor_retries_in_turn_when_first_attempt_emits_zero_commands() {
+        let runner = Arc::new(ScriptedTurnRunner::new(vec![
+            vec![],
+            vec![CommandBody::Click {
+                button: MouseButton::Left,
+                point: Some(Point::new(500.0, 500.0)),
+            }],
+        ]));
+        let (mut client, server) = in_memory_pair(16);
+        let actor = SessionActor::new(SessionConfig::sidecar("sess-retry"), server, runner);
+        let handle = tokio::spawn(actor.run());
+
+        let _ = client.recv_event().await; // SessionCreated
+        client
+            .send_event(ClientEvent::InputTextAppend {
+                client_event_id: "r1".to_owned(),
+                submission_id: "r1".to_owned(),
+                text: "Click OK".to_owned(),
+                mode: ExecutionMode::Act,
+                steer: false,
+                partial: false,
+                target_os: Some("windows".to_owned()),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_event().await,
+            Some(ServerEvent::InputAccepted { .. })
+        ));
+        // Empty first attempt must be retried in-turn, delivering the Click directly before TelemetryFrame.
+        assert!(matches!(
+            client.recv_event().await,
+            Some(ServerEvent::ComputerCommands { ref updates, .. })
+                if matches!(updates[0].command, Some(CommandBody::Click { .. }))
+        ));
+        assert!(matches!(
+            client.recv_event().await,
+            Some(ServerEvent::TelemetryFrame { .. })
+        ));
+
+        client.send_event(ClientEvent::SessionStop).await.unwrap();
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn session_actor_caps_mutating_actions_per_turn_and_truncates_after_open_app() {
+        let runner = Arc::new(ScriptedTurnRunner::new(vec![
+            // Turn 1: 9 mutating clicks must be hard-capped at 6.
+            (0..9u16)
+                .map(|i| CommandBody::Click {
+                    button: MouseButton::Left,
+                    point: Some(Point::new(100.0 + f32::from(i) * 10.0, 200.0)),
+                })
+                .collect(),
+            // Turn 2: OpenApp followed by speculative Text/Press must truncate right after OpenApp.
+            vec![
+                CommandBody::OpenApp {
+                    target: "powershell".to_owned(),
+                },
+                CommandBody::Text {
+                    content: "echo blind".to_owned(),
+                },
+                CommandBody::Press {
+                    key: "enter".to_owned(),
+                },
+            ],
+        ]));
+        let (mut client, server) = in_memory_pair(32);
+        let actor = SessionActor::new(SessionConfig::sidecar("sess-cap"), server, runner);
+        let handle = tokio::spawn(actor.run());
+
+        let _ = client.recv_event().await; // SessionCreated
+        client
+            .send_event(ClientEvent::InputTextAppend {
+                client_event_id: "c1".to_owned(),
+                submission_id: "c1".to_owned(),
+                text: "Fill cells".to_owned(),
+                mode: ExecutionMode::Act,
+                steer: false,
+                partial: false,
+                target_os: Some("windows".to_owned()),
+            })
+            .await
+            .unwrap();
+        let _ = client.recv_event().await; // InputAccepted
+
+        let mut turn1_cmds = 0usize;
+        while let Some(ev) = client.recv_event().await {
+            match ev {
+                ServerEvent::ComputerCommands { .. } => turn1_cmds += 1,
+                ServerEvent::TelemetryFrame { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(turn1_cmds, 6, "mutating actions per turn must cap at 6");
+
+        // Trigger Turn 2 via command results
+        client
+            .send_event(ClientEvent::ComputerCommandResults {
+                batch_seq: 1,
+                settled_in_ms: 10,
+                results: vec![],
+            })
+            .await
+            .unwrap();
+
+        let mut turn2_cmds = Vec::new();
+        while let Some(ev) = client.recv_event().await {
+            match ev {
+                ServerEvent::ComputerCommands { updates, .. } => {
+                    if let Some(cmd) = updates.into_iter().next().and_then(|u| u.command) {
+                        turn2_cmds.push(cmd);
+                    }
+                }
+                ServerEvent::TelemetryFrame { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(turn2_cmds.len(), 1);
+        assert!(matches!(turn2_cmds[0], CommandBody::OpenApp { .. }));
+
+        client.send_event(ClientEvent::SessionStop).await.unwrap();
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn session_actor_truncates_multi_cell_tab_newline_packed_text_and_trailing_commands() {
+        let runner = Arc::new(ScriptedTurnRunner::new(vec![vec![
+            CommandBody::Click {
+                button: MouseButton::Left,
+                point: Some(Point::new(140.0, 570.0)),
+            },
+            CommandBody::Text {
+                content: "Year\tCA\tFA\tOA\n2015\t0.1\t0.2\t0.3\n2016\t0.4\t0.5\t0.6".to_owned(),
+            },
+            CommandBody::Hotkey {
+                keys: vec!["ctrl".to_owned(), "s".to_owned()],
+            },
+        ]]));
+        let (mut client, server) = in_memory_pair(32);
+        let actor = SessionActor::new(SessionConfig::sidecar("sess-text-cap"), server, runner);
+        let handle = tokio::spawn(actor.run());
+
+        let _ = client.recv_event().await; // SessionCreated
+        client
+            .send_event(ClientEvent::InputTextAppend {
+                client_event_id: "t1".to_owned(),
+                submission_id: "t1".to_owned(),
+                text: "Fill balance sheet".to_owned(),
+                mode: ExecutionMode::Act,
+                steer: false,
+                partial: false,
+                target_os: Some("windows".to_owned()),
+            })
+            .await
+            .unwrap();
+        let _ = client.recv_event().await; // InputAccepted
+
+        let mut cmds = Vec::new();
+        while let Some(ev) = client.recv_event().await {
+            match ev {
+                ServerEvent::ComputerCommands { updates, .. } => {
+                    if let Some(cmd) = updates.into_iter().next().and_then(|u| u.command) {
+                        cmds.push(cmd);
+                    }
+                }
+                ServerEvent::TelemetryFrame { .. } => break,
+                _ => {}
+            }
+        }
+        // Click (1) + Text truncated to 4 separators (5) = 6; trailing ctrl+s must be dropped.
+        assert_eq!(cmds.len(), 2);
+        assert!(matches!(cmds[0], CommandBody::Click { .. }));
+        match &cmds[1] {
+            CommandBody::Text { content } => {
+                assert_eq!(content, "Year\tCA\tFA\tOA\n2015");
+            }
+            other => panic!("expected truncated Text command, got {other:?}"),
+        }
+
+        client.send_event(ClientEvent::SessionStop).await.unwrap();
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn session_actor_truncates_after_text_and_enter_submission() {
+        let runner = Arc::new(ScriptedTurnRunner::new(vec![vec![
+            CommandBody::Text {
+                content: "ls -la".to_owned(),
+            },
+            CommandBody::Press {
+                key: "enter".to_owned(),
+            },
+            CommandBody::Text {
+                content: "rm -rf /tmp/blind".to_owned(),
+            },
+            CommandBody::Press {
+                key: "enter".to_owned(),
+            },
+        ]]));
+        let (mut client, server) = in_memory_pair(16);
+        let actor = SessionActor::new(SessionConfig::sidecar("sess-enter-cap"), server, runner);
+        let handle = tokio::spawn(actor.run());
+
+        let _ = client.recv_event().await; // SessionCreated
+        client
+            .send_event(ClientEvent::InputTextAppend {
+                client_event_id: "e1".to_owned(),
+                submission_id: "e1".to_owned(),
+                text: "List files".to_owned(),
+                mode: ExecutionMode::Act,
+                steer: false,
+                partial: false,
+                target_os: Some("linux".to_owned()),
+            })
+            .await
+            .unwrap();
+        let _ = client.recv_event().await; // InputAccepted
+
+        let mut cmds = Vec::new();
+        while let Some(ev) = client.recv_event().await {
+            match ev {
+                ServerEvent::ComputerCommands { updates, .. } => {
+                    if let Some(cmd) = updates.into_iter().next().and_then(|u| u.command) {
+                        cmds.push(cmd);
+                    }
+                }
+                ServerEvent::TelemetryFrame { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(cmds.len(), 2);
+        assert!(matches!(cmds[0], CommandBody::Text { .. }));
+        assert!(matches!(cmds[1], CommandBody::Press { .. }));
+
+        client.send_event(ClientEvent::SessionStop).await.unwrap();
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn session_actor_records_executed_dsl_actions_in_step_history() {
+        use skydive_copilot::{ResponseUsage, StreamedTurnItem};
+        use skydive_proto::{CommandExecutionResult, CommandTiming, StageTimings};
+        use std::sync::Mutex;
+
+        #[derive(Debug)]
+        struct CapturingTurnRunner {
+            seen_payloads: Mutex<Vec<String>>,
+        }
+
+        impl TurnRunner for CapturingTurnRunner {
+            fn stream_turn<'a>(
+                &'a self,
+                prefix: &'a skydive_copilot::ConversationPrefix,
+                tail: &'a skydive_copilot::TemporalVisionBundle,
+                tx: tokio::sync::mpsc::Sender<StreamedTurnItem>,
+            ) -> TurnFuture<'a> {
+                let (payload, _) = prefix.build_responses_payload(tail);
+                let serialized = payload.to_string();
+                let turn_idx = {
+                    let mut guard = self.seen_payloads.lock().unwrap();
+                    guard.push(serialized);
+                    guard.len()
+                };
+                Box::pin(async move {
+                    if turn_idx == 1 {
+                        let _ = tx
+                            .send(StreamedTurnItem::Command(CommandBody::Click {
+                                button: MouseButton::Left,
+                                point: Some(Point::new(67.0, 138.0)),
+                            }))
+                            .await;
+                        let _ = tx
+                            .send(StreamedTurnItem::Command(CommandBody::Text {
+                                content: "A12".to_owned(),
+                            }))
+                            .await;
+                        let _ = tx
+                            .send(StreamedTurnItem::Command(CommandBody::Press {
+                                key: "enter".to_owned(),
+                            }))
+                            .await;
+                        // Trailing command after text+enter should trigger `[truncated]`.
+                        let _ = tx
+                            .send(StreamedTurnItem::Command(CommandBody::Text {
+                                content: "ignored".to_owned(),
+                            }))
+                            .await;
+                    } else {
+                        let _ = tx
+                            .send(StreamedTurnItem::Command(CommandBody::Done {
+                                summary: "done".to_owned(),
+                            }))
+                            .await;
+                    }
+                    let _ = tx
+                        .send(StreamedTurnItem::Completed {
+                            ttft_ms: 10,
+                            usage: ResponseUsage::default(),
+                            stage_timings: StageTimings::default(),
+                        })
+                        .await;
+                    Ok(())
+                })
+            }
+        }
+
+        let runner = Arc::new(CapturingTurnRunner {
+            seen_payloads: Mutex::new(Vec::new()),
+        });
+        let (mut client, server) = in_memory_pair(32);
+        let actor = SessionActor::new(
+            SessionConfig::sidecar("sess-history"),
+            server,
+            Arc::clone(&runner) as Arc<dyn TurnRunner>,
+        );
+        let handle = tokio::spawn(actor.run());
+
+        let _ = client.recv_event().await; // SessionCreated
+        client
+            .send_event(ClientEvent::InputTextAppend {
+                client_event_id: "h1".to_owned(),
+                submission_id: "h1".to_owned(),
+                text: "Jump to A12".to_owned(),
+                mode: ExecutionMode::Act,
+                steer: false,
+                partial: false,
+                target_os: Some("windows".to_owned()),
+            })
+            .await
+            .unwrap();
+        let _ = client.recv_event().await; // InputAccepted
+        while let Some(ev) = client.recv_event().await {
+            if matches!(ev, ServerEvent::TelemetryFrame { .. }) {
+                break;
+            }
+        }
+
+        client
+            .send_event(ClientEvent::ComputerCommandResults {
+                batch_seq: 1,
+                settled_in_ms: 80,
+                results: vec![CommandExecutionResult {
+                    command_id: "cmd-1".to_owned(),
+                    ok: true,
+                    snapped_point: None,
+                    error: None,
+                    timing: CommandTiming::default(),
+                }],
+            })
+            .await
+            .unwrap();
+        while let Some(ev) = client.recv_event().await {
+            if matches!(ev, ServerEvent::TelemetryFrame { .. }) {
+                break;
+            }
+        }
+
+        client.send_event(ClientEvent::SessionStop).await.unwrap();
+        let _ = handle.await;
+
+        let payloads = runner.seen_payloads.lock().unwrap();
+        assert_eq!(payloads.len(), 2);
+        assert!(payloads[1].contains("click left 67,138"));
+        assert!(payloads[1].contains("text \\\"A12\\\""));
+        assert!(payloads[1].contains("press enter"));
+        assert!(payloads[1].contains("[truncated]"));
+        assert!(payloads[1].contains("(1/1 ok)"));
     }
 }

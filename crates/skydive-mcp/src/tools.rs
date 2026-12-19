@@ -31,13 +31,13 @@ pub struct ComputerTaskArgs {
     /// Optional target application hint.
     #[serde(default)]
     pub target_app: Option<String>,
-    /// Maximum interactive turns (default 30).
+    /// Maximum interactive turns (default 50).
     #[serde(default = "default_max_steps")]
     pub max_steps: u32,
 }
 
 const fn default_max_steps() -> u32 {
-    30
+    50
 }
 
 /// Typed arguments for `computer_steer`.
@@ -85,7 +85,7 @@ pub fn tool_catalog() -> Vec<McpToolDescriptor> {
                     "mode": { "type": "string", "enum": ["act", "guide"], "default": "act" },
                     "speed": { "type": "string", "enum": ["deliberate", "balanced", "fast"], "default": "balanced" },
                     "target_app": { "type": "string" },
-                    "max_steps": { "type": "integer", "minimum": 1, "maximum": 200, "default": 30 }
+                    "max_steps": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
                 }
             }),
         },
