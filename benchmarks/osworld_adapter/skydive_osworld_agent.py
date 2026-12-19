@@ -356,6 +356,7 @@ class OpenSkydiveOSWorldAgent:
         raw_commands: List[Dict[str, Any]] = []
         self.last_safety_events = []
         batch_aborted = False
+        saw_sandbox_confirm = False
         while True:
             raw = self._ws.recv()
             if not isinstance(raw, (bytes, bytearray)):
@@ -409,6 +410,7 @@ class OpenSkydiveOSWorldAgent:
                     and ev.get("outcome") == "confirm_required"
                     and ev.get("check_id")
                 ):
+                    saw_sandbox_confirm = True
                     self._ws.send(
                         SkyLinkV1Codec.encode_control_json(
                             {
@@ -425,6 +427,12 @@ class OpenSkydiveOSWorldAgent:
 
         if not actions:
             actions.append("WAIT")
+            if saw_sandbox_confirm and self._pending_batch_error is None:
+                self._pending_batch_error = (
+                    "Autonomous sandbox mode has no interactive human operator to enter passwords "
+                    "or approve confirm prompts; do not repeat `confirm`. Proceed directly with "
+                    "desktop/terminal actions or evaluate feasibility."
+                )
 
         if actions not in (["DONE"], ["FAIL"]):
             sig = tuple(actions)
