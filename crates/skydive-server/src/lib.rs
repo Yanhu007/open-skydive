@@ -815,4 +815,153 @@ mod tests {
         assert!(payloads[1].contains("[truncated]"));
         assert!(payloads[1].contains("(1/1 ok)"));
     }
+
+    #[tokio::test]
+    async fn session_actor_deduplicates_near_identical_clicks_and_non_repeatable_hotkeys() {
+        let runner = Arc::new(ScriptedTurnRunner::new(vec![
+            // Turn 1: clicks on the same menu button separated by sleeps or overlay labels must collapse to 1.
+            vec![
+                CommandBody::Click {
+                    button: MouseButton::Left,
+                    point: Some(Point::new(182.0, 35.0)),
+                },
+                CommandBody::Sleep { ms: 150 },
+                CommandBody::Label {
+                    title: "Format menu".to_owned(),
+                    at: Some(Point::new(182.0, 35.0)),
+                },
+                CommandBody::Click {
+                    button: MouseButton::Left,
+                    point: Some(Point::new(183.0, 36.0)),
+                },
+                CommandBody::Click {
+                    button: MouseButton::Left,
+                    point: None,
+                },
+            ],
+            // Turn 2: duplicate ctrl+shift+t collapses to 1, while duplicate ctrl+z is preserved.
+            vec![
+                CommandBody::Hotkey {
+                    keys: vec!["ctrl".to_owned(), "shift".to_owned(), "t".to_owned()],
+                },
+                CommandBody::Sleep { ms: 200 },
+                CommandBody::Hotkey {
+                    keys: vec!["ctrl".to_owned(), "shift".to_owned(), "t".to_owned()],
+                },
+                CommandBody::Hotkey {
+                    keys: vec!["ctrl".to_owned(), "z".to_owned()],
+                },
+                CommandBody::Hotkey {
+                    keys: vec!["ctrl".to_owned(), "z".to_owned()],
+                },
+            ],
+        ]));
+        let (mut client, server) = in_memory_pair(32);
+        let actor = SessionActor::new(SessionConfig::sidecar("sess-dedup"), server, runner);
+        let handle = tokio::spawn(actor.run());
+
+        let _ = client.recv_event().await; // SessionCreated
+        client
+            .send_event(ClientEvent::InputTextAppend {
+                client_event_id: "d1".to_owned(),
+                submission_id: "d1".to_owned(),
+                text: "Open Format menu".to_owned(),
+                mode: ExecutionMode::Act,
+                steer: false,
+                partial: false,
+                target_os: Some("windows".to_owned()),
+            })
+            .await
+            .unwrap();
+        let _ = client.recv_event().await; // InputAccepted
+
+        let mut turn1_clicks = 0usize;
+        while let Some(ev) = client.recv_event().await {
+            match ev {
+                ServerEvent::ComputerCommands { updates, .. } => {
+                    if matches!(updates[0].command, Some(CommandBody::Click { .. })) {
+                        turn1_clicks += 1;
+                    }
+                }
+                ServerEvent::TelemetryFrame { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(
+            turn1_clicks, 1,
+            "near-identical menu clicks must dedup to 1"
+        );
+
+        client
+            .send_event(ClientEvent::ComputerCommandResults {
+                batch_seq: 1,
+                settled_in_ms: 20,
+                results: vec![],
+            })
+            .await
+            .unwrap();
+
+        let mut turn2_hotkeys = Vec::new();
+        while let Some(ev) = client.recv_event().await {
+            match ev {
+                ServerEvent::ComputerCommands { updates, .. } => {
+                    if let Some(CommandBody::Hotkey { keys }) = &updates[0].command {
+                        turn2_hotkeys.push(keys.join("+"));
+                    }
+                }
+                ServerEvent::TelemetryFrame { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(turn2_hotkeys, vec!["ctrl+shift+t", "ctrl+z", "ctrl+z"]);
+
+        client.send_event(ClientEvent::SessionStop).await.unwrap();
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn session_actor_clamps_scroll_and_suppresses_same_turn_done() {
+        let runner = Arc::new(ScriptedTurnRunner::new(vec![vec![
+            CommandBody::Scroll { dy: 807, dx: -500 },
+            CommandBody::Done {
+                summary: "premature done after scroll".to_owned(),
+            },
+        ]]));
+        let (mut client, server) = in_memory_pair(16);
+        let actor = SessionActor::new(SessionConfig::sidecar("sess-scroll"), server, runner);
+        let handle = tokio::spawn(actor.run());
+
+        let _ = client.recv_event().await; // SessionCreated
+        client
+            .send_event(ClientEvent::InputTextAppend {
+                client_event_id: "s1".to_owned(),
+                submission_id: "s1".to_owned(),
+                text: "Scroll down".to_owned(),
+                mode: ExecutionMode::Act,
+                steer: false,
+                partial: false,
+                target_os: Some("linux".to_owned()),
+            })
+            .await
+            .unwrap();
+        let _ = client.recv_event().await; // InputAccepted
+
+        let mut cmds = Vec::new();
+        while let Some(ev) = client.recv_event().await {
+            match ev {
+                ServerEvent::ComputerCommands { updates, .. } => {
+                    if let Some(cmd) = updates.into_iter().next().and_then(|u| u.command) {
+                        cmds.push(cmd);
+                    }
+                }
+                ServerEvent::TelemetryFrame { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0], CommandBody::Scroll { dy: 20, dx: -20 });
+
+        client.send_event(ClientEvent::SessionStop).await.unwrap();
+        let _ = handle.await;
+    }
 }

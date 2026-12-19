@@ -11,8 +11,8 @@ use skydive_copilot::{
 use skydive_guardian::{ActionContext, GuardianEngine};
 use skydive_proto::{
     AxDiffTracker, ClientEvent, CommandBody, CommandUpdate, CommandUpdateOp, InspectScope,
-    SafetyOutcome, SafetyTier, ServerEvent, ServerMode, SessionCapabilities, format_ax_diff,
-    format_dsl_line,
+    MouseButton, Point, SafetyOutcome, SafetyTier, ServerEvent, ServerMode, SessionCapabilities,
+    format_ax_diff, format_dsl_line,
 };
 use skydive_transport::{ServerTransport, TransportError};
 use tokio::sync::mpsc;
@@ -22,6 +22,8 @@ use crate::turn_runner::TurnRunner;
 
 /// Hard per-turn cap on mutating desktop actions to prevent blind speculative over-batching.
 const MAX_MUTATING_ACTIONS_PER_TURN: usize = 6;
+/// Maximum wheel notches per single `scroll` command (prevents coordinate-scale runaway scrolls).
+const MAX_SCROLL_NOTCHES: i32 = 20;
 
 fn is_window_launch_hotkey(keys: &[String]) -> bool {
     let lower: Vec<String> = keys.iter().map(|k| k.to_ascii_lowercase()).collect();
@@ -59,6 +61,49 @@ fn cap_text_separators(content: &mut String, remaining: usize) -> (usize, bool) 
         }
     }
     (1 + seen_seps, false)
+}
+
+/// Returns true if two clicks in the same turn target the same button within 8 normalized units.
+fn is_near_duplicate_click(
+    prev: (MouseButton, Option<Point>),
+    curr_btn: MouseButton,
+    curr_pt: Option<Point>,
+) -> bool {
+    if prev.0 != curr_btn {
+        return false;
+    }
+    match (prev.1, curr_pt) {
+        (None | Some(_), None) => true,
+        (Some(a), Some(b)) => (a.x - b.x).abs() <= 8.0 && (a.y - b.y).abs() <= 8.0,
+        _ => false,
+    }
+}
+
+/// Normalizes a hotkey sequence to lowercase for same-turn duplicate detection.
+fn normalize_hotkey(keys: &[String]) -> Vec<String> {
+    keys.iter().map(|k| k.to_ascii_lowercase()).collect()
+}
+
+/// Returns true for hotkeys where consecutive repetition in one turn is legitimate (e.g. undo/redo/zoom).
+fn is_repeatable_hotkey(norm_keys: &[String]) -> bool {
+    norm_keys.iter().any(|k| {
+        matches!(
+            k.as_str(),
+            "z" | "y"
+                | "+"
+                | "-"
+                | "="
+                | "plus"
+                | "minus"
+                | "equal"
+                | "up"
+                | "down"
+                | "left"
+                | "right"
+                | "pageup"
+                | "pagedown"
+        )
+    })
 }
 
 /// Formats a dispatched command as a compact single-line DSL record for append-only step history.
@@ -551,6 +596,8 @@ impl SessionActor {
             let mut mutating_action_count: usize = 0;
             let mut awaiting_run_dialog_enter = false;
             let mut saw_text_this_turn = false;
+            let mut last_click: Option<(MouseButton, Option<Point>)> = None;
+            let mut last_hotkey: Option<Vec<String>> = None;
             let mut batch_truncated = false;
             let mut truncated_commands_dropped = false;
             let mut parse_errors: Vec<String> = Vec::new();
@@ -586,11 +633,45 @@ impl SessionActor {
                         if matches!(cmd, CommandBody::VerifyUia { .. }) {
                             saw_local_verify = true;
                         }
+                        // Deduplicate consecutive near-identical clicks (prevents menu open/close
+                        // self-cancellation) and non-repeatable hotkeys (e.g. double ctrl+shift+t).
+                        match &cmd {
+                            CommandBody::Click { button, point } => {
+                                if let Some(prev) = last_click
+                                    && is_near_duplicate_click(prev, *button, *point)
+                                {
+                                    continue;
+                                }
+                                last_click = Some((*button, *point));
+                                last_hotkey = None;
+                            }
+                            CommandBody::Hotkey { keys } => {
+                                let norm = normalize_hotkey(keys);
+                                if let Some(prev) = &last_hotkey
+                                    && *prev == norm
+                                    && !is_repeatable_hotkey(&norm)
+                                {
+                                    continue;
+                                }
+                                last_hotkey = Some(norm);
+                                last_click = None;
+                            }
+                            CommandBody::Sleep { .. }
+                            | CommandBody::Move { .. }
+                            | CommandBody::Label { .. }
+                            | CommandBody::Box { .. }
+                            | CommandBody::Ink { .. } => {}
+                            _ => {
+                                last_click = None;
+                                last_hotkey = None;
+                            }
+                        }
                         let is_mutating = matches!(
                             cmd,
                             CommandBody::Click { .. }
                                 | CommandBody::ClickElement { .. }
                                 | CommandBody::Drag { .. }
+                                | CommandBody::Scroll { .. }
                                 | CommandBody::Text { .. }
                                 | CommandBody::TextElement { .. }
                                 | CommandBody::FocusElement { .. }
@@ -609,6 +690,11 @@ impl SessionActor {
                             }
                             let remaining = MAX_MUTATING_ACTIONS_PER_TURN - mutating_action_count;
                             let action_cost = match &mut cmd {
+                                CommandBody::Scroll { dy, dx } => {
+                                    *dy = (*dy).clamp(-MAX_SCROLL_NOTCHES, MAX_SCROLL_NOTCHES);
+                                    *dx = (*dx).clamp(-MAX_SCROLL_NOTCHES, MAX_SCROLL_NOTCHES);
+                                    1
+                                }
                                 CommandBody::Text { content }
                                 | CommandBody::TextElement { content, .. } => {
                                     saw_text_this_turn = true;
