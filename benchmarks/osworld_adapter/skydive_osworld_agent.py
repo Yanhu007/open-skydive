@@ -124,6 +124,30 @@ def _map_key(key: str) -> str:
     return _KEY_MAP.get(key.strip().lower(), key.strip().lower())
 
 
+def _emit_text_segment(segment: str, target_os: str) -> str:
+    """Emits `pyautogui.write` for pure ASCII, or a Unicode-safe input snippet for non-ASCII."""
+    if all(ord(ch) < 128 for ch in segment):
+        return f"pyautogui.write({segment!r}, interval=0.01)"
+    if target_os.lower() == "windows":
+        return (
+            "__import__('subprocess').run(['powershell', '-NoProfile', '-Command', "
+            "'[Console]::InputEncoding=[Text.Encoding]::UTF8; $s=[Console]::In.ReadToEnd(); "
+            f"Set-Clipboard -Value $s'], input={segment!r}.encode('utf-8'), check=False); "
+            "time.sleep(0.100); pyautogui.hotkey('ctrl', 'v')"
+        )
+    # Linux X11: prefer xdotool (works in both terminals and GUI apps for full UTF-8/CJK),
+    # falling back to xclip/xsel + ctrl+v when xdotool is unavailable.
+    return (
+        f"_s={segment!r}; _sh=__import__('shutil'); _sp=__import__('subprocess'); "
+        "(_sp.run(['xdotool', 'type', '--clearmodifiers', '--delay', '12', '--', _s], check=False) "
+        "if _sh.which('xdotool') else ("
+        "_sp.run(['xclip', '-selection', 'clipboard'], input=_s.encode('utf-8'), check=False) "
+        "if _sh.which('xclip') else "
+        "_sp.run(['xsel', '--clipboard', '--input'], input=_s.encode('utf-8'), check=False), "
+        "time.sleep(0.100), pyautogui.hotkey('ctrl', 'v')))"
+    )
+
+
 def dsl_command_to_pyautogui(
     cmd: Dict[str, Any],
     screen_width: int = 1920,
@@ -164,7 +188,7 @@ def dsl_command_to_pyautogui(
         content = str(cmd.get("content", ""))
         normalized = content.replace("\r\n", "\n").replace("\r", "\n")
         if "\n" not in normalized and "\t" not in normalized:
-            return f"pyautogui.write({normalized!r}, interval=0.01)"
+            return _emit_text_segment(normalized, target_os)
         parts: List[str] = []
         lines = normalized.split("\n")
         for idx, line in enumerate(lines):
@@ -172,11 +196,11 @@ def dsl_command_to_pyautogui(
                 cells = line.split("\t")
                 for c_idx, cell in enumerate(cells):
                     if cell:
-                        parts.append(f"pyautogui.write({cell!r}, interval=0.01)")
+                        parts.append(_emit_text_segment(cell, target_os))
                     if c_idx < len(cells) - 1:
                         parts.append("pyautogui.press('tab')")
             elif line:
-                parts.append(f"pyautogui.write({line!r}, interval=0.01)")
+                parts.append(_emit_text_segment(line, target_os))
             if idx < len(lines) - 1:
                 parts.append("pyautogui.press('enter')")
         return "; ".join(parts) if parts else None

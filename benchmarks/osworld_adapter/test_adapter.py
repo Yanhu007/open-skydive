@@ -58,6 +58,15 @@ class TestOSWorldAdapter(unittest.TestCase):
             dsl_command_to_pyautogui({"kind": "text", "content": "A\t=SUM(B2:B5)"}),
             "pyautogui.write('A', interval=0.01); pyautogui.press('tab'); pyautogui.write('=SUM(B2:B5)', interval=0.01)",
         )
+        # Non-ASCII / CJK / typographic characters must NOT use pyautogui.write (which drops them).
+        cjk_linux = dsl_command_to_pyautogui({"kind": "text", "content": "深圳 福田区"}, target_os="linux") or ""
+        self.assertNotIn("pyautogui.write(", cjk_linux)
+        self.assertIn("xdotool", cjk_linux)
+        self.assertIn("深圳 福田区", cjk_linux)
+        cjk_win = dsl_command_to_pyautogui({"kind": "text", "content": "Let’s go"}, target_os="windows") or ""
+        self.assertNotIn("pyautogui.write(", cjk_win)
+        self.assertIn("Set-Clipboard", cjk_win)
+        self.assertIn("Let’s go", cjk_win)
         # Press with '+' chord must translate to hotkey.
         self.assertEqual(
             dsl_command_to_pyautogui({"kind": "press", "key": "win+r"}),
