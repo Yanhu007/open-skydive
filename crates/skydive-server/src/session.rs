@@ -41,6 +41,12 @@ fn is_run_dialog_hotkey(keys: &[String]) -> bool {
         || ((has("cmd") || has("command")) && has("space"))
 }
 
+fn is_address_bar_hotkey(keys: &[String]) -> bool {
+    let lower: Vec<String> = keys.iter().map(|k| k.to_ascii_lowercase()).collect();
+    let has = |k: &str| lower.iter().any(|x| x == k);
+    (has("ctrl") || has("cmd") || has("command")) && has("l")
+}
+
 /// Counts embedded `\t` / `\n` cell/line transitions inside a `text` payload toward the per-turn
 /// mutation budget and truncates at a separator boundary when the payload exceeds `remaining`.
 fn cap_text_separators(content: &mut String, remaining: usize) -> (usize, bool) {
@@ -185,6 +191,11 @@ pub struct SessionActor {
     pending_inspect_summary: Option<String>,
     last_turn_dsl: Vec<String>,
     last_turn_truncated_count: usize,
+    total_mutating_actions_emitted: usize,
+    last_turn_nav_only_count: u8,
+    fail_challenge_count: u8,
+    nav_done_challenge_count: u8,
+    zero_action_done_challenge_count: u8,
     batch_seq: u64,
     command_seq: u64,
     frame_seq: u64,
@@ -215,6 +226,11 @@ impl SessionActor {
             pending_inspect_summary: None,
             last_turn_dsl: Vec::new(),
             last_turn_truncated_count: 0,
+            total_mutating_actions_emitted: 0,
+            last_turn_nav_only_count: 0,
+            fail_challenge_count: 0,
+            nav_done_challenge_count: 0,
+            zero_action_done_challenge_count: 0,
             batch_seq: 0,
             command_seq: 0,
             frame_seq: 0,
@@ -282,6 +298,11 @@ impl SessionActor {
                         }
                     } else {
                         self.goal_completed = false;
+                        self.total_mutating_actions_emitted = 0;
+                        self.last_turn_nav_only_count = 0;
+                        self.fail_challenge_count = 0;
+                        self.nav_done_challenge_count = 0;
+                        self.zero_action_done_challenge_count = 0;
                         self.prefix = Some(ConversationPrefix::new_for_os(
                             self.config.model.clone(),
                             &text,
@@ -571,6 +592,7 @@ impl SessionActor {
             0
         };
         let mut first_action_ms: Option<u64> = None;
+        let mut fallback_challenged_done: Option<CommandBody> = None;
 
         for attempt in 0..2 {
             let Some(prefix) = self.prefix.clone() else {
@@ -593,6 +615,9 @@ impl SessionActor {
             let mut saw_non_inspect = false;
             let mut saw_mutating_action = false;
             let mut saw_local_verify = false;
+            let mut saw_nav_action = false;
+            let mut saw_non_nav_edit = false;
+            let mut challenged_terminal_reason: Option<String> = None;
             let mut mutating_action_count: usize = 0;
             let mut awaiting_run_dialog_enter = false;
             let mut saw_text_this_turn = false;
@@ -621,14 +646,46 @@ impl SessionActor {
                         // Hard guard: never accept a speculative `done` or `fail` in the same turn as
                         // mutating desktop actions unless `done` is preceded by an explicit local
                         // `verify_uia` assertion.
-                        if matches!(cmd, CommandBody::Fail { .. }) && saw_mutating_action {
-                            continue;
+                        if let CommandBody::Fail { ref reason } = cmd {
+                            if saw_mutating_action {
+                                continue;
+                            }
+                            if attempt == 0 && self.fail_challenge_count == 0 {
+                                self.fail_challenge_count += 1;
+                                challenged_terminal_reason = Some(format!(
+                                    "Guard: you emitted `fail` ({reason}). Before giving up, double-check you did not miss a file/setting due to case-sensitive search, a different folder (check open windows and list Desktop/Documents/Downloads), or an alternative GUI/shortcut/CLI path. If you have thoroughly verified the task is genuinely impossible, emit `fail` again now; otherwise continue with an alternative approach."
+                                ));
+                                continue;
+                            }
                         }
-                        if matches!(cmd, CommandBody::Done { .. })
-                            && saw_mutating_action
-                            && !saw_local_verify
-                        {
-                            continue;
+                        if matches!(cmd, CommandBody::Done { .. }) {
+                            if saw_mutating_action && !saw_local_verify {
+                                continue;
+                            }
+                            if attempt == 0
+                                && self.total_mutating_actions_emitted == 0
+                                && self.zero_action_done_challenge_count == 0
+                            {
+                                self.zero_action_done_challenge_count += 1;
+                                fallback_challenged_done = Some(cmd);
+                                challenged_terminal_reason = Some(
+                                    "Guard: you emitted `done` without performing any desktop action yet. Inspect the screenshot carefully: either perform the required actions to fulfill the user's request, or if the task is impossible/unsupported, emit `fail \"<reason>\"` instead of `done`. Emit `done` again ONLY if the goal was already completely satisfied on the initial screen."
+                                        .to_owned(),
+                                );
+                                continue;
+                            }
+                            if attempt == 0
+                                && self.last_turn_nav_only_count > 0
+                                && self.nav_done_challenge_count == 0
+                            {
+                                self.nav_done_challenge_count += 1;
+                                fallback_challenged_done = Some(cmd);
+                                challenged_terminal_reason = Some(
+                                    "Guard: the previous turn only opened/navigated to a URL, app, or settings page without changing any setting or saving any file. Inspect the current screenshot and perform the requested change (and verify/save it) before emitting `done`; emit `done` again ONLY if the goal was literally just opening that page."
+                                        .to_owned(),
+                                );
+                                continue;
+                            }
                         }
                         if matches!(cmd, CommandBody::VerifyUia { .. }) {
                             saw_local_verify = true;
@@ -712,8 +769,39 @@ impl SessionActor {
                                 _ => 1,
                             };
                             mutating_action_count += action_cost;
+                            self.total_mutating_actions_emitted = self
+                                .total_mutating_actions_emitted
+                                .saturating_add(action_cost);
                             saw_mutating_action = true;
                             saw_local_verify = false;
+                            match &cmd {
+                                CommandBody::OpenApp { .. }
+                                | CommandBody::FocusApp { .. }
+                                | CommandBody::OpenUri { .. } => {
+                                    saw_nav_action = true;
+                                    saw_non_nav_edit = false;
+                                }
+                                CommandBody::Hotkey { keys }
+                                    if is_run_dialog_hotkey(keys)
+                                        || is_window_launch_hotkey(keys)
+                                        || is_address_bar_hotkey(keys) =>
+                                {
+                                    saw_nav_action = true;
+                                    saw_non_nav_edit = false;
+                                }
+                                CommandBody::Text { content }
+                                    if content.contains("://")
+                                        || content.to_ascii_lowercase().starts_with("shell:") =>
+                                {
+                                    saw_nav_action = true;
+                                    saw_non_nav_edit = false;
+                                }
+                                CommandBody::Press { key }
+                                    if saw_nav_action
+                                        && (key.eq_ignore_ascii_case("enter")
+                                            || key.eq_ignore_ascii_case("return")) => {}
+                                _ => saw_non_nav_edit = true,
+                            }
                         }
                         let triggers_boundary_after_emit = text_truncated_here
                             || match &cmd {
@@ -848,6 +936,7 @@ impl SessionActor {
                 self.consecutive_inspect_turns = self.consecutive_inspect_turns.saturating_add(1);
             } else if saw_non_inspect {
                 self.consecutive_inspect_turns = 0;
+                self.last_turn_nav_only_count = u8::from(saw_nav_action && !saw_non_nav_edit);
                 if truncated_commands_dropped {
                     self.last_turn_truncated_count += 1;
                     if self.pending_inspect_summary.is_none() {
@@ -857,7 +946,29 @@ impl SessionActor {
                         );
                     }
                 }
+            } else if let Some(challenge) = challenged_terminal_reason {
+                // First `fail` or premature post-navigation `done` challenged in-turn: escalate
+                // effort and re-run once immediately without wasting a client WAIT step.
+                if let Some(prefix) = &mut self.prefix {
+                    prefix.escalate_effort();
+                }
+                self.pending_inspect_summary = Some(challenge);
+                if attempt == 0 {
+                    continue;
+                }
             } else {
+                // If an earlier attempt in this turn challenged a `Done` and the retry runner
+                // returned empty (e.g. a single-turn scripted test), honor the held `Done`.
+                if attempt == 1
+                    && let Some(done_cmd) = fallback_challenged_done.take()
+                {
+                    self.emit_ready_command(done_cmd, capture_ntp_ms, frame_generation)
+                        .await?;
+                    if let Some(ev) = completed_telemetry {
+                        self.transport.send_event(ev).await?;
+                    }
+                    break;
+                }
                 // Model emitted zero valid DSL commands (prose or malformed DSL). Escalate
                 // reasoning effort and retry once immediately within this turn instead of
                 // returning an empty turn that forces the client into a wasted WAIT cycle.

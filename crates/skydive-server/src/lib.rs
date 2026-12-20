@@ -964,4 +964,197 @@ mod tests {
         client.send_event(ClientEvent::SessionStop).await.unwrap();
         let _ = handle.await;
     }
+
+    #[tokio::test]
+    async fn session_actor_challenges_first_fail_and_post_navigation_done_in_turn() {
+        // Turn 1: premature Fail is challenged in-turn; retry emits a Click instead.
+        // Turn 2: navigation-only turn (`ctrl+l`, URL, `enter`).
+        // Turn 3: premature Done right after navigation is challenged in-turn; retry emits a Click.
+        let runner = Arc::new(ScriptedTurnRunner::new(vec![
+            vec![CommandBody::Fail {
+                reason: "file not found".to_owned(),
+            }],
+            vec![CommandBody::Click {
+                button: MouseButton::Left,
+                point: Some(Point::new(100.0, 200.0)),
+            }],
+            vec![
+                CommandBody::Hotkey {
+                    keys: vec!["ctrl".to_owned(), "l".to_owned()],
+                },
+                CommandBody::Text {
+                    content: "edge://settings/search".to_owned(),
+                },
+                CommandBody::Press {
+                    key: "enter".to_owned(),
+                },
+            ],
+            vec![CommandBody::Done {
+                summary: "opened settings".to_owned(),
+            }],
+            vec![CommandBody::Click {
+                button: MouseButton::Left,
+                point: Some(Point::new(500.0, 400.0)),
+            }],
+        ]));
+        let (mut client, server) = in_memory_pair(32);
+        let actor = SessionActor::new(SessionConfig::sidecar("sess-challenge"), server, runner);
+        let handle = tokio::spawn(actor.run());
+
+        let _ = client.recv_event().await; // SessionCreated
+        client
+            .send_event(ClientEvent::InputTextAppend {
+                client_event_id: "ch1".to_owned(),
+                submission_id: "ch1".to_owned(),
+                text: "Change Edge search engine".to_owned(),
+                mode: ExecutionMode::Act,
+                steer: false,
+                partial: false,
+                target_os: Some("windows".to_owned()),
+            })
+            .await
+            .unwrap();
+        let _ = client.recv_event().await; // InputAccepted
+
+        // Turn 1: Fail challenged -> Click delivered directly before TelemetryFrame.
+        assert!(matches!(
+            client.recv_event().await,
+            Some(ServerEvent::ComputerCommands { ref updates, .. })
+                if matches!(updates[0].command, Some(CommandBody::Click { .. }))
+        ));
+        assert!(matches!(
+            client.recv_event().await,
+            Some(ServerEvent::TelemetryFrame { .. })
+        ));
+
+        // Turn 2: navigation-only turn.
+        client
+            .send_event(ClientEvent::ComputerCommandResults {
+                batch_seq: 1,
+                settled_in_ms: 20,
+                results: vec![],
+            })
+            .await
+            .unwrap();
+        while let Some(ev) = client.recv_event().await {
+            if matches!(ev, ServerEvent::TelemetryFrame { .. }) {
+                break;
+            }
+        }
+
+        // Turn 3: premature Done after navigation is challenged -> Click delivered directly.
+        client
+            .send_event(ClientEvent::ComputerCommandResults {
+                batch_seq: 2,
+                settled_in_ms: 20,
+                results: vec![],
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_event().await,
+            Some(ServerEvent::ComputerCommands { ref updates, .. })
+                if matches!(updates[0].command, Some(CommandBody::Click { .. }))
+        ));
+        assert!(matches!(
+            client.recv_event().await,
+            Some(ServerEvent::TelemetryFrame { .. })
+        ));
+
+        client.send_event(ClientEvent::SessionStop).await.unwrap();
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn session_actor_challenges_zero_action_done_and_click_before_address_bar_nav() {
+        let runner = Arc::new(ScriptedTurnRunner::new(vec![
+            // Turn 1 attempt 0: zero-action Done must be challenged in-turn.
+            vec![CommandBody::Done {
+                summary: "nothing done yet".to_owned(),
+            }],
+            // Turn 1 attempt 1: model clicks address bar + ctrl+l + URL + enter (still nav-only).
+            vec![
+                CommandBody::Click {
+                    button: MouseButton::Left,
+                    point: Some(Point::new(500.0, 70.0)),
+                },
+                CommandBody::Hotkey {
+                    keys: vec!["ctrl".to_owned(), "l".to_owned()],
+                },
+                CommandBody::Text {
+                    content: "chrome://settings/security".to_owned(),
+                },
+                CommandBody::Press {
+                    key: "enter".to_owned(),
+                },
+            ],
+            // Turn 2 attempt 0: Done right after address-bar nav must still be challenged.
+            vec![CommandBody::Done {
+                summary: "opened security page".to_owned(),
+            }],
+            // Turn 2 attempt 1: model clicks the actual toggle.
+            vec![CommandBody::Click {
+                button: MouseButton::Left,
+                point: Some(Point::new(400.0, 500.0)),
+            }],
+        ]));
+        let (mut client, server) = in_memory_pair(32);
+        let actor = SessionActor::new(SessionConfig::sidecar("sess-zero-done"), server, runner);
+        let handle = tokio::spawn(actor.run());
+
+        let _ = client.recv_event().await; // SessionCreated
+        client
+            .send_event(ClientEvent::InputTextAppend {
+                client_event_id: "z1".to_owned(),
+                submission_id: "z1".to_owned(),
+                text: "Enable Safe Browsing".to_owned(),
+                mode: ExecutionMode::Act,
+                steer: false,
+                partial: false,
+                target_os: Some("windows".to_owned()),
+            })
+            .await
+            .unwrap();
+        let _ = client.recv_event().await; // InputAccepted
+
+        // Turn 1: zero-action Done challenged -> Click/Hotkey/Text/Press delivered.
+        let mut turn1_has_done = false;
+        let mut turn1_cmds = 0usize;
+        while let Some(ev) = client.recv_event().await {
+            match ev {
+                ServerEvent::ComputerCommands { updates, .. } => {
+                    turn1_cmds += 1;
+                    if matches!(updates[0].command, Some(CommandBody::Done { .. })) {
+                        turn1_has_done = true;
+                    }
+                }
+                ServerEvent::TelemetryFrame { .. } => break,
+                _ => {}
+            }
+        }
+        assert!(!turn1_has_done);
+        assert_eq!(turn1_cmds, 4);
+
+        // Turn 2: Done after click+ctrl+l+url+enter challenged -> Click delivered.
+        client
+            .send_event(ClientEvent::ComputerCommandResults {
+                batch_seq: 1,
+                settled_in_ms: 20,
+                results: vec![],
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_event().await,
+            Some(ServerEvent::ComputerCommands { ref updates, .. })
+                if matches!(updates[0].command, Some(CommandBody::Click { .. }))
+        ));
+        assert!(matches!(
+            client.recv_event().await,
+            Some(ServerEvent::TelemetryFrame { .. })
+        ));
+
+        client.send_event(ClientEvent::SessionStop).await.unwrap();
+        let _ = handle.await;
+    }
 }
