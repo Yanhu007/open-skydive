@@ -165,6 +165,19 @@ mod tests {
             }
             other => panic!("expected Cancelled update, got {other:?}"),
         }
+        let Some(ServerEvent::ComputerInspectStarted { id, .. }) = client.recv_event().await else {
+            panic!("steering a visual turn requires a new observation");
+        };
+        client
+            .send_event(ClientEvent::ComputerInspectResult {
+                id,
+                frontmost_app: "Excel".into(),
+                window_bounds: skydive_proto::RectPx::default(),
+                focused_element: None,
+                interactive_nodes: vec![],
+            })
+            .await
+            .unwrap();
         assert!(matches!(
             client.recv_event().await,
             Some(ServerEvent::ComputerCommands { .. })

@@ -18,7 +18,7 @@
   ];
   let speedIndex = 1;
   let paused = false;
-  let hasActiveGoal = false;
+  let taskId = null;
   let voiceListening = false;
 
   function setVoiceListening(active) {
@@ -29,7 +29,7 @@
       : "Toggle voice mode (Ctrl/Cmd + D)";
     if (voiceListening) {
       setStatus("running", "Listening...");
-    } else if (!hasActiveGoal) {
+    } else if (!taskId) {
       setStatus("ready", "Ready");
     }
   }
@@ -42,14 +42,17 @@
     if (window.__TAURI__ && window.__TAURI__.core) {
       return window.__TAURI__.core.invoke(cmd, payload);
     }
-    return Promise.resolve();
+    return Promise.reject(new Error("Desktop bridge unavailable"));
   };
 
   function setStatus(state, text) {
     statusDot.dataset.state = state;
     statusDot.title = text;
     statusLabel.textContent = text;
+    statusLabel.title = text;
   }
+
+  const showError = (error) => setStatus("stopped", String(error));
 
   function syncPauseButton() {
     pauseIcon.classList.toggle("hidden", paused);
@@ -58,24 +61,25 @@
     pauseBtn.setAttribute("aria-label", paused ? "Resume session" : "Pause session");
   }
 
-  function submitCurrentInput() {
+  async function submitCurrentInput() {
     const text = steerInput.value.trim();
-    if (!text) return;
-    const steer = hasActiveGoal;
-    hasActiveGoal = true;
-    paused = false;
-    syncPauseButton();
-    setStatus("running", steer ? `Steer: ${text}` : text);
-    steerInput.value = "";
-    invoke("submit_instruction", {
-      text,
-      steer,
-      speed: SPEEDS[speedIndex].value,
-    });
+    if (!text || sendBtn.disabled) return;
+    sendBtn.disabled = true;
+    try {
+      await invoke("submit_instruction", { text, taskId, speed: SPEEDS[speedIndex].value });
+      if (steerInput.value.trim() === text) steerInput.value = "";
+      paused = false;
+      syncPauseButton();
+      if (taskId) setStatus("running", "Running");
+    } catch (error) {
+      showError(error);
+    } finally {
+      sendBtn.disabled = false;
+    }
   }
 
   steerInput.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
+    if (event.key === "Enter" && !event.isComposing) {
       submitCurrentInput();
     }
   });
@@ -88,22 +92,26 @@
     speedBtn.dataset.speed = next.value;
     speedLabel.textContent = next.badge;
     speedBtn.title = `Cursor speed: ${next.title} (click to cycle)`;
-    invoke("set_cursor_speed", { speed: next.value });
+    invoke("set_cursor_speed", { speed: next.value }).catch(showError);
   });
 
-  pauseBtn.addEventListener("click", () => {
-    paused = !paused;
-    syncPauseButton();
-    setStatus(paused ? "paused" : "running", paused ? "Paused" : "Running");
-    invoke(paused ? "pause_session" : "resume_session", {});
+  pauseBtn.addEventListener("click", async () => {
+    if (!taskId) return;
+    const id = taskId;
+    const next = !paused;
+    try {
+      await invoke(next ? "pause_session" : "resume_session", { taskId: id });
+      if (id !== taskId) return;
+      paused = next;
+      syncPauseButton();
+      setStatus(paused ? "paused" : "running", paused ? "Paused" : "Running");
+    } catch (error) {
+      showError(error);
+    }
   });
 
   stopBtn.addEventListener("click", () => {
-    paused = false;
-    hasActiveGoal = false;
-    syncPauseButton();
-    setStatus("stopped", "Stopped");
-    invoke("stop_session", {});
+    if (taskId) invoke("stop_session", { taskId }).catch(showError);
   });
 
   const authBanner = document.getElementById("device-auth-banner");
@@ -128,7 +136,18 @@
   window.__SKYDIVE_HUD__ = {
     applyUiEvent(ev) {
       if (!ev || !ev.kind) return;
-      if (ev.kind === "status_label") {
+      if (ev.kind === "task_started") {
+        taskId = ev.task_id;
+        paused = false;
+        syncPauseButton();
+        setStatus("running", "Running");
+      } else if (ev.kind === "task_finished") {
+        if (taskId && ev.task_id !== taskId) return;
+        taskId = null;
+        paused = false;
+        syncPauseButton();
+        setStatus(ev.title.startsWith("Completed") ? "ready" : "stopped", ev.title);
+      } else if (ev.kind === "status_label") {
         const lower = (ev.title || "").toLowerCase();
         const state = lower.includes("done") || lower.includes("ready")
           ? "ready"

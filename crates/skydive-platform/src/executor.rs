@@ -138,6 +138,7 @@ pub struct ClientExecutor {
     capture: Option<Arc<dyn ScreenCaptureProvider>>,
     settlement: SettlementDetector,
     human_interrupted: Arc<AtomicBool>,
+    interactive_pause: bool,
     ax_wakeup: Arc<Notify>,
     last_cursor_logical: (f32, f32),
     last_capture_ms: u32,
@@ -180,6 +181,7 @@ impl ClientExecutor {
             capture,
             settlement: SettlementDetector::default(),
             human_interrupted: Arc::new(AtomicBool::new(false)),
+            interactive_pause: false,
             ax_wakeup: Arc::new(Notify::new()),
             last_cursor_logical: (0.0, 0.0),
             last_capture_ms: 0,
@@ -247,6 +249,14 @@ impl ClientExecutor {
         self
     }
 
+    /// A HUD can resume the same task after physical takeover. Headless hosts still
+    /// return `PausedByUser` so their caller never waits for an absent UI.
+    #[must_use]
+    pub const fn with_interactive_pause(mut self) -> Self {
+        self.interactive_pause = true;
+        self
+    }
+
     /// Returns a notifier that AX/UIA focus or value-change listeners can signal to wake
     /// adaptive visual settlement early.
     pub fn ax_wakeup_handle(&self) -> Arc<Notify> {
@@ -255,13 +265,27 @@ impl ClientExecutor {
 
     /// Runs a multi-step goal loop over `transport` until `done`, safety gate, human yield,
     /// or `max_steps` is reached.
-    #[allow(clippy::too_many_lines)]
     pub async fn run_goal(
         &mut self,
         transport: &mut ClientTransport,
         goal: &str,
         mode: ExecutionMode,
         max_steps: u32,
+    ) -> ExecutorOutcome {
+        self.run_goal_with_start(transport, goal, mode, max_steps, |_| {})
+            .await
+    }
+
+    /// Expose a control-only handle to the host after submission. This future remains
+    /// the sole receiver for the original goal and all its steering revisions.
+    #[allow(clippy::too_many_lines)]
+    pub async fn run_goal_with_start(
+        &mut self,
+        transport: &mut ClientTransport,
+        goal: &str,
+        mode: ExecutionMode,
+        max_steps: u32,
+        started_task: impl FnOnce(tokio::sync::mpsc::Sender<ClientEvent>),
     ) -> ExecutorOutcome {
         let started = Instant::now();
         if let Some(logger) = &self.trace_logger {
@@ -310,6 +334,7 @@ impl ClientExecutor {
             );
         }
 
+        started_task(transport.control_sender());
         let mut total_steps = 0usize;
         let mut turns = 0u32;
         let mut consecutive_empty_turns = 0u32;
@@ -476,6 +501,14 @@ impl ClientExecutor {
                             nacked_batch_seq = Some(batch_seq);
                             batch_results.clear();
                             let _ = self.injector.release_all();
+                            if self.interactive_pause && nack_reason == NackReason::HumanTakeover {
+                                if let Err(err) =
+                                    transport.send_event(ClientEvent::SessionPause).await
+                                {
+                                    tracing::warn!(%err, "desktop pause failed");
+                                }
+                                break;
+                            }
                             let _ = transport
                                 .send_event(ClientEvent::ComputerInputNack {
                                     batch_seq,

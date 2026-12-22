@@ -1,7 +1,7 @@
 //! Dual-window desktop session controller bridging HUD commands, click-through overlay
 //! rendering events, `< 5 ms` physical yield interrupts, and the embedded Sidecar `SessionActor`.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,8 @@ use skydive_proto::{
 };
 use skydive_server::{SessionActor, SessionConfig, TurnRunner};
 use skydive_transport::{
-    ClientTransport, DEFAULT_CONTROL_CAPACITY, TransportError, in_memory_pair,
+    ClientTransport, DEFAULT_CONTROL_CAPACITY, TaskControls, TaskLease, TransportError,
+    in_memory_pair,
 };
 use tokio::sync::mpsc;
 
@@ -20,6 +21,13 @@ use tokio::sync::mpsc;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DesktopUiEvent {
+    TaskStarted {
+        task_id: String,
+    },
+    TaskFinished {
+        task_id: String,
+        title: String,
+    },
     /// Updates the floating HUD status pill label.
     StatusLabel {
         /// Human-readable status text.
@@ -83,6 +91,120 @@ pub enum DesktopUiEvent {
         /// `true` when voice capture/VAD is actively listening.
         listening: bool,
     },
+}
+
+/// The HUD, CLI goal and speech input all feed this single desktop owner.
+#[derive(Clone, Debug)]
+pub struct DesktopTasks {
+    jobs: mpsc::Sender<DesktopGoal>,
+    controls: TaskControls,
+    next_id: Arc<AtomicU64>,
+    speed: Arc<Mutex<CursorSpeed>>,
+    interrupted: Arc<AtomicBool>,
+    unavailable: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct DesktopGoal {
+    pub lease: TaskLease,
+    pub text: String,
+}
+
+impl DesktopTasks {
+    pub fn new(unavailable: Option<String>) -> (Self, mpsc::Receiver<DesktopGoal>) {
+        let (jobs, rx) = mpsc::channel(1);
+        (
+            Self {
+                jobs,
+                controls: TaskControls::default(),
+                next_id: Arc::new(AtomicU64::new(1)),
+                speed: Arc::new(Mutex::new(CursorSpeed::Balanced)),
+                interrupted: Arc::new(AtomicBool::new(false)),
+                unavailable,
+            },
+            rx,
+        )
+    }
+
+    pub fn speed(&self) -> CursorSpeed {
+        *self
+            .speed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn set_speed(&self, speed: CursorSpeed) {
+        *self
+            .speed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = speed;
+    }
+
+    pub fn active_id(&self) -> Option<String> {
+        self.controls.active_id()
+    }
+
+    pub fn interrupt_flag(&self) -> Arc<AtomicBool> {
+        self.interrupted.clone()
+    }
+
+    pub fn check_available(&self) -> Result<(), String> {
+        if let Some(error) = &self.unavailable {
+            return Err(error.clone());
+        }
+        Ok(())
+    }
+
+    pub fn submit(&self, text: String, task_id: Option<&str>) -> Result<String, String> {
+        self.check_available()?;
+        if text.trim().is_empty() {
+            return Err("Empty desktop instruction".into());
+        }
+        if let Some(id) = task_id {
+            self.controls.steer(id, text)?;
+            self.resume(id)?;
+            return Ok(id.to_owned());
+        }
+        let id = format!("desktop-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let lease = self.controls.claim(id.clone(), ExecutionMode::Act)?;
+        self.interrupted.store(false, Ordering::Release);
+        self.jobs
+            .try_send(DesktopGoal { lease, text })
+            .map_err(|_| "Desktop worker is unavailable".to_owned())?;
+        Ok(id)
+    }
+
+    pub fn send(&self, id: &str, event: ClientEvent) -> Result<(), String> {
+        self.controls.send(id, event).map_err(str::to_owned)
+    }
+
+    pub fn resume(&self, id: &str) -> Result<(), String> {
+        if self.active_id().as_deref() != Some(id) {
+            return Err("Task is no longer active".into());
+        }
+        self.interrupted.store(false, Ordering::Release);
+        self.send(id, ClientEvent::SessionResume)
+    }
+
+    pub fn yield_to_human(&self, action: YieldAction) -> Option<DesktopUiEvent> {
+        if action == YieldAction::IgnoreSynthetic {
+            return None;
+        }
+        let aborted = action == YieldAction::AbortDoubleEsc;
+        if self.interrupted.swap(true, Ordering::AcqRel) && !aborted {
+            return None;
+        }
+        let id = self.active_id()?;
+        let event = if aborted {
+            ClientEvent::SessionStop
+        } else {
+            ClientEvent::SessionPause
+        };
+        if let Err(err) = self.send(&id, event) {
+            tracing::warn!(%err, "desktop control was not delivered");
+        }
+        Some(DesktopUiEvent::HumanYield { aborted })
+    }
 }
 
 /// Cloneable command handle for sending HUD / Guardian / yield commands without blocking event polling.
@@ -214,6 +336,10 @@ impl DesktopSessionController {
             speed: Arc::clone(&self.speed),
             event_seq: Arc::clone(&self.event_seq),
         }
+    }
+
+    pub fn into_transport(self) -> ClientTransport {
+        self.transport
     }
 
     /// Updates the decoupled virtual cursor animation speed (`Deliberate` / `Balanced` / `Fast`).

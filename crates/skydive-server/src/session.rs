@@ -376,6 +376,9 @@ impl SessionActor {
 
                     if matches!(self.state, SessionState::Paused { .. }) {
                         self.state = SessionState::Paused { resume_turn: true };
+                    } else if steer && self.prev_keyframe_webp.is_some() {
+                        // An interrupted batch may already have changed the target.
+                        self.request_observation().await?;
                     } else if self.config.enable_instant_router
                         && !steer
                         && !partial

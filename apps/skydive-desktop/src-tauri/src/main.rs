@@ -7,74 +7,70 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use skydive_copilot::{CopilotResponsesClient, StaticTokenProvider};
-use skydive_desktop::{DesktopCommandHandle, DesktopSessionController, DesktopUiEvent};
+use skydive_desktop::{DesktopSessionController, DesktopTasks, DesktopUiEvent};
 use skydive_platform::{
     AccessibilityProvider, ClientExecutor, CoordinateMapper, ExecutorConfig, InputInjector,
     ScreenCaptureProvider, SessionRecorder, SessionTraceLogger, SyntheticEventTag, TraceRecord,
-    YieldAction, current_unix_ms, sanitize_command_for_log,
+    current_unix_ms, sanitize_command_for_log,
 };
-use skydive_proto::{ApprovalScope, CursorSpeed, ExecutionMode, HostAuthLease};
-use skydive_server::{
-    CopilotTurnRunner, ScriptedTurnRunner, SessionActor, SessionConfig, TurnRunner,
-};
-use skydive_transport::{DEFAULT_CONTROL_CAPACITY, in_memory_pair};
+use skydive_proto::{ApprovalScope, ClientEvent, CursorSpeed, ExecutionMode, HostAuthLease};
+use skydive_server::{CopilotTurnRunner, TurnRunner};
 use tauri::{Emitter as _, Manager as _, State};
 #[cfg(target_os = "macos")]
 use tauri::{LogicalPosition, LogicalSize};
 #[cfg(target_os = "windows")]
 use tauri::{PhysicalPosition, PhysicalSize};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt as _, ShortcutState};
 
 const UI_EVENT_NAME: &str = "skydive-ui-event";
 
 #[tauri::command]
 async fn submit_instruction(
-    state: State<'_, DesktopCommandHandle>,
+    state: State<'_, DesktopTasks>,
     text: String,
-    steer: bool,
+    task_id: Option<String>,
     speed: Option<String>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     if let Some(s) = speed {
-        state.set_cursor_speed(parse_speed(&s));
+        state.set_speed(parse_speed(&s));
     }
-    state
-        .submit_instruction(text, ExecutionMode::Act, steer)
-        .await
-        .map_err(|e| e.to_string())
+    state.submit(text, task_id.as_deref())
 }
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-fn set_cursor_speed(state: State<'_, DesktopCommandHandle>, speed: String) {
-    state.set_cursor_speed(parse_speed(&speed));
+fn set_cursor_speed(state: State<'_, DesktopTasks>, speed: String) {
+    state.set_speed(parse_speed(&speed));
 }
 
 #[tauri::command]
-async fn pause_session(state: State<'_, DesktopCommandHandle>) -> Result<(), String> {
-    state.pause_session().await.map_err(|e| e.to_string())
+async fn pause_session(state: State<'_, DesktopTasks>, task_id: String) -> Result<(), String> {
+    state.send(&task_id, ClientEvent::SessionPause)
 }
 
 #[tauri::command]
-async fn resume_session(state: State<'_, DesktopCommandHandle>) -> Result<(), String> {
-    state.resume_session().await.map_err(|e| e.to_string())
+async fn resume_session(state: State<'_, DesktopTasks>, task_id: String) -> Result<(), String> {
+    state.resume(&task_id)
 }
 
 #[tauri::command]
-async fn stop_session(state: State<'_, DesktopCommandHandle>) -> Result<(), String> {
-    state.stop_session().await.map_err(|e| e.to_string())
+async fn stop_session(state: State<'_, DesktopTasks>, task_id: String) -> Result<(), String> {
+    state.send(&task_id, ClientEvent::SessionStop)
 }
 
 #[tauri::command]
-async fn clear_annotations(state: State<'_, DesktopCommandHandle>) -> Result<(), String> {
-    state.clear_annotations().await.map_err(|e| e.to_string())
+async fn clear_annotations(app: tauri::AppHandle) -> Result<(), String> {
+    app.emit(UI_EVENT_NAME, DesktopUiEvent::ClearOverlay)
+        .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
 async fn approve_safety_check(
-    state: State<'_, DesktopCommandHandle>,
+    state: State<'_, DesktopTasks>,
+    task_id: String,
     check_id: String,
     approved: bool,
     scope: String,
@@ -84,10 +80,14 @@ async fn approve_safety_check(
     } else {
         ApprovalScope::Once
     };
-    state
-        .approve_safety_check(check_id, approved, parsed_scope)
-        .await
-        .map_err(|e| e.to_string())
+    state.send(
+        &task_id,
+        ClientEvent::ComputerSafetyDecision {
+            check_id,
+            approved,
+            scope: parsed_scope,
+        },
+    )
 }
 
 fn parse_speed(s: &str) -> CursorSpeed {
@@ -98,19 +98,19 @@ fn parse_speed(s: &str) -> CursorSpeed {
     }
 }
 
-fn build_runner() -> Arc<dyn TurnRunner> {
-    if let Ok(token) = std::env::var("SKYDIVE_COPILOT_TOKEN") {
-        let provider = Arc::new(StaticTokenProvider::from_lease(HostAuthLease {
-            bearer_token: token,
-            profile_generation: 1,
-            expires_at_unix_ms: u64::MAX,
-            endpoint: std::env::var("SKYDIVE_COPILOT_ENDPOINT").ok(),
-        }));
-        if let Ok(client) = CopilotResponsesClient::new(provider) {
-            return Arc::new(CopilotTurnRunner::new(client));
-        }
-    }
-    Arc::new(ScriptedTurnRunner::default())
+fn build_runner() -> Result<Arc<dyn TurnRunner>, String> {
+    let token = std::env::var("SKYDIVE_COPILOT_TOKEN")
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+        .ok_or("Configure SKYDIVE_COPILOT_TOKEN to run desktop tasks")?;
+    let provider = Arc::new(StaticTokenProvider::from_lease(HostAuthLease {
+        bearer_token: token,
+        profile_generation: 1,
+        expires_at_unix_ms: u64::MAX,
+        endpoint: std::env::var("SKYDIVE_COPILOT_ENDPOINT").ok(),
+    }));
+    let client = CopilotResponsesClient::new(provider).map_err(|err| err.to_string())?;
+    Ok(Arc::new(CopilotTurnRunner::new(client)))
 }
 
 struct CliOptions {
@@ -181,29 +181,24 @@ fn main() {
         .build()
         .expect("failed to start Tokio runtime");
 
-    let runner = build_runner();
-    let (mut client_transport, server_transport) = in_memory_pair(DEFAULT_CONTROL_CAPACITY);
-    let actor = SessionActor::new(
-        SessionConfig::sidecar("desktop-sidecar-1"),
-        server_transport,
-        runner,
-    );
-    rt.spawn(async move {
-        let _ = actor.run().await;
-    });
-    let _ = rt.block_on(client_transport.recv_event());
-
-    let ui_ctrl = rt.block_on(DesktopSessionController::spawn_sidecar(
-        "desktop-ui-cmd",
-        Arc::new(ScriptedTurnRunner::default()),
-    ));
-    let cmd_handle = ui_ctrl.command_handle();
+    let runner = if opts.overlay_daemon {
+        Err("Overlay daemon is display only".to_owned())
+    } else {
+        build_runner()
+    };
+    if let Err(error) = &runner
+        && opts.goal.is_some()
+    {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+    let (tasks, mut jobs) = DesktopTasks::new(runner.as_ref().err().cloned());
     let tag = SyntheticEventTag::for_current_process();
-    let human_interrupted = Arc::new(AtomicBool::new(false));
-    let human_flag_hook = Arc::clone(&human_interrupted);
+    let input_tasks = tasks.clone();
 
     tauri::Builder::default()
-        .manage(cmd_handle)
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .manage(tasks.clone())
         .invoke_handler(tauri::generate_handler![
             submit_instruction,
             set_cursor_speed,
@@ -215,35 +210,26 @@ fn main() {
         ])
         .setup(move |app| {
             if !opts.overlay_daemon {
-                let app_for_hotkey = app.handle().clone();
-                if let Ok(guard) = skydive_platform::GlobalHotkeyGuard::register(
-                    skydive_platform::GlobalHotkeySpec::default(),
-                    move || {
-                        if let Some(hud) = app_for_hotkey.get_webview_window("hud") {
+                let shortcut = if cfg!(target_os = "macos") {
+                    "Alt+Space"
+                } else {
+                    "Ctrl+Space"
+                };
+                if let Err(err) = app
+                    .global_shortcut()
+                    .on_shortcut(shortcut, |app, _, event| {
+                        if event.state == ShortcutState::Pressed
+                            && let Some(hud) = app.get_webview_window("hud")
+                        {
                             if hud.is_visible().unwrap_or(false) {
                                 let _ = hud.hide();
                             } else {
                                 let _ = hud.show();
                             }
                         }
-                    },
-                ) {
-                    app.manage(guard);
-                }
-                let app_for_voice = app.handle().clone();
-                let voice_listening = Arc::new(AtomicBool::new(false));
-                if let Ok(voice_guard) = skydive_platform::GlobalHotkeyGuard::register(
-                    skydive_platform::GlobalHotkeySpec::voice_toggle(),
-                    move || {
-                        let next = !voice_listening.load(Ordering::Acquire);
-                        voice_listening.store(next, Ordering::Release);
-                        let _ = app_for_voice.emit(
-                            UI_EVENT_NAME,
-                            DesktopUiEvent::VoiceModeToggled { listening: next },
-                        );
-                    },
-                ) {
-                    app.manage(voice_guard);
+                    })
+                {
+                    eprintln!("HUD shortcut unavailable: {err}");
                 }
             }
             #[cfg(target_os = "windows")]
@@ -291,14 +277,8 @@ fn main() {
                         skydive_platform::windows_hook::Win32PhysicalInputMonitor::start(
                             tag,
                             move |action| {
-                                if action != YieldAction::IgnoreSynthetic {
-                                    human_flag_hook.store(true, Ordering::Release);
-                                    let _ = app_handle_yield.emit(
-                                        UI_EVENT_NAME,
-                                        DesktopUiEvent::HumanYield {
-                                            aborted: action == YieldAction::AbortDoubleEsc,
-                                        },
-                                    );
+                                if let Some(event) = input_tasks.yield_to_human(action) {
+                                    let _ = app_handle_yield.emit(UI_EVENT_NAME, event);
                                 }
                             },
                         )
@@ -343,14 +323,8 @@ fn main() {
                 if let Ok(monitor) = skydive_platform::macos_hook::MacOsPhysicalInputMonitor::start(
                     tag,
                     move |action| {
-                        if action != YieldAction::IgnoreSynthetic {
-                            human_flag_hook.store(true, Ordering::Release);
-                            let _ = app_handle_yield.emit(
-                                UI_EVENT_NAME,
-                                DesktopUiEvent::HumanYield {
-                                    aborted: action == YieldAction::AbortDoubleEsc,
-                                },
-                            );
+                        if let Some(event) = input_tasks.yield_to_human(action) {
+                            let _ = app_handle_yield.emit(UI_EVENT_NAME, event);
                         }
                     },
                 ) {
@@ -372,216 +346,277 @@ fn main() {
                 });
             }
 
-            if let Some(goal) = opts.goal {
+            if let Ok(runner) = runner {
                 let app_handle = app.handle().clone();
                 let max_steps = opts.max_steps;
                 let exit_on_done = opts.exit_on_done;
                 let record_video = opts.record_video;
                 rt.spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    let _ = app_handle.emit(
-                        UI_EVENT_NAME,
-                        DesktopUiEvent::StatusLabel {
-                            title: format!("Running: {goal}"),
-                        },
-                    );
-                    let _ = app_handle.emit(
-                        UI_EVENT_NAME,
-                        DesktopUiEvent::MoveCursor {
-                            point: skydive_proto::Point::new(500.0, 500.0),
-                            speed: CursorSpeed::Balanced,
-                        },
-                    );
-
-                    let started = Instant::now();
-                    if let Some((capture, a11y, injector, mapper)) = build_native_executor_deps(tag)
-                    {
-                        let trace_logger = SessionTraceLogger::create_default("skydive-desktop")
-                            .ok()
-                            .map(Arc::new);
-                        let recorder = if record_video {
-                            SessionRecorder::start_default(
-                                "skydive-desktop",
-                                Arc::clone(&capture),
-                                0,
-                                5,
-                            )
-                            .ok()
-                        } else {
-                            None
-                        };
-                        let rec_overlay = recorder.as_ref().map(SessionRecorder::overlay_handle);
-                        if let Some(ov) = &rec_overlay {
-                            ov.set_cursor(skydive_proto::Point::new(500.0, 500.0));
-                            ov.set_action(format!("Goal: {goal}"));
+                    if let Some(goal) = opts.goal {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        if let Err(err) = tasks.submit(goal, None) {
+                            eprintln!("Desktop submission failed: {err}");
+                            if exit_on_done {
+                                std::process::exit(1);
+                            }
                         }
-
-                        let overlay_app = app_handle.clone();
-                        let ui_logger = trace_logger.clone();
-                        let mut executor = ClientExecutor::new(
-                            ExecutorConfig::default(),
-                            mapper,
-                            injector,
-                            Some(a11y),
-                            Some(capture),
+                    }
+                    while let Some(job) = jobs.recv().await {
+                        let goal = job.text;
+                        let task_id = job.lease.id().to_owned();
+                        let mut client_transport = DesktopSessionController::spawn_sidecar(
+                            task_id.clone(),
+                            runner.clone(),
                         )
-                        .with_human_interrupt_flag(human_interrupted)
-                        .with_command_observer(Arc::new(move |cmd| {
-                            use skydive_proto::CommandBody;
-                            let sanitized = sanitize_command_for_log(cmd, false);
-                            if let Some(ov) = &rec_overlay {
-                                ov.set_action(sanitized);
-                            }
-                            match cmd {
-                                CommandBody::Move { point } => {
-                                    if let Some(ov) = &rec_overlay {
-                                        ov.set_cursor(*point);
-                                    }
-                                    if let Some(log) = &ui_logger {
-                                        log.write_record(TraceRecord {
-                                            ts_unix_ms: current_unix_ms(),
-                                            session_id: String::new(),
-                                            turn: 0,
-                                            step: 0,
-                                            event: "ui_event".to_owned(),
-                                            dsl: Some(format!(
-                                                "overlay.move_cursor({},{})",
-                                                point.x, point.y
-                                            )),
-                                            frontmost_app: None,
-                                            normalized_point: Some((point.x, point.y)),
-                                            mapped_logical: None,
-                                            snapped_logical: None,
-                                            ok: Some(true),
-                                            error: None,
-                                            exec_ms: None,
-                                            stage_timings: None,
-                                        });
-                                    }
-                                    let _ = overlay_app.emit(
-                                        UI_EVENT_NAME,
-                                        DesktopUiEvent::MoveCursor {
-                                            point: *point,
-                                            speed: CursorSpeed::Balanced,
-                                        },
-                                    );
-                                }
-                                CommandBody::Click {
-                                    point: Some(point), ..
-                                } => {
-                                    if let Some(ov) = &rec_overlay {
-                                        ov.record_click(*point);
-                                    }
-                                    if let Some(log) = &ui_logger {
-                                        log.write_record(TraceRecord {
-                                            ts_unix_ms: current_unix_ms(),
-                                            session_id: String::new(),
-                                            turn: 0,
-                                            step: 0,
-                                            event: "ui_event".to_owned(),
-                                            dsl: Some(format!(
-                                                "overlay.click_cursor({},{})",
-                                                point.x, point.y
-                                            )),
-                                            frontmost_app: None,
-                                            normalized_point: Some((point.x, point.y)),
-                                            mapped_logical: None,
-                                            snapped_logical: None,
-                                            ok: Some(true),
-                                            error: None,
-                                            exec_ms: None,
-                                            stage_timings: None,
-                                        });
-                                    }
-                                    let _ = overlay_app.emit(
-                                        UI_EVENT_NAME,
-                                        DesktopUiEvent::MoveCursor {
-                                            point: *point,
-                                            speed: CursorSpeed::Balanced,
-                                        },
-                                    );
-                                    let _ = overlay_app.emit(
-                                        UI_EVENT_NAME,
-                                        DesktopUiEvent::OverlayAnnotation {
-                                            command: CommandBody::Circle {
-                                                center: *point,
-                                                radius: 18.0,
-                                                color: Some("#22D3EE".to_owned()),
-                                            },
-                                        },
-                                    );
-                                }
-                                CommandBody::Label { title, at: None } => {
-                                    let _ = overlay_app.emit(
-                                        UI_EVENT_NAME,
-                                        DesktopUiEvent::StatusLabel {
-                                            title: title.clone(),
-                                        },
-                                    );
-                                }
-                                CommandBody::Clear => {
-                                    let _ = overlay_app
-                                        .emit(UI_EVENT_NAME, DesktopUiEvent::ClearOverlay);
-                                }
-                                CommandBody::Box { .. }
-                                | CommandBody::Circle { .. }
-                                | CommandBody::Line { .. }
-                                | CommandBody::Arrow { .. }
-                                | CommandBody::Platter { .. }
-                                | CommandBody::Ink { .. }
-                                | CommandBody::Label { at: Some(_), .. } => {
-                                    let _ = overlay_app.emit(
-                                        UI_EVENT_NAME,
-                                        DesktopUiEvent::OverlayAnnotation {
-                                            command: cmd.clone(),
-                                        },
-                                    );
-                                }
-                                _ => {}
-                            }
-                        }));
-
-                        if let Some(logger) = trace_logger {
-                            executor = executor.with_trace_logger(logger);
-                        }
-
-                        let outcome = executor
-                            .run_goal(&mut client_transport, &goal, ExecutionMode::Act, max_steps)
-                            .await;
-
-                        let replay_html = recorder.map(|r| r.finish().display().to_string());
-
+                        .await
+                        .into_transport();
                         let _ = app_handle.emit(
                             UI_EVENT_NAME,
                             DesktopUiEvent::StatusLabel {
-                                title: format!(
-                                    "{:?} ({}ms)",
-                                    outcome.status,
-                                    started.elapsed().as_millis()
-                                ),
+                                title: "Starting task...".into(),
+                            },
+                        );
+                        let _ = app_handle.emit(
+                            UI_EVENT_NAME,
+                            DesktopUiEvent::MoveCursor {
+                                point: skydive_proto::Point::new(500.0, 500.0),
+                                speed: tasks.speed(),
                             },
                         );
 
-                        println!(
-                            "{}",
-                            serde_json::json!({
-                                "status": format!("{:?}", outcome.status),
-                                "summary": outcome.summary,
-                                "steps_executed": outcome.steps_executed,
-                                "duration_ms": outcome.duration_ms,
-                                "trace_log_path": outcome.trace_log_path,
-                                "replay_html": replay_html,
-                                "trace": outcome.trace,
-                            })
-                        );
-                    }
+                        let started = Instant::now();
+                        if let Some((capture, a11y, injector, mapper)) =
+                            build_native_executor_deps(tag)
+                        {
+                            let trace_logger =
+                                SessionTraceLogger::create_default("skydive-desktop")
+                                    .ok()
+                                    .map(Arc::new);
+                            let recorder = if record_video {
+                                SessionRecorder::start_default(
+                                    "skydive-desktop",
+                                    Arc::clone(&capture),
+                                    0,
+                                    5,
+                                )
+                                .ok()
+                            } else {
+                                None
+                            };
+                            let rec_overlay =
+                                recorder.as_ref().map(SessionRecorder::overlay_handle);
+                            if let Some(ov) = &rec_overlay {
+                                ov.set_cursor(skydive_proto::Point::new(500.0, 500.0));
+                                ov.set_action(format!("Goal: {goal}"));
+                            }
 
-                    if exit_on_done {
-                        let _ = client_transport
-                            .send_event(skydive_proto::ClientEvent::SessionStop)
-                            .await;
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        std::process::exit(0);
+                            let overlay_app = app_handle.clone();
+                            let cursor = tasks.clone();
+                            let pacing_app = app_handle.clone();
+                            let ui_logger = trace_logger.clone();
+                            let mut executor = ClientExecutor::new(
+                                ExecutorConfig::default(),
+                                mapper,
+                                injector,
+                                Some(a11y),
+                                Some(capture),
+                            )
+                            .with_human_interrupt_flag(tasks.interrupt_flag())
+                            .with_interactive_pause()
+                            .with_click_pacing_observer(Arc::new(
+                                move |point, label, duration_ms| {
+                                    let _ = pacing_app.emit(
+                                        UI_EVENT_NAME,
+                                        DesktopUiEvent::ClickPacing {
+                                            point,
+                                            label: label.to_owned(),
+                                            duration_ms,
+                                        },
+                                    );
+                                },
+                            ))
+                            .with_command_observer(Arc::new(move |cmd| {
+                                use skydive_proto::CommandBody;
+                                let sanitized = sanitize_command_for_log(cmd, false);
+                                if let Some(ov) = &rec_overlay {
+                                    ov.set_action(sanitized);
+                                }
+                                match cmd {
+                                    CommandBody::Move { point } => {
+                                        if let Some(ov) = &rec_overlay {
+                                            ov.set_cursor(*point);
+                                        }
+                                        if let Some(log) = &ui_logger {
+                                            log.write_record(TraceRecord {
+                                                ts_unix_ms: current_unix_ms(),
+                                                session_id: String::new(),
+                                                turn: 0,
+                                                step: 0,
+                                                event: "ui_event".to_owned(),
+                                                dsl: Some(format!(
+                                                    "overlay.move_cursor({},{})",
+                                                    point.x, point.y
+                                                )),
+                                                frontmost_app: None,
+                                                normalized_point: Some((point.x, point.y)),
+                                                mapped_logical: None,
+                                                snapped_logical: None,
+                                                ok: Some(true),
+                                                error: None,
+                                                exec_ms: None,
+                                                stage_timings: None,
+                                            });
+                                        }
+                                        let _ = overlay_app.emit(
+                                            UI_EVENT_NAME,
+                                            DesktopUiEvent::MoveCursor {
+                                                point: *point,
+                                                speed: cursor.speed(),
+                                            },
+                                        );
+                                    }
+                                    CommandBody::Click {
+                                        point: Some(point), ..
+                                    } => {
+                                        if let Some(ov) = &rec_overlay {
+                                            ov.record_click(*point);
+                                        }
+                                        if let Some(log) = &ui_logger {
+                                            log.write_record(TraceRecord {
+                                                ts_unix_ms: current_unix_ms(),
+                                                session_id: String::new(),
+                                                turn: 0,
+                                                step: 0,
+                                                event: "ui_event".to_owned(),
+                                                dsl: Some(format!(
+                                                    "overlay.click_cursor({},{})",
+                                                    point.x, point.y
+                                                )),
+                                                frontmost_app: None,
+                                                normalized_point: Some((point.x, point.y)),
+                                                mapped_logical: None,
+                                                snapped_logical: None,
+                                                ok: Some(true),
+                                                error: None,
+                                                exec_ms: None,
+                                                stage_timings: None,
+                                            });
+                                        }
+                                        let _ = overlay_app.emit(
+                                            UI_EVENT_NAME,
+                                            DesktopUiEvent::MoveCursor {
+                                                point: *point,
+                                                speed: cursor.speed(),
+                                            },
+                                        );
+                                        let _ = overlay_app.emit(
+                                            UI_EVENT_NAME,
+                                            DesktopUiEvent::OverlayAnnotation {
+                                                command: CommandBody::Circle {
+                                                    center: *point,
+                                                    radius: 18.0,
+                                                    color: Some("#22D3EE".to_owned()),
+                                                },
+                                            },
+                                        );
+                                    }
+                                    CommandBody::Label { title, at: None } => {
+                                        let _ = overlay_app.emit(
+                                            UI_EVENT_NAME,
+                                            DesktopUiEvent::StatusLabel {
+                                                title: title.clone(),
+                                            },
+                                        );
+                                    }
+                                    CommandBody::Clear => {
+                                        let _ = overlay_app
+                                            .emit(UI_EVENT_NAME, DesktopUiEvent::ClearOverlay);
+                                    }
+                                    CommandBody::Box { .. }
+                                    | CommandBody::Circle { .. }
+                                    | CommandBody::Line { .. }
+                                    | CommandBody::Arrow { .. }
+                                    | CommandBody::Platter { .. }
+                                    | CommandBody::Ink { .. }
+                                    | CommandBody::Label { at: Some(_), .. } => {
+                                        let _ = overlay_app.emit(
+                                            UI_EVENT_NAME,
+                                            DesktopUiEvent::OverlayAnnotation {
+                                                command: cmd.clone(),
+                                            },
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }));
+
+                            if let Some(logger) = trace_logger {
+                                executor = executor.with_trace_logger(logger);
+                            }
+
+                            let outcome = executor
+                                .run_goal_with_start(
+                                    &mut client_transport,
+                                    &goal,
+                                    ExecutionMode::Act,
+                                    max_steps,
+                                    |sender| {
+                                        job.lease.connect(sender);
+                                        let _ = app_handle.emit(
+                                            UI_EVENT_NAME,
+                                            DesktopUiEvent::TaskStarted {
+                                                task_id: task_id.clone(),
+                                            },
+                                        );
+                                    },
+                                )
+                                .await;
+                            drop(job.lease);
+
+                            let replay_html = recorder.map(|r| r.finish().display().to_string());
+
+                            let _ = app_handle.emit(
+                                UI_EVENT_NAME,
+                                DesktopUiEvent::TaskFinished {
+                                    task_id,
+                                    title: format!(
+                                        "{:?} ({}ms)",
+                                        outcome.status,
+                                        started.elapsed().as_millis()
+                                    ),
+                                },
+                            );
+
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "status": format!("{:?}", outcome.status),
+                                    "summary": outcome.summary,
+                                    "steps_executed": outcome.steps_executed,
+                                    "duration_ms": outcome.duration_ms,
+                                    "trace_log_path": outcome.trace_log_path,
+                                    "replay_html": replay_html,
+                                    "trace": outcome.trace,
+                                })
+                            );
+                        } else {
+                            drop(job.lease);
+                            let _ = app_handle.emit(
+                                UI_EVENT_NAME,
+                                DesktopUiEvent::TaskFinished {
+                                    task_id,
+                                    title: "Desktop capture or input unavailable".into(),
+                                },
+                            );
+                            if exit_on_done {
+                                std::process::exit(1);
+                            }
+                        }
+                        drop(client_transport);
+                        if exit_on_done {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            std::process::exit(0);
+                        }
                     }
                 });
             }

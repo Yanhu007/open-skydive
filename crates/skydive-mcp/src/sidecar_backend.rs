@@ -14,7 +14,9 @@ use skydive_platform::{
 };
 use skydive_proto::{ClientEvent, ExecutionMode, HostRpcNotification, ServerEvent};
 use skydive_server::{SessionActor, SessionConfig, TurnRunner};
-use skydive_transport::{ClientTransport, DEFAULT_CONTROL_CAPACITY, in_memory_pair};
+use skydive_transport::{
+    ClientTransport, DEFAULT_CONTROL_CAPACITY, TaskControls, TaskLease, in_memory_pair,
+};
 use tokio::runtime::Handle;
 
 use crate::host_rpc_bridge::{MIN_PIP_INTERVAL, PipFrameThrottler};
@@ -29,7 +31,9 @@ pub type ActivityFrameSink = Arc<dyn Fn(Value) + Send + Sync>;
 /// Live MCP backend running an embedded `SessionActor` over zero-copy in-memory Sidecar transport.
 pub struct SidecarMcpBackend {
     rt: Handle,
-    transport: Arc<tokio::sync::Mutex<ClientTransport>>,
+    session_id: String,
+    runner: Arc<dyn TurnRunner>,
+    controls: TaskControls,
     capture: Option<Arc<dyn ScreenCaptureProvider>>,
     accessibility: Option<Arc<dyn AccessibilityProvider>>,
     injector: Option<Arc<dyn InputInjector>>,
@@ -52,7 +56,7 @@ impl std::fmt::Debug for SidecarMcpBackend {
 }
 
 impl SidecarMcpBackend {
-    /// Spawns a live embedded [`SessionActor`] on `rt` and connects an MCP backend to it.
+    /// Each task gets an isolated actor; the upstream runner and its connection pool are shared.
     pub fn spawn(
         rt: Handle,
         session_id: impl Into<String>,
@@ -60,18 +64,11 @@ impl SidecarMcpBackend {
         capture: Option<Arc<dyn ScreenCaptureProvider>>,
         accessibility: Option<Arc<dyn AccessibilityProvider>>,
     ) -> Self {
-        let (mut client, server) = in_memory_pair(DEFAULT_CONTROL_CAPACITY);
-        let actor = SessionActor::new(SessionConfig::sidecar(session_id), server, runner);
-        rt.spawn(async move {
-            let _ = actor.run().await;
-        });
-
-        // Drain initial `session.created` handshake.
-        let _ = rt.block_on(client.recv_event());
-
         Self {
             rt,
-            transport: Arc::new(tokio::sync::Mutex::new(client)),
+            session_id: session_id.into(),
+            runner,
+            controls: TaskControls::default(),
             capture,
             accessibility,
             injector: None,
@@ -109,6 +106,22 @@ impl SidecarMcpBackend {
         Arc::clone(&self.human_interrupted)
     }
 
+    pub fn task_controls(&self) -> TaskControls {
+        self.controls.clone()
+    }
+
+    fn spawn_task_actor(&self, task_id: &str) -> ClientTransport {
+        let (client, server) = in_memory_pair(DEFAULT_CONTROL_CAPACITY);
+        let config = SessionConfig::sidecar(format!("{}-{task_id}", self.session_id));
+        let actor = SessionActor::new(config, server, self.runner.clone());
+        self.rt.spawn(async move {
+            if let Err(err) = actor.run().await {
+                tracing::debug!(%err, "MCP task actor closed");
+            }
+        });
+        client
+    }
+
     fn next_id(&self, prefix: &str) -> String {
         let n = self.event_seq.fetch_add(1, Ordering::Relaxed) + 1;
         format!("{prefix}-{n}")
@@ -129,89 +142,126 @@ impl SidecarMcpBackend {
         }
     }
 
-    fn dispatch_and_collect_turn(
+    fn inspect_reply(&self, id: String) -> ClientEvent {
+        let snapshot = self
+            .accessibility
+            .as_ref()
+            .and_then(|a| a.inspect_frontmost().ok())
+            .unwrap_or_default();
+        ClientEvent::ComputerInspectResult {
+            id,
+            frontmost_app: snapshot.frontmost_app,
+            window_bounds: snapshot.window_bounds,
+            focused_element: snapshot.focused_element,
+            interactive_nodes: skydive_proto::compact_accessibility_nodes(
+                &snapshot.interactive_nodes,
+                snapshot.window_bounds,
+            ),
+        }
+    }
+
+    async fn dispatch_and_collect_turn(
         &self,
+        client: &mut ClientTransport,
         text: String,
         mode: ExecutionMode,
-        steer: bool,
-        task_id: String,
+        lease: &TaskLease,
+        started: &dyn Fn(&str),
     ) -> Value {
         let event_id = self.next_id("mcp-ev");
-        let transport = Arc::clone(&self.transport);
+        let task_id = lease.id();
+        self.push_latest_frame_if_available(client);
 
-        self.rt.block_on(async move {
-            let mut client = transport.lock().await;
-            self.push_latest_frame_if_available(&client);
-
-            if let Err(err) = client
-                .send_event(ClientEvent::InputTextAppend {
-                    client_event_id: event_id,
-                    submission_id: task_id.clone(),
-                    text,
-                    mode,
-                    steer,
-                    partial: false,
-                    target_os: Some(std::env::consts::OS.to_owned()),
-                })
-                .await
-            {
-                return json!({
-                    "status": "failed",
-                    "task_id": task_id,
-                    "error": err.to_string(),
-                });
-            }
-
-            let mut commands_emitted = 0usize;
-            let mut status = "completed";
-            let mut summary = String::new();
-            let mut ttfa_ms = 0u64;
-
-            while let Some(ev) = client.recv_event().await {
-                match ev {
-                    ServerEvent::ComputerCommands { updates, .. } => {
-                        commands_emitted += updates
-                            .iter()
-                            .filter(|u| u.op == skydive_proto::CommandUpdateOp::Ready)
-                            .count();
-                    }
-                    ServerEvent::ComputerSafetyFinished {
-                        outcome,
-                        explanation,
-                        ..
-                    } => {
-                        if outcome == skydive_proto::SafetyOutcome::ConfirmRequired {
-                            status = "needs_confirmation";
-                            summary = explanation;
-                        } else if outcome == skydive_proto::SafetyOutcome::Blocked {
-                            status = "blocked";
-                            summary = explanation;
-                        }
-                    }
-                    ServerEvent::TelemetryFrame {
-                        capture_to_first_action_ms,
-                        ..
-                    } => {
-                        ttfa_ms = capture_to_first_action_ms;
-                        break;
-                    }
-                    ServerEvent::Error { message, .. } => {
-                        status = "failed";
-                        summary = message;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-
-            json!({
-                "status": status,
-                "task_id": task_id,
-                "steps_executed": commands_emitted,
-                "ttfa_ms": ttfa_ms,
-                "summary": summary,
-                "verification_webp_base64": self.capture_verification_webp_base64(),
+        if let Err(err) = client
+            .send_event(ClientEvent::InputTextAppend {
+                client_event_id: event_id,
+                submission_id: task_id.to_owned(),
+                text,
+                mode,
+                steer: false,
+                partial: false,
+                target_os: Some(std::env::consts::OS.to_owned()),
             })
+            .await
+        {
+            return json!({
+                "status": "failed",
+                "task_id": task_id,
+                "error": err.to_string(),
+            });
+        }
+
+        lease.connect(client.control_sender());
+        started(task_id);
+        let mut commands_emitted = 0usize;
+        let mut status = "failed";
+        let mut summary = "Task disconnected before completing a turn.".to_owned();
+        let mut ttfa_ms = 0u64;
+
+        while let Some(ev) = client.recv_event().await {
+            if ev.cancelled_batch().is_some() {
+                commands_emitted = 0;
+                status = "failed";
+                "Task interrupted before completing a turn.".clone_into(&mut summary);
+                continue;
+            }
+            match ev {
+                ServerEvent::ComputerInspectStarted { id, .. } => {
+                    self.push_latest_frame_if_available(client);
+                    if let Err(err) = client.send_event(self.inspect_reply(id)).await {
+                        return json!({"status":"failed", "task_id": task_id, "error":err.to_string()});
+                    }
+                }
+                ServerEvent::ComputerCommands { updates, .. } => {
+                    commands_emitted += updates
+                        .iter()
+                        .filter(|u| u.op == skydive_proto::CommandUpdateOp::Ready)
+                        .count();
+                }
+                ServerEvent::ComputerSafetyFinished {
+                    outcome,
+                    explanation,
+                    ..
+                } => {
+                    if outcome == skydive_proto::SafetyOutcome::ConfirmRequired {
+                        status = "needs_confirmation";
+                        summary = explanation;
+                    } else if outcome == skydive_proto::SafetyOutcome::Blocked {
+                        status = "blocked";
+                        summary = explanation;
+                    }
+                }
+                ServerEvent::TelemetryFrame {
+                    frame_id,
+                    capture_to_first_action_ms,
+                    ..
+                } => {
+                    if frame_id <= client.cancelled_through() {
+                        continue;
+                    }
+                    if status == "failed" {
+                        status = "completed";
+                        summary.clear();
+                    }
+                    ttfa_ms = capture_to_first_action_ms;
+                    break;
+                }
+                ServerEvent::Error { message, .. } | ServerEvent::SessionClosed { message, .. } => {
+                    status = "failed";
+                    summary = message;
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        json!({
+            "status": status,
+            "task_id": task_id,
+            "steps_executed": commands_emitted,
+            "ttfa_ms": ttfa_ms,
+            "summary": summary,
+            "verification_webp_base64": self.capture_verification_webp_base64(),
         })
     }
 
@@ -307,7 +357,16 @@ impl SidecarMcpBackend {
 
 impl McpBackend for SidecarMcpBackend {
     fn run_task(&self, args: ComputerTaskArgs) -> Value {
+        self.run_task_with_start(args, &|_| {})
+    }
+
+    fn run_task_with_start(&self, args: ComputerTaskArgs, started: &dyn Fn(&str)) -> Value {
         let task_id = self.next_id("task");
+        let lease = match self.controls.claim(task_id.clone(), args.mode) {
+            Ok(lease) => lease,
+            Err(error) => return json!({ "status": "busy", "error": error }),
+        };
+        let mut client = self.spawn_task_actor(&task_id);
         // Clear any physical-input interrupt latched while the pooled MCP server was idle
         // (e.g. the user typing/sending the next chat prompt in PM Studio).
         self.human_interrupted.store(false, Ordering::Release);
@@ -344,14 +403,24 @@ impl McpBackend for SidecarMcpBackend {
                     }));
                 }
             }));
-            let transport = Arc::clone(&self.transport);
             let pip_stop = Arc::new(AtomicBool::new(false));
-            let pip_handle = self.spawn_pip_frame_streamer(task_id.clone(), Arc::clone(&pip_stop));
-            let outcome = self.rt.block_on(async move {
-                let mut client = transport.lock().await;
+            let outcome = self.rt.block_on(async {
+                let mut pip_handle = None;
                 let res = executor
-                    .run_goal(&mut client, &args.goal, args.mode, args.max_steps)
+                    .run_goal_with_start(
+                        &mut client,
+                        &args.goal,
+                        args.mode,
+                        args.max_steps,
+                        |sender| {
+                            lease.connect(sender);
+                            started(&task_id);
+                            pip_handle = self
+                                .spawn_pip_frame_streamer(task_id.clone(), Arc::clone(&pip_stop));
+                        },
+                    )
                     .await;
+                drop(client);
                 pip_stop.store(true, Ordering::Release);
                 if let Some(handle) = pip_handle {
                     let _ = handle.await;
@@ -380,11 +449,20 @@ impl McpBackend for SidecarMcpBackend {
                     .map(|b| BASE64_STANDARD.encode(&b)),
             });
         }
-        self.dispatch_and_collect_turn(args.goal, args.mode, false, task_id)
+        self.rt.block_on(self.dispatch_and_collect_turn(
+            &mut client,
+            args.goal,
+            args.mode,
+            &lease,
+            started,
+        ))
     }
 
     fn steer_task(&self, args: ComputerSteerArgs) -> Value {
-        self.dispatch_and_collect_turn(args.instruction, ExecutionMode::Act, true, args.task_id)
+        match self.controls.steer(&args.task_id, args.instruction) {
+            Ok(()) => json!({ "status": "accepted", "task_id": args.task_id }),
+            Err(error) => json!({ "status": "failed", "task_id": args.task_id, "error": error }),
+        }
     }
 
     fn annotate(&self, args: ComputerAnnotateArgs) -> Value {
@@ -403,11 +481,11 @@ impl McpBackend for SidecarMcpBackend {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.clear();
-        let transport = Arc::clone(&self.transport);
-        self.rt.block_on(async move {
-            let client = transport.lock().await;
-            let _ = client.send_event(ClientEvent::AnnotationsClear).await;
-        });
+        if let Some(id) = self.controls.active_id()
+            && let Err(error) = self.controls.send(&id, ClientEvent::AnnotationsClear)
+        {
+            return json!({ "status": "failed", "error": error });
+        }
         json!({ "status": "cleared" })
     }
 

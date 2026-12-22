@@ -282,12 +282,14 @@
     return Promise.resolve();
   };
 
+  let taskId = null;
   function resolveGuardian(approved, scope) {
     if (!state.activeCheckId) return;
     const checkId = state.activeCheckId;
     state.activeCheckId = null;
     guardianCard.classList.add("hidden");
-    invoke("approve_safety_check", { check_id: checkId, approved, scope });
+    invoke("approve_safety_check", { taskId, checkId, approved, scope })
+      .catch((error) => console.error("Approval was not delivered", error));
   }
 
   document.getElementById("guardian-approve-once").addEventListener("click", () => resolveGuardian(true, "once"));
@@ -348,7 +350,14 @@
     window.__TAURI__.event.listen("skydive-ui-event", (event) => {
       const ev = event.payload;
       if (!ev || !ev.kind) return;
-      if (ev.kind === "move_cursor" && ev.point) {
+      if (ev.kind === "task_started") {
+        taskId = ev.task_id;
+      } else if (ev.kind === "task_finished" && ev.task_id === taskId) {
+        taskId = null;
+        state.activeCheckId = null;
+        state.clickPacing = null;
+        guardianCard.classList.add("hidden");
+      } else if (ev.kind === "move_cursor" && ev.point) {
         window.__SKYDIVE_OVERLAY__.moveCursor(ev.point.x, ev.point.y, ev.speed);
       } else if (ev.kind === "overlay_annotation" && ev.command) {
         window.__SKYDIVE_OVERLAY__.pushAnnotation(ev.command);

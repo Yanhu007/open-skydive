@@ -3,7 +3,9 @@
 
 pub mod controller;
 
-pub use controller::{DesktopCommandHandle, DesktopSessionController, DesktopUiEvent};
+pub use controller::{
+    DesktopCommandHandle, DesktopGoal, DesktopSessionController, DesktopTasks, DesktopUiEvent,
+};
 
 /// Applies OS-level screen-capture exclusion to a native window handle so `gpt-6.1-terra`
 /// never ingests its own HUD pill, bounding boxes, labels, or ink strokes.
@@ -67,6 +69,32 @@ mod tests {
     use skydive_server::ScriptedTurnRunner;
 
     use super::*;
+
+    #[tokio::test]
+    async fn hud_steers_the_active_task_and_double_escape_invalidates_its_handle() {
+        use skydive_proto::ClientEvent;
+        let (tasks, mut jobs) = DesktopTasks::new(None);
+        let id = tasks.submit("Open editor".into(), None).unwrap();
+        let job = jobs.recv().await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        job.lease.connect(tx);
+        assert!(tasks.submit("Second".into(), None).is_err());
+        tasks.yield_to_human(YieldAction::PauseForHuman);
+        assert_eq!(rx.recv().await, Some(ClientEvent::SessionPause));
+        tasks.submit("Use Notes".into(), Some(&id)).unwrap();
+        assert!(
+            matches!(rx.recv().await, Some(ClientEvent::InputTextAppend {
+            text, steer: true, submission_id, ..
+        }) if text == "Use Notes" && submission_id == id)
+        );
+        assert_eq!(rx.recv().await, Some(ClientEvent::SessionResume));
+        tasks.yield_to_human(YieldAction::AbortDoubleEsc);
+        assert_eq!(rx.recv().await, Some(ClientEvent::SessionStop));
+        drop(job);
+        let next = tasks.submit("New task".into(), None).unwrap();
+        assert_ne!(next, id);
+        assert!(tasks.submit("Late correction".into(), Some(&id)).is_err());
+    }
 
     #[tokio::test]
     async fn desktop_controller_translates_streamed_commands_and_human_yield() {

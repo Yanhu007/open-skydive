@@ -107,7 +107,7 @@ mod tests {
     }
 
     #[test]
-    fn sidecar_mcp_backend_runs_task_and_steer_end_to_end() {
+    fn sidecar_mcp_backend_rejects_steering_a_finished_task() {
         use std::sync::Arc;
 
         use skydive_proto::{CommandBody, Point};
@@ -163,7 +163,131 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(steer_payload["status"], "completed");
+        assert_eq!(steer_payload["status"], "failed");
+        assert_eq!(steer_payload["error"], "task is no longer active");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn http_task_streams_id_and_accepts_a_steer_before_first_delta() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use skydive_copilot::{ConversationPrefix, StreamedTurnItem, TemporalVisionBundle};
+        use skydive_proto::CommandBody;
+        use skydive_server::{ScriptedTurnRunner, TurnFuture, TurnRunner};
+        use tokio::sync::{Notify, mpsc};
+
+        #[derive(Debug)]
+        struct BlockUntilSteered(Notify);
+        impl TurnRunner for BlockUntilSteered {
+            fn stream_turn<'a>(
+                &'a self,
+                prefix: &'a ConversationPrefix,
+                tail: &'a TemporalVisionBundle,
+                tx: mpsc::Sender<StreamedTurnItem>,
+            ) -> TurnFuture<'a> {
+                Box::pin(async move {
+                    if prefix.prefix_len() == 2 {
+                        self.0.notify_one();
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                    assert!(
+                        prefix
+                            .build_responses_payload(tail)
+                            .0
+                            .to_string()
+                            .contains("Use Tab")
+                    );
+                    ScriptedTurnRunner::new(vec![vec![CommandBody::Press { key: "Tab".into() }]])
+                        .stream_turn(prefix, tail, tx)
+                        .await
+                })
+            }
+        }
+
+        let runner = Arc::new(BlockUntilSteered(Notify::new()));
+        let backend = SidecarMcpBackend::spawn(
+            tokio::runtime::Handle::current(),
+            "http",
+            runner.clone(),
+            None,
+            None,
+        );
+        let app = build_mcp_http_router(Arc::new(McpDispatcher::new(backend)));
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", socket.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let call = |id, name: &str, arguments: Value| {
+            http.post(&endpoint).json(&json!({
+                "id":id, "jsonrpc":"2.0", "method":"tools/call", "params":{"name":name,"arguments":arguments}
+            }))
+        };
+        let mut response = call(1, "computer_task", json!({"goal":"Wait for input"}))
+            .header("accept", "application/json, text/event-stream")
+            .send()
+            .await
+            .unwrap();
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(b"\n\n") {
+            bytes.extend_from_slice(&response.chunk().await.unwrap().unwrap());
+        }
+        let first = std::str::from_utf8(&bytes)
+            .unwrap()
+            .strip_prefix("data:")
+            .unwrap();
+        let notification: Value = serde_json::from_str(first).unwrap();
+        assert_eq!(notification["method"], "notifications/skydive/task_started");
+        assert_eq!(notification["params"]["request_id"], 1);
+        let task_id = &notification["params"]["task_id"];
+        tokio::time::timeout(Duration::from_secs(2), runner.0.notified())
+            .await
+            .unwrap();
+        let stale: Value = call(
+            2,
+            "computer_steer",
+            json!({"task_id":"expired","instruction":"Wrong goal"}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(stale["result"]["isError"], true);
+        let busy: Value = call(3, "computer_task", json!({"goal":"Overlapping task"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(busy["result"]["isError"], true);
+        let steer: Value = call(
+            4,
+            "computer_steer",
+            json!({"task_id":task_id,"instruction":"Use Tab"}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(steer["result"]["isError"], false);
+        let rest = response.text().await.unwrap();
+        let result: Value = serde_json::from_str(rest.strip_prefix("data:").unwrap()).unwrap();
+        let payload: Value =
+            serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["task_id"], *task_id);
+        assert_eq!(payload["steps_executed"], 1);
+        assert_eq!(payload["status"], "completed");
+        server.abort();
     }
 
     #[tokio::test]
