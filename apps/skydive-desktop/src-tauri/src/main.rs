@@ -6,9 +6,12 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod microphone;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use microphone::Microphone;
 use skydive_copilot::{CopilotResponsesClient, StaticTokenProvider};
 use skydive_desktop::{DesktopSessionController, DesktopTasks, DesktopUiEvent};
 use skydive_platform::{
@@ -26,6 +29,11 @@ use tauri::{PhysicalPosition, PhysicalSize};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt as _, ShortcutState};
 
 const UI_EVENT_NAME: &str = "skydive-ui-event";
+
+#[tauri::command]
+async fn toggle_voice(app: tauri::AppHandle) -> Result<(), String> {
+    app.state::<Microphone>().toggle(&app)
+}
 
 #[tauri::command]
 async fn submit_instruction(
@@ -48,6 +56,10 @@ fn set_cursor_speed(state: State<'_, DesktopTasks>, speed: String) {
 
 #[tauri::command]
 async fn pause_session(state: State<'_, DesktopTasks>, task_id: String) -> Result<(), String> {
+    state.invalidate_speech();
+    state
+        .interrupt_flag()
+        .store(true, std::sync::atomic::Ordering::Release);
     state.send(&task_id, ClientEvent::SessionPause)
 }
 
@@ -57,8 +69,17 @@ async fn resume_session(state: State<'_, DesktopTasks>, task_id: String) -> Resu
 }
 
 #[tauri::command]
-async fn stop_session(state: State<'_, DesktopTasks>, task_id: String) -> Result<(), String> {
-    state.send(&task_id, ClientEvent::SessionStop)
+async fn stop_session(
+    state: State<'_, DesktopTasks>,
+    mic: State<'_, Microphone>,
+    task_id: Option<String>,
+) -> Result<(), String> {
+    state.invalidate_speech();
+    mic.stop();
+    if let Some(id) = task_id {
+        state.send(&id, ClientEvent::SessionStop)?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -98,7 +119,7 @@ fn parse_speed(s: &str) -> CursorSpeed {
     }
 }
 
-fn build_runner() -> Result<Arc<dyn TurnRunner>, String> {
+fn build_client() -> Result<CopilotResponsesClient, String> {
     let token = std::env::var("SKYDIVE_COPILOT_TOKEN")
         .ok()
         .filter(|t| !t.trim().is_empty())
@@ -109,8 +130,7 @@ fn build_runner() -> Result<Arc<dyn TurnRunner>, String> {
         expires_at_unix_ms: u64::MAX,
         endpoint: std::env::var("SKYDIVE_COPILOT_ENDPOINT").ok(),
     }));
-    let client = CopilotResponsesClient::new(provider).map_err(|err| err.to_string())?;
-    Ok(Arc::new(CopilotTurnRunner::new(client)))
+    CopilotResponsesClient::new(provider).map_err(|err| err.to_string())
 }
 
 struct CliOptions {
@@ -181,11 +201,14 @@ fn main() {
         .build()
         .expect("failed to start Tokio runtime");
 
-    let runner = if opts.overlay_daemon {
+    let client = if opts.overlay_daemon {
         Err("Overlay daemon is display only".to_owned())
     } else {
-        build_runner()
+        build_client()
     };
+    let microphone = Microphone::new(rt.handle().clone(), client.as_ref().ok().cloned());
+    let runner: Result<Arc<dyn TurnRunner>, String> =
+        client.map(|c| Arc::new(CopilotTurnRunner::new(c)) as Arc<dyn TurnRunner>);
     if let Err(error) = &runner
         && opts.goal.is_some()
     {
@@ -199,7 +222,9 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(tasks.clone())
+        .manage(microphone)
         .invoke_handler(tauri::generate_handler![
+            toggle_voice,
             submit_instruction,
             set_cursor_speed,
             pause_session,
@@ -210,6 +235,22 @@ fn main() {
         ])
         .setup(move |app| {
             if !opts.overlay_daemon {
+                if std::env::var_os("SKYDIVE_STT_ENDPOINT").is_some()
+                    && let Err(err) =
+                        app.global_shortcut()
+                            .on_shortcut("CommandOrControl+D", |app, _, event| {
+                                if event.state == ShortcutState::Pressed
+                                    && let Err(message) = app.state::<Microphone>().toggle(app)
+                                {
+                                    let _ = app.emit(
+                                        UI_EVENT_NAME,
+                                        DesktopUiEvent::VoiceError { message },
+                                    );
+                                }
+                            })
+                {
+                    eprintln!("Voice shortcut unavailable: {err}");
+                }
                 let shortcut = if cfg!(target_os = "macos") {
                     "Alt+Space"
                 } else {
@@ -277,6 +318,9 @@ fn main() {
                         skydive_platform::windows_hook::Win32PhysicalInputMonitor::start(
                             tag,
                             move |action| {
+                                if action == skydive_platform::YieldAction::AbortDoubleEsc {
+                                    app_handle_yield.state::<Microphone>().stop();
+                                }
                                 if let Some(event) = input_tasks.yield_to_human(action) {
                                     let _ = app_handle_yield.emit(UI_EVENT_NAME, event);
                                 }
@@ -323,6 +367,9 @@ fn main() {
                 if let Ok(monitor) = skydive_platform::macos_hook::MacOsPhysicalInputMonitor::start(
                     tag,
                     move |action| {
+                        if action == skydive_platform::YieldAction::AbortDoubleEsc {
+                            app_handle_yield.state::<Microphone>().stop();
+                        }
                         if let Some(event) = input_tasks.yield_to_human(action) {
                             let _ = app_handle_yield.emit(UI_EVENT_NAME, event);
                         }
@@ -422,6 +469,7 @@ fn main() {
                                 Some(capture),
                             )
                             .with_human_interrupt_flag(tasks.interrupt_flag())
+                            .with_speech_clock(tasks.speech_clock())
                             .with_interactive_pause()
                             .with_click_pacing_observer(Arc::new(
                                 move |point, label, duration_ms| {

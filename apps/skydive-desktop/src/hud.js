@@ -35,7 +35,7 @@
   }
 
   voiceBtn.addEventListener("click", () => {
-    setVoiceListening(!voiceListening);
+    invoke("toggle_voice", {}).catch(showError);
   });
 
   const invoke = (cmd, payload) => {
@@ -111,7 +111,7 @@
   });
 
   stopBtn.addEventListener("click", () => {
-    if (taskId) invoke("stop_session", { taskId }).catch(showError);
+    invoke("stop_session", { taskId }).catch(showError);
   });
 
   const authBanner = document.getElementById("device-auth-banner");
@@ -168,6 +168,10 @@
         authBanner.classList.remove("hidden");
       } else if (ev.kind === "voice_mode_toggled") {
         setVoiceListening(ev.listening);
+      } else if (ev.kind === "voice_preview") {
+        setStatus("running", `Hearing: ${ev.text}`);
+      } else if (ev.kind === "voice_error") {
+        showError(ev.message);
       }
     },
   };

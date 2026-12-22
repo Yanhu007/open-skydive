@@ -185,6 +185,7 @@ enum SessionState {
     Streaming,
     AwaitingResults,
     AwaitingInspect,
+    Listening { resume_turn: bool },
     Paused { resume_turn: bool },
     Closed,
 }
@@ -310,6 +311,18 @@ impl SessionActor {
         Ok(())
     }
 
+    async fn hold_for_speech(&mut self, timestamp_ms: u64) -> Result<(), TransportError> {
+        if !matches!(
+            self.state,
+            SessionState::Paused { .. } | SessionState::Listening { .. }
+        ) {
+            let resume_turn = self.state != SessionState::Idle && !self.goal_completed;
+            self.cancel_batch(timestamp_ms).await?;
+            self.state = SessionState::Listening { resume_turn };
+        }
+        Ok(())
+    }
+
     async fn request_observation(&mut self) -> Result<(), TransportError> {
         self.state = SessionState::AwaitingInspect;
         self.inspect_seq += 1;
@@ -352,6 +365,10 @@ impl SessionActor {
                         })
                         .await?;
 
+                    if partial {
+                        self.hold_for_speech(0).await?;
+                        return Ok(());
+                    }
                     self.cancel_batch(0).await?;
                     self.goal_completed = false;
                     self.total_mutating_actions_emitted = 0;
@@ -360,9 +377,7 @@ impl SessionActor {
                     self.nav_done_challenge_count = 0;
                     self.zero_action_done_challenge_count = 0;
                     self.consecutive_inspect_turns = 0;
-                    if (steer || partial)
-                        && let Some(prefix) = &mut self.prefix
-                    {
+                    if steer && let Some(prefix) = &mut self.prefix {
                         prefix.append_steer(&text);
                     } else {
                         self.prev_keyframe_webp = None;
@@ -381,7 +396,6 @@ impl SessionActor {
                         self.request_observation().await?;
                     } else if self.config.enable_instant_router
                         && !steer
-                        && !partial
                         && mode == skydive_proto::ExecutionMode::Act
                         && let Some(instant_cmds) = self.instant_router.try_route(
                             &text,
@@ -397,12 +411,7 @@ impl SessionActor {
                 ClientEvent::VoiceBargeIn {
                     speech_start_ntp_ms,
                 } => {
-                    self.cancel_batch(speech_start_ntp_ms).await?;
-                    self.state = if matches!(self.state, SessionState::Paused { .. }) {
-                        SessionState::Paused { resume_turn: false }
-                    } else {
-                        SessionState::Idle
-                    };
+                    self.hold_for_speech(speech_start_ntp_ms).await?;
                 }
                 ClientEvent::ComputerCommandResults {
                     batch_seq,
@@ -540,7 +549,9 @@ impl SessionActor {
                     }
                 }
                 ClientEvent::SessionResume => {
-                    if let SessionState::Paused { resume_turn } = self.state {
+                    if let SessionState::Paused { resume_turn }
+                    | SessionState::Listening { resume_turn } = self.state
+                    {
                         if resume_turn {
                             self.request_observation().await?;
                         } else {

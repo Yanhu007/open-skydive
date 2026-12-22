@@ -71,6 +71,34 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn speech_holds_immediately_but_never_resumes_after_manual_takeover() {
+        use skydive_proto::ClientEvent;
+        let (tasks, mut jobs) = DesktopTasks::new(None);
+        tasks.submit("Highlight the label".into(), None).unwrap();
+        let job = jobs.recv().await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        job.lease.connect(tx);
+        let noise = tasks.speech_onset(13).unwrap().unwrap();
+        assert_eq!(
+            rx.recv().await,
+            Some(ClientEvent::VoiceBargeIn {
+                speech_start_ntp_ms: 13
+            })
+        );
+        tasks.finish_speech(noise, None).unwrap();
+        assert_eq!(rx.recv().await, Some(ClientEvent::SessionResume));
+        let interrupted = tasks.speech_onset(20).unwrap().unwrap();
+        let _ = rx.recv().await;
+        tasks.yield_to_human(YieldAction::AbortDoubleEsc);
+        assert_eq!(rx.recv().await, Some(ClientEvent::SessionStop));
+        drop(job);
+        tasks
+            .finish_speech(interrupted, Some(("Press Return".into(), 1000)))
+            .unwrap();
+        assert!(jobs.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn hud_steers_the_active_task_and_double_escape_invalidates_its_handle() {
         use skydive_proto::ClientEvent;
         let (tasks, mut jobs) = DesktopTasks::new(None);

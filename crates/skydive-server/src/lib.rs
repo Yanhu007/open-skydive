@@ -454,9 +454,46 @@ mod tests {
                 .to_owned(),
                 mode: ExecutionMode::Act,
                 steer,
-                partial: !steer,
+                partial: false,
                 target_os: None,
             }
+        }
+
+        #[tokio::test]
+        async fn a_partial_cannot_invoke_the_router_or_start_a_model_turn() {
+            let (runner, mut turns) = mpsc::unbounded_channel();
+            let (mut client, server) = in_memory_pair(16);
+            let handle = tokio::spawn(
+                SessionActor::new(
+                    SessionConfig::sidecar("partial").with_instant_router(true),
+                    server,
+                    Arc::new(GatedRunner(runner)),
+                )
+                .run(),
+            );
+            let _ = client.recv_event().await;
+            for text in ["click", "send the report", "type the answer"] {
+                let mut event = voice_input(false);
+                if let ClientEvent::InputTextAppend {
+                    text: s, partial, ..
+                } = &mut event
+                {
+                    *partial = true;
+                    text.clone_into(s);
+                }
+                client.send_event(event).await.unwrap();
+                assert!(matches!(
+                    client.recv_event().await,
+                    Some(ServerEvent::InputAccepted { .. })
+                ));
+            }
+            client.send_event(ClientEvent::SessionStop).await.unwrap();
+            assert!(matches!(
+                client.recv_event().await,
+                Some(ServerEvent::SessionClosed { .. })
+            ));
+            handle.await.unwrap().unwrap();
+            assert!(turns.try_recv().is_err());
         }
 
         #[tokio::test]

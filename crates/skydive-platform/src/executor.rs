@@ -3,7 +3,7 @@
 //! mid-stream watermark resume, and adaptive `16x16` visual settlement.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -139,6 +139,7 @@ pub struct ClientExecutor {
     settlement: SettlementDetector,
     human_interrupted: Arc<AtomicBool>,
     interactive_pause: bool,
+    speech_end_ms: Option<Arc<AtomicU64>>,
     ax_wakeup: Arc<Notify>,
     last_cursor_logical: (f32, f32),
     last_capture_ms: u32,
@@ -182,6 +183,7 @@ impl ClientExecutor {
             settlement: SettlementDetector::default(),
             human_interrupted: Arc::new(AtomicBool::new(false)),
             interactive_pause: false,
+            speech_end_ms: None,
             ax_wakeup: Arc::new(Notify::new()),
             last_cursor_logical: (0.0, 0.0),
             last_capture_ms: 0,
@@ -254,6 +256,12 @@ impl ClientExecutor {
     #[must_use]
     pub const fn with_interactive_pause(mut self) -> Self {
         self.interactive_pause = true;
+        self
+    }
+
+    #[must_use]
+    pub fn with_speech_clock(mut self, end_ms: Arc<AtomicU64>) -> Self {
+        self.speech_end_ms = Some(end_ms);
         self
     }
 
@@ -344,6 +352,7 @@ impl ClientExecutor {
         let mut failed_batch_seq: Option<u64> = None;
         let mut overlay_commands = Vec::new();
         let mut trace = Vec::new();
+        let mut speech_to_action = None;
 
         while let Some(event) = transport.recv_event().await {
             if let Some(batch_seq) = event.cancelled_batch() {
@@ -365,6 +374,7 @@ impl ClientExecutor {
                     );
                 }
                 batch_results.clear();
+                speech_to_action = None;
                 nacked_batch_seq = None;
                 current_batch_seq = batch_seq;
                 continue;
@@ -531,6 +541,7 @@ impl ClientExecutor {
                         }
 
                         let exec_start = Instant::now();
+                        let command_start_ms = current_unix_ms();
                         if let Some(observer) = &self.command_observer {
                             observer(&cmd);
                         }
@@ -589,6 +600,30 @@ impl ClientExecutor {
                         };
                         match res {
                             Ok(snapped_point) => {
+                                if mode == ExecutionMode::Act
+                                    && matches!(
+                                        cmd,
+                                        CommandBody::Click { .. }
+                                            | CommandBody::ClickElement { .. }
+                                            | CommandBody::Text { .. }
+                                            | CommandBody::TextElement { .. }
+                                            | CommandBody::Drag { .. }
+                                            | CommandBody::Press { .. }
+                                            | CommandBody::Hotkey { .. }
+                                            | CommandBody::Scroll { .. }
+                                            | CommandBody::OpenApp { .. }
+                                            | CommandBody::OpenUri { .. }
+                                            | CommandBody::FocusApp { .. }
+                                            | CommandBody::FocusElement { .. }
+                                    )
+                                    && let Some(clock) = &self.speech_end_ms
+                                    && let end @ 1.. = clock.swap(0, Ordering::AcqRel)
+                                {
+                                    speech_to_action = i64::try_from(
+                                        i128::from(command_start_ms) - i128::from(end),
+                                    )
+                                    .ok();
+                                }
                                 trace.push(format!("{dsl_line} -> ok ({exec_ms}ms)"));
                                 if let Some(logger) = &self.trace_logger {
                                     logger.write_record(TraceRecord {
@@ -755,6 +790,7 @@ impl ClientExecutor {
                         timings.wait_to_inject_ms = batch_wait_ms;
                         timings.exec_ms = batch_exec_ms;
                         timings.settle_ms = settled_ms;
+                        timings.speech_end_to_first_action_ms = speech_to_action.take();
                         logger.write_record(TraceRecord {
                             ts_unix_ms: current_unix_ms(),
                             session_id: String::new(),

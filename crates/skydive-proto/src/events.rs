@@ -17,7 +17,7 @@ pub struct SessionCapabilities {
     pub supports_annotations: bool,
     /// Whether `SharedMemoryDescriptor` local frame transport is available.
     pub supports_shm_frames: bool,
-    /// Whether streaming voice input (`partial: true` clauses, `0x05 AudioOpusFrame`, barge-in) is enabled.
+    /// Whether this peer can consume audio directly. Local STT sends control events, not Opus.
     #[serde(default)]
     pub supports_voice: bool,
 }
@@ -29,7 +29,7 @@ impl Default for SessionCapabilities {
             supports_steer: true,
             supports_annotations: true,
             supports_shm_frames: false,
-            supports_voice: true,
+            supports_voice: false,
         }
     }
 }
@@ -398,7 +398,7 @@ pub enum ClientEvent {
         mode: ExecutionMode,
         /// If `true`, refine the current goal and preempt unexecuted commands from its old batch.
         steer: bool,
-        /// If `true`, this is an incremental mid-utterance voice clause ("Act While You Speak").
+        /// Interim speech is preview-only. A final input is required to commit a goal.
         #[serde(default)]
         partial: bool,
         /// Optional target OS identifier (`"windows"`, `"linux"`, `"macos"`) for cross-OS remote sessions.

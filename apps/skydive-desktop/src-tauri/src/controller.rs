@@ -91,6 +91,12 @@ pub enum DesktopUiEvent {
         /// `true` when voice capture/VAD is actively listening.
         listening: bool,
     },
+    VoicePreview {
+        text: String,
+    },
+    VoiceError {
+        message: String,
+    },
 }
 
 /// The HUD, CLI goal and speech input all feed this single desktop owner.
@@ -101,6 +107,8 @@ pub struct DesktopTasks {
     next_id: Arc<AtomicU64>,
     speed: Arc<Mutex<CursorSpeed>>,
     interrupted: Arc<AtomicBool>,
+    input_epoch: Arc<AtomicU64>,
+    speech_end: Arc<AtomicU64>,
     unavailable: Option<String>,
 }
 
@@ -108,6 +116,12 @@ pub struct DesktopTasks {
 pub struct DesktopGoal {
     pub lease: TaskLease,
     pub text: String,
+}
+
+#[derive(Debug)]
+pub struct SpeechTarget {
+    epoch: u64,
+    task_id: Option<String>,
 }
 
 impl DesktopTasks {
@@ -120,6 +134,8 @@ impl DesktopTasks {
                 next_id: Arc::new(AtomicU64::new(1)),
                 speed: Arc::new(Mutex::new(CursorSpeed::Balanced)),
                 interrupted: Arc::new(AtomicBool::new(false)),
+                input_epoch: Arc::new(AtomicU64::new(0)),
+                speech_end: Arc::new(AtomicU64::new(0)),
                 unavailable,
             },
             rx,
@@ -148,6 +164,73 @@ impl DesktopTasks {
         self.interrupted.clone()
     }
 
+    pub fn speech_clock(&self) -> Arc<AtomicU64> {
+        self.speech_end.clone()
+    }
+
+    pub fn invalidate_speech(&self) {
+        self.input_epoch.fetch_add(1, Ordering::AcqRel);
+        self.speech_end.store(0, Ordering::Release);
+    }
+
+    pub fn speech_onset(&self, start_ms: u64) -> Result<Option<SpeechTarget>, String> {
+        let epoch = self.input_epoch.load(Ordering::Acquire);
+        let task_id = self.active_id();
+        if let Some(id) = &task_id {
+            if self.interrupted.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            self.send(
+                id,
+                ClientEvent::VoiceBargeIn {
+                    speech_start_ntp_ms: start_ms,
+                },
+            )?;
+        }
+        Ok(Some(SpeechTarget { epoch, task_id }))
+    }
+
+    pub fn speech_is_current(&self, target: &SpeechTarget) -> bool {
+        self.input_epoch.load(Ordering::Acquire) == target.epoch
+            && self.active_id() == target.task_id
+    }
+
+    /// Consume the target exactly once. A later manual takeover invalidates even a
+    /// correct ASR result; a false onset may resume only the same interrupted goal.
+    pub fn finish_speech(
+        &self,
+        target: SpeechTarget,
+        transcript: Option<(String, u64)>,
+    ) -> Result<(), String> {
+        if !self.speech_is_current(&target) {
+            return Ok(());
+        }
+        let Some((text, end_ms)) = transcript else {
+            if let Some(id) = target.task_id {
+                self.send(&id, ClientEvent::SessionResume)?;
+            }
+            return Ok(());
+        };
+        if matches!(
+            text.trim_end_matches(['.', '!'])
+                .to_ascii_lowercase()
+                .as_str(),
+            "stop" | "stop now" | "cancel" | "cancel task"
+        ) {
+            if let Some(id) = target.task_id {
+                self.send(&id, ClientEvent::SessionStop)?;
+            }
+            return Ok(());
+        }
+        self.speech_end.store(end_ms, Ordering::Release);
+        if let Some(id) = target.task_id {
+            self.controls.steer(&id, text)?;
+        } else {
+            self.start(text)?;
+        }
+        Ok(())
+    }
+
     pub fn check_available(&self) -> Result<(), String> {
         if let Some(error) = &self.unavailable {
             return Err(error.clone());
@@ -160,11 +243,16 @@ impl DesktopTasks {
         if text.trim().is_empty() {
             return Err("Empty desktop instruction".into());
         }
+        self.invalidate_speech();
         if let Some(id) = task_id {
             self.controls.steer(id, text)?;
             self.resume(id)?;
             return Ok(id.to_owned());
         }
+        self.start(text)
+    }
+
+    fn start(&self, text: String) -> Result<String, String> {
         let id = format!("desktop-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let lease = self.controls.claim(id.clone(), ExecutionMode::Act)?;
         self.interrupted.store(false, Ordering::Release);
@@ -182,6 +270,7 @@ impl DesktopTasks {
         if self.active_id().as_deref() != Some(id) {
             return Err("Task is no longer active".into());
         }
+        self.invalidate_speech();
         self.interrupted.store(false, Ordering::Release);
         self.send(id, ClientEvent::SessionResume)
     }
@@ -191,6 +280,7 @@ impl DesktopTasks {
             return None;
         }
         let aborted = action == YieldAction::AbortDoubleEsc;
+        self.invalidate_speech();
         if self.interrupted.swap(true, Ordering::AcqRel) && !aborted {
             return None;
         }

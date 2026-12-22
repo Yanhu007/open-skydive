@@ -24,6 +24,7 @@ pub mod recorder;
 pub mod remote_executor;
 pub mod secure_mask;
 pub mod settlement;
+pub mod speech;
 pub mod trace_log;
 pub mod traits;
 pub mod voice;
