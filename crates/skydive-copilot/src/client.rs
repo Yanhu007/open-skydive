@@ -328,7 +328,9 @@ impl CopilotResponsesClient {
         let wire_text = ws_payload.to_string();
 
         let started = Instant::now();
-        let conn = guard.as_mut().expect("ws connection initialized");
+        // A dropped turn must drop its socket too. Only pool it again after the response
+        // boundary, or a late delta could become the first command of the next turn.
+        let mut conn = guard.take().expect("ws connection initialized");
         match tokio::time::timeout(
             Duration::from_secs(30),
             conn.stream.send(WsMessage::Text(wire_text.into())),
@@ -337,13 +339,11 @@ impl CopilotResponsesClient {
         {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
-                *guard = None;
                 return Err(CopilotClientError::StreamError(format!(
                     "ws send failed: {err}"
                 )));
             }
             Err(_) => {
-                *guard = None;
                 return Err(CopilotClientError::StreamError(
                     "ws send timed out after 30s".to_owned(),
                 ));
@@ -365,7 +365,6 @@ impl CopilotResponsesClient {
                 Ok(Some(frame)) => frame,
                 Ok(None) => break,
                 Err(_) => {
-                    *guard = None;
                     return Err(CopilotClientError::StreamError(
                         "ws turn timed out after 120s".to_owned(),
                     ));
@@ -374,7 +373,6 @@ impl CopilotResponsesClient {
             let msg = match next_frame {
                 Ok(m) => m,
                 Err(err) => {
-                    *guard = None;
                     return Err(CopilotClientError::StreamError(format!(
                         "ws recv failed: {err}"
                     )));
@@ -453,14 +451,12 @@ impl CopilotResponsesClient {
                                 .and_then(serde_json::Value::as_str)
                                 .unwrap_or("upstream ws:/responses error")
                                 .to_owned();
-                            *guard = None;
                             return Err(CopilotClientError::StreamError(message));
                         }
                         _ => {}
                     }
                 }
                 WsMessage::Close(_) => {
-                    *guard = None;
                     return Err(CopilotClientError::StreamError(
                         "ws closed before response.completed".to_owned(),
                     ));
@@ -473,11 +469,12 @@ impl CopilotResponsesClient {
         }
 
         if !completed {
-            *guard = None;
             return Err(CopilotClientError::StreamError(
                 "ws stream ended before response.completed".to_owned(),
             ));
         }
+        *guard = Some(conn);
+        drop(guard);
 
         if let Some(tail_cmd) = dsl.finish() {
             if first_line_ms.is_none() {

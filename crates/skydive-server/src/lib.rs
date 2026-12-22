@@ -174,6 +174,16 @@ mod tests {
             Some(ServerEvent::TelemetryFrame { .. })
         ));
 
+        // Late results must not consume the replacement batch's history or start a turn.
+        client
+            .send_event(ClientEvent::ComputerCommandResults {
+                batch_seq: 1,
+                settled_in_ms: 10,
+                results: vec![],
+            })
+            .await
+            .unwrap();
+
         // 5. Nack triggers inspect escalation
         client
             .send_event(ClientEvent::ComputerInputNack {
@@ -384,64 +394,236 @@ mod tests {
         let _ = handle.await;
     }
 
-    #[tokio::test]
-    async fn session_actor_handles_partial_voice_clauses_and_barge_in_preemption() {
-        let runner = Arc::new(ScriptedTurnRunner::new(vec![
-            vec![CommandBody::Move {
-                point: Point::new(200.0, 200.0),
-            }],
-            vec![CommandBody::Click {
-                button: MouseButton::Left,
-                point: Some(Point::new(200.0, 200.0)),
-            }],
-        ]));
-        let (mut client, server) = in_memory_pair(16);
-        let actor = SessionActor::new(SessionConfig::sidecar("sess-voice"), server, runner);
-        let handle = tokio::spawn(actor.run());
+    mod preemption {
+        use std::time::Duration;
 
-        let _ = client.recv_event().await; // SessionCreated
-        // Mid-utterance partial voice clause starts acting before user finishes speaking.
-        client
-            .send_event(ClientEvent::InputTextAppend {
-                client_event_id: "v1".to_owned(),
-                submission_id: "v1".to_owned(),
-                text: "move to the search bar".to_owned(),
+        use skydive_copilot::{ConversationPrefix, StreamedTurnItem, TemporalVisionBundle};
+        use skydive_proto::RectPx;
+        use tokio::sync::{mpsc, oneshot};
+        use tokio::time::timeout;
+
+        use super::*;
+
+        #[derive(Debug)]
+        struct GatedTurn {
+            commands: mpsc::Sender<StreamedTurnItem>,
+            release: oneshot::Sender<()>,
+        }
+
+        #[derive(Debug)]
+        struct GatedRunner(mpsc::UnboundedSender<GatedTurn>);
+
+        impl TurnRunner for GatedRunner {
+            fn stream_turn<'a>(
+                &'a self,
+                _: &'a ConversationPrefix,
+                _: &'a TemporalVisionBundle,
+                commands: mpsc::Sender<StreamedTurnItem>,
+            ) -> TurnFuture<'a> {
+                Box::pin(async move {
+                    let (release, gate) = oneshot::channel();
+                    self.0.send(GatedTurn { commands, release }).unwrap();
+                    gate.await.unwrap();
+                    Ok(())
+                })
+            }
+        }
+
+        fn voice_input(steer: bool) -> ClientEvent {
+            ClientEvent::InputTextAppend {
+                client_event_id: format!("voice-{steer}"),
+                submission_id: String::new(),
+                text: if steer {
+                    "Use the next field"
+                } else {
+                    "Find the search bar"
+                }
+                .to_owned(),
                 mode: ExecutionMode::Act,
-                steer: false,
-                partial: true,
+                steer,
+                partial: !steer,
                 target_os: None,
+            }
+        }
+
+        #[tokio::test]
+        async fn barge_in_retires_a_blocked_stream_and_its_pending_approval() {
+            let (runner, mut turns) = mpsc::unbounded_channel();
+            let (mut client, server) = in_memory_pair(16);
+            let actor = SessionActor::new(
+                SessionConfig::sidecar("sess-voice"),
+                server,
+                Arc::new(GatedRunner(runner)),
+            );
+            let handle = tokio::spawn(actor.run());
+
+            let _ = client.recv_event().await; // SessionCreated
+            client.send_event(voice_input(false)).await.unwrap();
+            assert!(matches!(
+                client.recv_event().await,
+                Some(ServerEvent::InputAccepted { .. })
+            ));
+            let mut first = turns.recv().await.unwrap();
+            first
+                .commands
+                .send(StreamedTurnItem::Command(CommandBody::Move {
+                    point: Point::new(200.0, 200.0),
+                }))
+                .await
+                .unwrap();
+            assert!(matches!(
+                client.recv_event().await,
+                Some(ServerEvent::ComputerCommands { batch_seq: 1, .. })
+            ));
+            first
+                .commands
+                .send(StreamedTurnItem::Command(CommandBody::Confirm {
+                    reason: "Submit the form?".to_owned(),
+                }))
+                .await
+                .unwrap();
+            assert!(matches!(
+                client.recv_event().await,
+                Some(ServerEvent::ComputerSafetyStarted { .. })
+            ));
+            let Some(ServerEvent::ComputerSafetyFinished { check_id, .. }) =
+                client.recv_event().await
+            else {
+                panic!("expected a pending confirmation");
+            };
+
+            client
+                .send_event(ClientEvent::VoiceBargeIn {
+                    speech_start_ntp_ms: 4_200,
+                })
+                .await
+                .unwrap();
+            assert!(matches!(
+                timeout(Duration::from_secs(2), client.recv_event()).await.unwrap(),
+                Some(ServerEvent::ComputerCommands { batch_seq: 1, ref updates })
+                    if updates[0].op == CommandUpdateOp::Cancelled
+                        && updates[0].input_video_capture_ntp_ms == 4_200
+            ));
+            timeout(Duration::from_secs(2), first.release.closed())
+                .await
+                .unwrap();
+            assert!(first.commands.is_closed());
+
+            client.send_event(voice_input(true)).await.unwrap();
+            assert!(matches!(
+                client.recv_event().await,
+                Some(ServerEvent::InputAccepted { .. })
+            ));
+            let mut second = turns.recv().await.unwrap();
+            client
+                .send_event(ClientEvent::ComputerSafetyDecision {
+                    check_id,
+                    approved: true,
+                    scope: ApprovalScope::Session,
+                })
+                .await
+                .unwrap();
+            client
+                .send_event(ClientEvent::ComputerInputNack {
+                    batch_seq: 1,
+                    aborted_from_command_id: "cmd-1".into(),
+                    reason: NackReason::WindowChanged,
+                })
+                .await
+                .unwrap();
+            client
+                .send_event(ClientEvent::ComputerCommandResults {
+                    batch_seq: 1,
+                    settled_in_ms: 10,
+                    results: vec![],
+                })
+                .await
+                .unwrap();
+            client.send_event(ClientEvent::SessionStop).await.unwrap();
+            assert!(matches!(
+                timeout(Duration::from_secs(2), client.recv_event())
+                    .await
+                    .unwrap(),
+                Some(ServerEvent::SessionClosed { .. })
+            ));
+            timeout(Duration::from_secs(2), second.release.closed())
+                .await
+                .unwrap();
+            handle.await.unwrap().unwrap();
+        }
+
+        #[tokio::test]
+        async fn steer_preempts_before_first_delta_and_resume_requires_a_fresh_observation() {
+            let (runner, mut turns) = mpsc::unbounded_channel();
+            let (mut client, server) = in_memory_pair(16);
+            let actor = SessionActor::new(
+                SessionConfig::sidecar("steer"),
+                server,
+                Arc::new(GatedRunner(runner)),
+            );
+            let handle = tokio::spawn(actor.run());
+            timeout(Duration::from_secs(2), async {
+                let _ = client.recv_event().await;
+                client.send_event(voice_input(false)).await.unwrap();
+                let _ = client.recv_event().await;
+                let mut first = turns.recv().await.unwrap();
+                client.send_event(voice_input(true)).await.unwrap();
+                assert!(matches!(
+                    client.recv_event().await,
+                    Some(ServerEvent::InputAccepted { .. })
+                ));
+                assert!(matches!(
+                    client.recv_event().await,
+                    Some(ServerEvent::ComputerCommands { batch_seq: 1, updates })
+                        if updates[0].op == CommandUpdateOp::Cancelled
+                ));
+                first.release.closed().await;
+                let mut next = turns.recv().await.unwrap();
+                client.send_event(ClientEvent::SessionPause).await.unwrap();
+                assert!(matches!(
+                    client.recv_event().await,
+                    Some(ServerEvent::ComputerCommands { batch_seq: 2, updates })
+                        if updates[0].op == CommandUpdateOp::Cancelled
+                ));
+                next.release.closed().await;
+                client.send_event(ClientEvent::SessionResume).await.unwrap();
+                let Some(ServerEvent::ComputerInspectStarted { id, .. }) =
+                    client.recv_event().await
+                else {
+                    panic!("resume must not replay a cancelled batch");
+                };
+                client
+                    .send_event(ClientEvent::ComputerInspectResult {
+                        id,
+                        frontmost_app: "Editor".into(),
+                        window_bounds: RectPx::default(),
+                        focused_element: None,
+                        interactive_nodes: vec![],
+                    })
+                    .await
+                    .unwrap();
+                let mut resumed = turns.recv().await.unwrap();
+                resumed
+                    .commands
+                    .send(StreamedTurnItem::Command(CommandBody::Move {
+                        point: Point::new(300.0, 100.0),
+                    }))
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    client.recv_event().await,
+                    Some(ServerEvent::ComputerCommands { batch_seq: 3, updates })
+                        if updates[0].op == CommandUpdateOp::Ready
+                ));
+                let producer = client.control_sender();
+                drop(client);
+                resumed.release.closed().await;
+                handle.await.unwrap().unwrap();
+                assert!(producer.is_closed());
             })
             .await
-            .unwrap();
-        assert!(matches!(
-            client.recv_event().await,
-            Some(ServerEvent::InputAccepted { .. })
-        ));
-        assert!(matches!(
-            client.recv_event().await,
-            Some(ServerEvent::ComputerCommands { .. })
-        ));
-        assert!(matches!(
-            client.recv_event().await,
-            Some(ServerEvent::TelemetryFrame { .. })
-        ));
-
-        // Full-duplex barge-in immediately cancels any pending batch.
-        client
-            .send_event(ClientEvent::VoiceBargeIn {
-                speech_start_ntp_ms: 4_200,
-            })
-            .await
-            .unwrap();
-        assert!(matches!(
-            client.recv_event().await,
-            Some(ServerEvent::ComputerCommands { ref updates, .. })
-                if updates[0].op == CommandUpdateOp::Cancelled
-                    && updates[0].input_video_capture_ntp_ms == 4_200
-        ));
-
-        client.send_event(ClientEvent::SessionStop).await.unwrap();
-        let _ = handle.await;
+            .expect("control events must not wait for model completion");
+        }
     }
 
     #[tokio::test]

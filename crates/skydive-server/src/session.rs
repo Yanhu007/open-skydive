@@ -1,6 +1,7 @@
 //! Core `SessionActor` orchestrating capture observations, line-streamed DSL dispatch,
 //! mid-flight steering preemption, `nack` -> `inspect` escalation, and `Guardian` approvals.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -16,6 +17,7 @@ use skydive_proto::{
 };
 use skydive_transport::{ServerTransport, TransportError};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 use crate::instant_router::InstantRouter;
 use crate::turn_runner::TurnRunner;
@@ -176,6 +178,23 @@ impl SessionConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionState {
+    Idle,
+    StartTurn,
+    Streaming,
+    AwaitingResults,
+    AwaitingInspect,
+    Paused { resume_turn: bool },
+    Closed,
+}
+
+impl SessionState {
+    fn has_outstanding_batch(self) -> bool {
+        matches!(self, Self::Streaming | Self::AwaitingResults)
+    }
+}
+
 /// Stateful per-session orchestrator actor.
 #[derive(Debug)]
 pub struct SessionActor {
@@ -198,11 +217,11 @@ pub struct SessionActor {
     zero_action_done_challenge_count: u8,
     batch_seq: u64,
     command_seq: u64,
-    frame_seq: u64,
+    inspect_seq: u64,
+    pending_inspects: HashSet<String>,
     submission_seq: u64,
-    paused: bool,
+    state: SessionState,
     goal_completed: bool,
-    awaiting_nack_inspect: bool,
     consecutive_inspect_turns: u8,
 }
 
@@ -233,17 +252,16 @@ impl SessionActor {
             zero_action_done_challenge_count: 0,
             batch_seq: 0,
             command_seq: 0,
-            frame_seq: 0,
+            inspect_seq: 0,
+            pending_inspects: HashSet::new(),
             submission_seq: 0,
-            paused: false,
+            state: SessionState::Idle,
             goal_completed: false,
-            awaiting_nack_inspect: false,
             consecutive_inspect_turns: 0,
         }
     }
 
     /// Runs the session event loop until the client sends `session.stop` or disconnects.
-    #[allow(clippy::too_many_lines)]
     pub async fn run(mut self) -> Result<(), TransportError> {
         self.transport
             .send_event(ServerEvent::SessionCreated {
@@ -254,7 +272,60 @@ impl SessionActor {
             })
             .await?;
 
-        while let Some(event) = self.transport.recv_event().await {
+        while self.state != SessionState::Closed {
+            if self.state == SessionState::StartTurn {
+                self.execute_streaming_turn().await?;
+            } else {
+                let event = self.transport.recv_event().await;
+                self.handle_event(event).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn clear_pending_batch(&mut self) {
+        self.guardian.cancel_pending();
+        self.pending_inspects.clear();
+        self.last_turn_dsl.clear();
+        self.last_turn_truncated_count = 0;
+    }
+
+    async fn cancel_batch(&mut self, timestamp_ms: u64) -> Result<(), TransportError> {
+        self.clear_pending_batch();
+        self.pending_inspect_summary = None;
+        if self.state.has_outstanding_batch() {
+            self.transport
+                .send_event(ServerEvent::ComputerCommands {
+                    batch_seq: self.batch_seq,
+                    updates: vec![CommandUpdate {
+                        op: CommandUpdateOp::Cancelled,
+                        id: format!("batch-{}", self.batch_seq),
+                        input_video_capture_ntp_ms: timestamp_ms,
+                        frame_generation: 0,
+                        command: None,
+                    }],
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn request_observation(&mut self) -> Result<(), TransportError> {
+        self.state = SessionState::AwaitingInspect;
+        self.inspect_seq += 1;
+        let id = format!("insp-{}", self.inspect_seq);
+        self.pending_inspects.insert(id.clone());
+        self.transport
+            .send_event(ServerEvent::ComputerInspectStarted {
+                id,
+                scope: InspectScope::FrontmostWindow,
+            })
+            .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn handle_event(&mut self, event: Option<ClientEvent>) -> Result<(), TransportError> {
+        if let Some(event) = event {
             match event {
                 ClientEvent::InputTextAppend {
                     client_event_id,
@@ -266,6 +337,9 @@ impl SessionActor {
                     target_os,
                 } => {
                     self.submission_seq += 1;
+                    if self.state.has_outstanding_batch() {
+                        self.transport.retire_through(self.batch_seq);
+                    }
                     let sub_id = if submission_id.is_empty() {
                         format!("sub-{}", self.submission_seq)
                     } else {
@@ -278,31 +352,20 @@ impl SessionActor {
                         })
                         .await?;
 
+                    self.cancel_batch(0).await?;
+                    self.goal_completed = false;
+                    self.total_mutating_actions_emitted = 0;
+                    self.last_turn_nav_only_count = 0;
+                    self.fail_challenge_count = 0;
+                    self.nav_done_challenge_count = 0;
+                    self.zero_action_done_challenge_count = 0;
+                    self.consecutive_inspect_turns = 0;
                     if (steer || partial)
                         && let Some(prefix) = &mut self.prefix
                     {
                         prefix.append_steer(&text);
-                        if steer && self.batch_seq > 0 {
-                            self.transport
-                                .send_event(ServerEvent::ComputerCommands {
-                                    batch_seq: self.batch_seq,
-                                    updates: vec![CommandUpdate {
-                                        op: CommandUpdateOp::Cancelled,
-                                        id: format!("cmd-{}", self.command_seq),
-                                        input_video_capture_ntp_ms: 0,
-                                        frame_generation: 0,
-                                        command: None,
-                                    }],
-                                })
-                                .await?;
-                        }
                     } else {
-                        self.goal_completed = false;
-                        self.total_mutating_actions_emitted = 0;
-                        self.last_turn_nav_only_count = 0;
-                        self.fail_challenge_count = 0;
-                        self.nav_done_challenge_count = 0;
-                        self.zero_action_done_challenge_count = 0;
+                        self.prev_keyframe_webp = None;
                         self.prefix = Some(ConversationPrefix::new_for_os(
                             self.config.model.clone(),
                             &text,
@@ -311,47 +374,42 @@ impl SessionActor {
                         ));
                     }
 
-                    if !self.paused {
-                        if self.config.enable_instant_router
-                            && !steer
-                            && mode == skydive_proto::ExecutionMode::Act
-                            && let Some(instant_cmds) = self.instant_router.try_route(
-                                &text,
-                                self.latest_action_ctx.target_app.as_deref(),
-                                Instant::now(),
-                            )
-                        {
-                            self.execute_instant_batch(instant_cmds).await?;
-                        } else {
-                            self.execute_streaming_turn().await?;
-                        }
+                    if matches!(self.state, SessionState::Paused { .. }) {
+                        self.state = SessionState::Paused { resume_turn: true };
+                    } else if self.config.enable_instant_router
+                        && !steer
+                        && !partial
+                        && mode == skydive_proto::ExecutionMode::Act
+                        && let Some(instant_cmds) = self.instant_router.try_route(
+                            &text,
+                            self.latest_action_ctx.target_app.as_deref(),
+                            Instant::now(),
+                        )
+                    {
+                        self.execute_instant_batch(instant_cmds).await?;
+                    } else {
+                        self.state = SessionState::StartTurn;
                     }
                 }
                 ClientEvent::VoiceBargeIn {
                     speech_start_ntp_ms,
                 } => {
-                    // Full-duplex human voice barge-in: immediately cancel any pending batch.
-                    self.goal_completed = false;
-                    if self.batch_seq > 0 {
-                        self.transport
-                            .send_event(ServerEvent::ComputerCommands {
-                                batch_seq: self.batch_seq,
-                                updates: vec![CommandUpdate {
-                                    op: CommandUpdateOp::Cancelled,
-                                    id: format!("cmd-{}", self.command_seq),
-                                    input_video_capture_ntp_ms: speech_start_ntp_ms,
-                                    frame_generation: 0,
-                                    command: None,
-                                }],
-                            })
-                            .await?;
-                    }
+                    self.cancel_batch(speech_start_ntp_ms).await?;
+                    self.state = if matches!(self.state, SessionState::Paused { .. }) {
+                        SessionState::Paused { resume_turn: false }
+                    } else {
+                        SessionState::Idle
+                    };
                 }
                 ClientEvent::ComputerCommandResults {
+                    batch_seq,
                     settled_in_ms,
                     results,
-                    ..
                 } => {
+                    if batch_seq != self.batch_seq || self.state != SessionState::AwaitingResults {
+                        tracing::debug!(batch_seq, "ignoring results outside the active batch");
+                        return Ok(());
+                    }
                     if let Some(prefix) = &mut self.prefix {
                         let ok_count = results.iter().filter(|r| r.ok).count();
                         let errors: Vec<String> = results
@@ -394,36 +452,42 @@ impl SessionActor {
                             prefix.escalate_effort();
                         }
                     }
-                    if !self.paused && !self.goal_completed {
-                        self.execute_streaming_turn().await?;
-                    }
+                    self.clear_pending_batch();
+                    self.state = if self.goal_completed {
+                        SessionState::Idle
+                    } else {
+                        SessionState::StartTurn
+                    };
                 }
                 ClientEvent::ComputerInputNack {
+                    batch_seq,
                     aborted_from_command_id,
                     reason,
-                    ..
                 } => {
+                    if batch_seq != self.batch_seq || !self.state.has_outstanding_batch() {
+                        tracing::debug!(batch_seq, "ignoring nack outside the active batch");
+                        return Ok(());
+                    }
                     // A nack aborts the remainder of the streamed batch (including any trailing `done`),
                     // so the goal is not completed and must continue on the recovery turn.
                     self.goal_completed = false;
                     if let Some(prefix) = &mut self.prefix {
                         prefix.append_nack(&format!("{reason:?}"), &aborted_from_command_id);
                     }
-                    self.awaiting_nack_inspect = true;
-                    self.transport
-                        .send_event(ServerEvent::ComputerInspectStarted {
-                            id: format!("insp-{}", self.batch_seq),
-                            scope: InspectScope::FrontmostWindow,
-                        })
-                        .await?;
+                    self.clear_pending_batch();
+                    self.request_observation().await?;
                 }
                 ClientEvent::ComputerInspectResult {
+                    id,
                     frontmost_app,
                     window_bounds,
                     focused_element,
                     interactive_nodes,
-                    ..
                 } => {
+                    if !self.pending_inspects.remove(&id) {
+                        tracing::debug!("ignoring an obsolete inspect response");
+                        return Ok(());
+                    }
                     self.latest_action_ctx.target_app = Some(frontmost_app.clone());
                     self.latest_action_ctx.focused_element = focused_element;
                     let diff = self.ax_diff_tracker.update(
@@ -433,11 +497,8 @@ impl SessionActor {
                     );
                     self.pending_inspect_summary =
                         Some(format_ax_diff(&diff, self.consecutive_inspect_turns));
-                    if self.awaiting_nack_inspect {
-                        self.awaiting_nack_inspect = false;
-                        if !self.paused && !self.goal_completed {
-                            self.execute_streaming_turn().await?;
-                        }
+                    if self.state == SessionState::AwaitingInspect {
+                        self.state = SessionState::StartTurn;
                     }
                 }
                 ClientEvent::ComputerSafetyDecision {
@@ -469,10 +530,20 @@ impl SessionActor {
                 }
                 ClientEvent::MemoryAttachmentChunk { .. } | ClientEvent::AnnotationsClear => {}
                 ClientEvent::SessionPause => {
-                    self.paused = true;
+                    if !matches!(self.state, SessionState::Paused { .. }) {
+                        let resume_turn = self.state != SessionState::Idle && !self.goal_completed;
+                        self.cancel_batch(0).await?;
+                        self.state = SessionState::Paused { resume_turn };
+                    }
                 }
                 ClientEvent::SessionResume => {
-                    self.paused = false;
+                    if let SessionState::Paused { resume_turn } = self.state {
+                        if resume_turn {
+                            self.request_observation().await?;
+                        } else {
+                            self.state = SessionState::Idle;
+                        }
+                    }
                 }
                 ClientEvent::SessionStop => {
                     self.guardian.revoke_all();
@@ -483,11 +554,12 @@ impl SessionActor {
                             message: "Session stopped by client.".to_owned(),
                         })
                         .await?;
-                    break;
+                    self.state = SessionState::Closed;
                 }
             }
+        } else {
+            self.state = SessionState::Closed;
         }
-
         Ok(())
     }
 
@@ -499,7 +571,7 @@ impl SessionActor {
         let capture_ntp_ms = frame.as_ref().map_or(0, |f| f.capture_ntp_ms);
         let frame_generation = frame.as_ref().map_or(0, |f| f.frame_generation);
         self.batch_seq += 1;
-        self.frame_seq += 1;
+        self.state = SessionState::AwaitingResults;
 
         for cmd in commands {
             let (decision, maybe_check_id) = self
@@ -547,7 +619,7 @@ impl SessionActor {
 
         self.transport
             .send_event(ServerEvent::TelemetryFrame {
-                frame_id: self.frame_seq,
+                frame_id: self.batch_seq,
                 capture_to_first_action_ms: 0,
                 ttft_ms: 0,
                 cached_input_tokens: 0,
@@ -563,10 +635,6 @@ impl SessionActor {
 
     #[allow(clippy::too_many_lines)]
     async fn execute_streaming_turn(&mut self) -> Result<(), TransportError> {
-        if self.prefix.is_none() {
-            return Ok(());
-        }
-
         let frame = self.transport.try_take_screen_frame();
         let capture_ntp_ms = frame.as_ref().map_or(0, |f| f.capture_ntp_ms);
         let frame_generation = frame.as_ref().map_or(0, |f| f.frame_generation);
@@ -581,7 +649,7 @@ impl SessionActor {
         }
 
         self.batch_seq += 1;
-        self.frame_seq += 1;
+        self.state = SessionState::Streaming;
         let started = Instant::now();
         let turn_start_unix_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -595,9 +663,7 @@ impl SessionActor {
         let mut fallback_challenged_done: Option<CommandBody> = None;
 
         for attempt in 0..2 {
-            let Some(prefix) = self.prefix.clone() else {
-                return Ok(());
-            };
+            let prefix = self.prefix.clone().expect("turn requires a submitted goal");
             self.last_turn_dsl.clear();
             self.last_turn_truncated_count = 0;
             let tail = TemporalVisionBundle {
@@ -609,8 +675,9 @@ impl SessionActor {
 
             let (tx, mut rx) = mpsc::channel(32);
             let runner = Arc::clone(&self.runner);
-            let turn_handle =
-                tokio::spawn(async move { runner.stream_turn(&prefix, &tail, tx).await });
+            // Dropping this set aborts the worker on preemption, disconnect or actor shutdown.
+            let mut worker = JoinSet::new();
+            worker.spawn(async move { runner.stream_turn(&prefix, &tail, tx).await });
             let mut saw_inspect = false;
             let mut saw_non_inspect = false;
             let mut saw_mutating_action = false;
@@ -628,7 +695,35 @@ impl SessionActor {
             let mut parse_errors: Vec<String> = Vec::new();
             let mut completed_telemetry: Option<ServerEvent> = None;
 
-            while let Some(item) = rx.recv().await {
+            let mut upstream_err = None;
+            let mut receiving = true;
+            while receiving || !worker.is_empty() {
+                let item = tokio::select! {
+                    biased;
+                    event = self.transport.recv_event() => {
+                        self.handle_event(event).await?;
+                        if self.state != SessionState::Streaming {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    item = rx.recv(), if receiving => {
+                        let Some(item) = item else {
+                            receiving = false;
+                            continue;
+                        };
+                        item
+                    }
+                    result = worker.join_next(), if !worker.is_empty() => {
+                        upstream_err = match result {
+                            Some(Ok(Err(err))) => Some(err.to_string()),
+                            Some(Err(err)) => Some(format!("turn worker failed: {err}")),
+                            _ => None,
+                        };
+                        rx.close();
+                        continue;
+                    }
+                };
                 match item {
                     StreamedTurnItem::Command(mut cmd) => {
                         if first_action_ms.is_none() {
@@ -901,7 +996,7 @@ impl SessionActor {
                         stage_timings.capture_to_ready_ms =
                             queue_ms.saturating_add(u32::try_from(first_ms).unwrap_or(u32::MAX));
                         completed_telemetry = Some(ServerEvent::TelemetryFrame {
-                            frame_id: self.frame_seq,
+                            frame_id: self.batch_seq,
                             capture_to_first_action_ms: first_ms,
                             ttft_ms,
                             cached_input_tokens: usage.cached_input_tokens,
@@ -912,11 +1007,6 @@ impl SessionActor {
                     }
                 }
             }
-
-            let upstream_err = match turn_handle.await {
-                Ok(Err(err)) => Some(err.to_string()),
-                _ => None,
-            };
 
             if let Some(err_msg) = upstream_err {
                 if let Some(ev) = completed_telemetry {
@@ -929,7 +1019,9 @@ impl SessionActor {
                         message: err_msg,
                     })
                     .await?;
-                break;
+                self.clear_pending_batch();
+                self.state = SessionState::Idle;
+                return Ok(());
             }
 
             if saw_inspect && !saw_non_inspect {
@@ -994,6 +1086,7 @@ impl SessionActor {
             break;
         }
 
+        self.state = SessionState::AwaitingResults;
         Ok(())
     }
 
@@ -1005,6 +1098,9 @@ impl SessionActor {
     ) -> Result<(), TransportError> {
         self.command_seq += 1;
         let cmd_id = format!("cmd-{}", self.command_seq);
+        if matches!(cmd, CommandBody::Inspect | CommandBody::OpenUri { .. }) {
+            self.pending_inspects.insert(cmd_id.clone());
+        }
         if matches!(cmd, CommandBody::Done { .. } | CommandBody::Fail { .. }) {
             self.goal_completed = true;
         }

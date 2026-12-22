@@ -284,6 +284,7 @@ impl ClientExecutor {
         }
 
         transport.drain_stale_events();
+        let mut observed_cutoff = transport.cancelled_through();
         let mut latest_webp = self.capture_and_push_frame(transport);
         let initial_text = self.enrich_goal_with_desktop_state(goal);
         if let Err(err) = transport
@@ -314,14 +315,77 @@ impl ClientExecutor {
         let mut consecutive_empty_turns = 0u32;
         let mut batch_results: Vec<CommandExecutionResult> = Vec::new();
         let mut current_batch_seq: u64 = 0;
-        let mut nacked_current_batch = false;
+        let mut nacked_batch_seq = None;
         let mut failed_batch_seq: Option<u64> = None;
         let mut overlay_commands = Vec::new();
         let mut trace = Vec::new();
 
         while let Some(event) = transport.recv_event().await {
+            if let Some(batch_seq) = event.cancelled_batch() {
+                observed_cutoff = observed_cutoff.max(batch_seq);
+                if batch_seq < current_batch_seq {
+                    continue;
+                }
+                if current_batch_seq != 0
+                    && let Err(err) = self.injector.release_all()
+                {
+                    return self.finish_outcome(
+                        ExecutorStatus::Failed,
+                        format!("Failed to release inputs on cancellation: {err}"),
+                        total_steps,
+                        started,
+                        latest_webp,
+                        overlay_commands,
+                        trace,
+                    );
+                }
+                batch_results.clear();
+                nacked_batch_seq = None;
+                current_batch_seq = batch_seq;
+                continue;
+            }
+            // Unnumbered events (notably approval prompts) ahead of the cancellation
+            // marker belong to the old work too. Never let one finish the new task.
+            if observed_cutoff < transport.cancelled_through()
+                && !matches!(event, ServerEvent::SessionClosed { .. })
+            {
+                continue;
+            }
+            // A nack can now stop the producer before telemetry. Charge it once on the
+            // recovery request, whether or not a trailing telemetry event was queued.
+            let turn_ended = match &event {
+                ServerEvent::TelemetryFrame { frame_id, .. } => {
+                    if *frame_id < current_batch_seq
+                        || *frame_id <= observed_cutoff
+                        || nacked_batch_seq == Some(*frame_id)
+                    {
+                        continue;
+                    }
+                    true
+                }
+                ServerEvent::ComputerInspectStarted { .. } => nacked_batch_seq.take().is_some(),
+                _ => false,
+            };
+            if turn_ended {
+                turns += 1;
+                if turns >= max_steps {
+                    let _ = self.injector.release_all();
+                    return self.finish_outcome(
+                        ExecutorStatus::MaxStepsReached,
+                        format!("Reached max_steps ({max_steps}) without done."),
+                        total_steps,
+                        started,
+                        latest_webp,
+                        overlay_commands,
+                        trace,
+                    );
+                }
+            }
             match event {
                 ServerEvent::ComputerCommands { batch_seq, updates } => {
+                    if batch_seq < current_batch_seq || nacked_batch_seq == Some(batch_seq) {
+                        continue;
+                    }
                     current_batch_seq = batch_seq;
                     if failed_batch_seq == Some(batch_seq) {
                         // A prior command in this streamed batch failed (e.g. out-of-range coordinate);
@@ -329,6 +393,9 @@ impl ClientExecutor {
                         continue;
                     }
                     for upd in updates {
+                        if batch_seq <= transport.cancelled_through() {
+                            break;
+                        }
                         if upd.op != CommandUpdateOp::Ready {
                             continue;
                         }
@@ -337,6 +404,9 @@ impl ClientExecutor {
                         };
                         if let CommandBody::Done { summary } = cmd {
                             latest_webp = self.capture_and_push_frame(transport);
+                            if batch_seq <= transport.cancelled_through() {
+                                break;
+                            }
                             let _ = self.injector.release_all();
                             return self.finish_outcome(
                                 ExecutorStatus::Completed,
@@ -350,6 +420,9 @@ impl ClientExecutor {
                         }
                         if let CommandBody::Fail { reason } = cmd {
                             latest_webp = self.capture_and_push_frame(transport);
+                            if batch_seq <= transport.cancelled_through() {
+                                break;
+                            }
                             let _ = self.injector.release_all();
                             return self.finish_outcome(
                                 ExecutorStatus::Failed,
@@ -363,7 +436,8 @@ impl ClientExecutor {
                         }
 
                         if let Err(stale_reason) = self.frame_fence.validate(upd.frame_generation) {
-                            nacked_current_batch = true;
+                            nacked_batch_seq = Some(batch_seq);
+                            batch_results.clear();
                             let _ = self.injector.release_all();
                             if let Some(logger) = &self.trace_logger {
                                 logger.write_record(TraceRecord {
@@ -399,7 +473,8 @@ impl ClientExecutor {
                         }
 
                         if let Some(nack_reason) = self.check_speculative_guards() {
-                            nacked_current_batch = true;
+                            nacked_batch_seq = Some(batch_seq);
+                            batch_results.clear();
                             let _ = self.injector.release_all();
                             let _ = transport
                                 .send_event(ClientEvent::ComputerInputNack {
@@ -449,14 +524,25 @@ impl ClientExecutor {
                                 _ => Ok(None),
                             }
                         } else {
-                            self.execute_single_command(
-                                &upd.id,
-                                &cmd,
-                                transport,
-                                &mut overlay_commands,
-                            )
-                            .await
+                            tokio::select! {
+                                biased;
+                                () = transport.batch_cancelled(batch_seq) => break,
+                                result = self.execute_single_command(
+                                    batch_seq,
+                                    &upd.id,
+                                    &cmd,
+                                    transport,
+                                    &mut overlay_commands,
+                                ) => result,
+                            }
                         };
+                        if res.is_err() && batch_seq <= transport.cancelled_through() {
+                            tracing::debug!(
+                                batch_seq,
+                                "discarding retired command before accounting"
+                            );
+                            break;
+                        }
                         let exec_ms =
                             u32::try_from(exec_start.elapsed().as_millis()).unwrap_or(u32::MAX);
                         total_steps += 1;
@@ -571,26 +657,11 @@ impl ClientExecutor {
                     }
                     SafetyOutcome::Allowed | SafetyOutcome::Cancelled => {}
                 },
-                ServerEvent::TelemetryFrame { stage_timings, .. } => {
-                    turns += 1;
-                    if turns >= max_steps {
-                        let _ = self.injector.release_all();
-                        return self.finish_outcome(
-                            ExecutorStatus::MaxStepsReached,
-                            format!("Reached max_steps ({max_steps}) without done."),
-                            total_steps,
-                            started,
-                            latest_webp,
-                            overlay_commands,
-                            trace,
-                        );
-                    }
-                    if nacked_current_batch {
-                        batch_results.clear();
-                        nacked_current_batch = false;
-                        failed_batch_seq = None;
-                        continue;
-                    }
+                ServerEvent::TelemetryFrame {
+                    frame_id,
+                    stage_timings,
+                    ..
+                } => {
                     failed_batch_seq = None;
                     if batch_results.is_empty() {
                         if consecutive_empty_turns < 2 {
@@ -639,7 +710,11 @@ impl ClientExecutor {
                     let batch_wait_ms: u32 = batch_results
                         .iter()
                         .fold(0u32, |acc, r| acc.saturating_add(r.timing.queued_ms));
-                    let (settled_ms, webp) = self.wait_for_settlement(transport).await;
+                    let (settled_ms, webp) = tokio::select! {
+                        biased;
+                        () = transport.batch_cancelled(frame_id) => continue,
+                        result = self.wait_for_settlement(transport) => result,
+                    };
                     if let Some(logger) = &self.trace_logger {
                         let mut timings = stage_timings.unwrap_or_default();
                         timings.capture_ms = self.last_capture_ms;
@@ -747,11 +822,22 @@ impl ClientExecutor {
     #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
     async fn execute_single_command(
         &mut self,
+        batch_seq: u64,
         cmd_id: &str,
         cmd: &CommandBody,
         transport: &ClientTransport,
         overlay_commands: &mut Vec<CommandBody>,
     ) -> Result<Option<Point>, PlatformError> {
+        // Synchronous accessibility calls can outlast a cancellation on another thread.
+        // Recheck at the commit point, not just when the command was dequeued.
+        let check_batch = || {
+            if batch_seq <= transport.cancelled_through() {
+                return Err(PlatformError::InputInjection(
+                    "batch cancelled before input dispatch".to_owned(),
+                ));
+            }
+            Ok(())
+        };
         match cmd {
             CommandBody::Move { point } => {
                 if let Some((gx, gy)) = self.handle_composed_switch_or_map(*point)? {
@@ -844,6 +930,7 @@ impl ClientExecutor {
                     }
                 }
 
+                check_batch()?;
                 if self.config.background_first_dispatch
                     && *button == skydive_proto::MouseButton::Left
                     && let Some((gx, gy)) = final_logical
@@ -853,6 +940,7 @@ impl ClientExecutor {
                     return Ok(snapped_out);
                 }
 
+                check_batch()?;
                 self.injector.click(*button, final_logical)?;
                 Ok(snapped_out)
             }
@@ -861,6 +949,7 @@ impl ClientExecutor {
                 let cx = (node.bounds.x as f32) + (node.bounds.width as f32) * 0.5;
                 let cy = (node.bounds.y as f32) + (node.bounds.height as f32) * 0.5;
                 self.last_cursor_logical = (cx, cy);
+                check_batch()?;
                 if *button == skydive_proto::MouseButton::Left
                     && let Some(a11y) = &self.accessibility
                     && a11y.try_background_invoke(cx, cy).unwrap_or(false)
@@ -869,6 +958,7 @@ impl ClientExecutor {
                         .mapper
                         .from_global_logical(self.config.display_id, cx, cy));
                 }
+                check_batch()?;
                 self.injector.click(*button, Some((cx, cy)))?;
                 Ok(self
                     .mapper
@@ -879,6 +969,7 @@ impl ClientExecutor {
                 let cx = (node.bounds.x as f32) + (node.bounds.width as f32) * 0.5;
                 let cy = (node.bounds.y as f32) + (node.bounds.height as f32) * 0.5;
                 self.last_cursor_logical = (cx, cy);
+                check_batch()?;
                 self.injector
                     .click(skydive_proto::MouseButton::Left, Some((cx, cy)))?;
                 Ok(self
@@ -899,8 +990,10 @@ impl ClientExecutor {
                 let cx = (node.bounds.x as f32) + (node.bounds.width as f32) * 0.5;
                 let cy = (node.bounds.y as f32) + (node.bounds.height as f32) * 0.5;
                 self.last_cursor_logical = (cx, cy);
+                check_batch()?;
                 self.injector
                     .click(skydive_proto::MouseButton::Left, Some((cx, cy)))?;
+                check_batch()?;
                 if let Some(a11y) = &self.accessibility
                     && a11y.try_background_set_value(content)?
                 {
@@ -908,6 +1001,7 @@ impl ClientExecutor {
                 }
                 let _period_guard =
                     crate::input_guards::PeriodSubstitutionGuard::enter_for_text(content);
+                check_batch()?;
                 self.injector.inject_unicode_text(content)?;
                 Ok(None)
             }
@@ -915,6 +1009,7 @@ impl ClientExecutor {
                 let (fx, fy) = self.map_point(*from)?;
                 let (tx, ty) = self.map_point(*to)?;
                 self.injector.move_cursor(fx, fy)?;
+                check_batch()?;
                 self.injector.move_cursor(tx, ty)?;
                 self.last_cursor_logical = (tx, ty);
                 Ok(None)
@@ -931,10 +1026,12 @@ impl ClientExecutor {
                     if !inside {
                         let mid_x = ((l + r) as f32) * 0.5;
                         let mid_y = ((t + b) as f32) * 0.5;
+                        check_batch()?;
                         self.injector.move_cursor(mid_x, mid_y)?;
                         self.last_cursor_logical = (mid_x, mid_y);
                     }
                 }
+                check_batch()?;
                 self.injector.scroll(*dy, *dx)?;
                 Ok(None)
             }
@@ -945,6 +1042,7 @@ impl ClientExecutor {
                             .to_owned(),
                     ));
                 }
+                check_batch()?;
                 if self.config.background_first_dispatch
                     && let Some(a11y) = &self.accessibility
                     && a11y.try_background_set_value(content)?
@@ -953,6 +1051,7 @@ impl ClientExecutor {
                 }
                 let _period_guard =
                     crate::input_guards::PeriodSubstitutionGuard::enter_for_text(content);
+                check_batch()?;
                 self.injector.inject_unicode_text(content)?;
                 Ok(None)
             }

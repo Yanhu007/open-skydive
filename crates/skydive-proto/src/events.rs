@@ -44,7 +44,7 @@ pub enum CommandUpdateOp {
     Delta,
     /// Command is complete, Tier-1 validated, and ready for immediate execution.
     Ready,
-    /// Previously queued command was cancelled (e.g. by mid-flight `steer`).
+    /// Retire the enclosing batch and all older batches, including queued `ready` updates.
     Cancelled,
 }
 
@@ -53,9 +53,9 @@ pub enum CommandUpdateOp {
 pub struct CommandUpdate {
     /// Streaming operation kind.
     pub op: CommandUpdateOp,
-    /// Unique command identifier within the session.
+    /// Unique command identifier, or an informational batch label for `cancelled`.
     pub id: String,
-    /// Capture timestamp of the screen frame that motivated this command.
+    /// Capture timestamp, or the speech onset for a voice cancellation (`0` if absent).
     pub input_video_capture_ntp_ms: u64,
     /// Display/topology frame generation echoed from the motivating screen frame (`0` = unversioned).
     #[serde(default)]
@@ -230,7 +230,7 @@ pub enum ServerEvent {
     /// Per-turn latency and KV-cache token telemetry.
     #[serde(rename = "telemetry.frame")]
     TelemetryFrame {
-        /// Frame identifier.
+        /// The batch sequence for this turn's observation, not the display generation.
         frame_id: u64,
         /// End-to-end `capture -> first action` latency in milliseconds.
         capture_to_first_action_ms: u64,
@@ -284,6 +284,20 @@ pub enum ServerEvent {
         /// Human-readable summary.
         message: String,
     },
+}
+
+impl ServerEvent {
+    /// Highest retired batch in a cancellation notification. IDs inside it are informational.
+    pub fn cancelled_batch(&self) -> Option<u64> {
+        match self {
+            Self::ComputerCommands { batch_seq, updates }
+                if updates.iter().any(|u| u.op == CommandUpdateOp::Cancelled) =>
+            {
+                Some(*batch_seq)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Execution timing metrics for a single dispatched command.
@@ -382,7 +396,7 @@ pub enum ClientEvent {
         text: String,
         /// Act vs. visual guide mode.
         mode: ExecutionMode,
-        /// If `true`, preempts unexecuted queued commands in `< 10 ms`.
+        /// If `true`, refine the current goal and preempt unexecuted commands from its old batch.
         steer: bool,
         /// If `true`, this is an incremental mid-utterance voice clause ("Act While You Speak").
         #[serde(default)]

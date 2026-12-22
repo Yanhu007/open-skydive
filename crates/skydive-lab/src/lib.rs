@@ -419,9 +419,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[allow(clippy::too_many_lines)]
-    async fn stage5_client_executor_multi_step_nack_and_human_yield() {
+    mod executor {
         use std::sync::Mutex;
         use std::sync::atomic::Ordering;
 
@@ -430,6 +428,10 @@ mod tests {
             ExecutorConfig, ExecutorStatus, InputInjector, PlatformError, ScreenCaptureProvider,
         };
         use skydive_proto::MouseButton;
+        use skydive_transport::ServerTransport;
+        use tokio::sync::Notify;
+
+        use super::*;
 
         #[derive(Default)]
         struct RecordingInjector {
@@ -486,6 +488,7 @@ mod tests {
 
         struct MockA11y {
             app: String,
+            button: &'static str,
         }
         impl AccessibilityProvider for MockA11y {
             fn element_at_point(
@@ -495,7 +498,7 @@ mod tests {
             ) -> Result<Option<InteractiveNode>, PlatformError> {
                 Ok(Some(InteractiveNode {
                     role: "Button".to_owned(),
-                    name: "OK".to_owned(),
+                    name: self.button.to_owned(),
                     bounds: RectPx {
                         x: 956,
                         y: 536,
@@ -514,92 +517,281 @@ mod tests {
             }
         }
 
-        let mapper = CoordinateMapper::new(vec![DisplayInfo {
-            id: 0,
-            origin_x: 0,
-            origin_y: 0,
-            logical_width: 1920,
-            logical_height: 1080,
-            scale_factor: 1.0,
-            is_primary: true,
-        }]);
+        fn mapper() -> CoordinateMapper {
+            CoordinateMapper::new(vec![DisplayInfo {
+                id: 0,
+                origin_x: 0,
+                origin_y: 0,
+                logical_width: 1920,
+                logical_height: 1080,
+                scale_factor: 1.0,
+                is_primary: true,
+            }])
+        }
 
-        // 1) Multi-step move -> click (snapped) -> text -> next turn -> done
-        let injector = Arc::new(RecordingInjector::default());
-        let runner = Arc::new(ScriptedTurnRunner::new(vec![
-            vec![
-                CommandBody::Move {
-                    point: Point::new(500.0, 500.0),
-                },
-                CommandBody::Click {
-                    button: MouseButton::Left,
-                    point: Some(Point::new(500.0, 500.0)),
-                },
-                CommandBody::Text {
-                    content: "你好 🚀".to_owned(),
-                },
-            ],
-            vec![CommandBody::Done {
-                summary: "All steps completed".to_owned(),
-            }],
-        ]));
-        let (mut client, server) = in_memory_pair(32);
-        let actor_handle =
-            tokio::spawn(SessionActor::new(SessionConfig::sidecar("exec-1"), server, runner).run());
-        let _ = client.recv_event().await; // SessionCreated
+        struct CancelDuringHitTest {
+            peer: Arc<ServerTransport>,
+            hit: Notify,
+        }
 
-        let mut executor = ClientExecutor::new(
-            ExecutorConfig {
-                initial_settle_wait_ms: 1,
-                settle_poll_interval_ms: 1,
-                max_settle_wait_ms: 50,
-                expected_app: Some("Excel".to_owned()),
-                ..ExecutorConfig::default()
-            },
-            mapper.clone(),
-            Arc::clone(&injector) as Arc<dyn InputInjector>,
-            Some(Arc::new(MockA11y {
-                app: "Excel".to_owned(),
-            })),
-            Some(Arc::new(StaticCapture)),
-        );
-        let outcome = executor
-            .run_goal(&mut client, "Fill Q4", ExecutionMode::Act, 10)
-            .await;
-        assert_eq!(outcome.status, ExecutorStatus::Completed);
-        assert_eq!(outcome.steps_executed, 3);
-        assert!(outcome.final_frame_webp.is_some());
-        assert!(*injector.released.lock().unwrap() >= 1);
-        let _ = client.send_event(ClientEvent::SessionStop).await;
-        let _ = actor_handle.await;
+        impl AccessibilityProvider for CancelDuringHitTest {
+            fn element_at_point(
+                &self,
+                _: f32,
+                _: f32,
+            ) -> Result<Option<InteractiveNode>, PlatformError> {
+                self.peer.retire_through(1);
+                self.hit.notify_one();
+                Ok(None)
+            }
 
-        // 2) Human physical yield aborts batch and calls release_all
-        let injector2 = Arc::new(RecordingInjector::default());
-        let runner2 = Arc::new(ScriptedTurnRunner::new(vec![vec![CommandBody::Move {
-            point: Point::new(100.0, 100.0),
-        }]]));
-        let (mut client2, server2) = in_memory_pair(16);
-        let actor_handle2 = tokio::spawn(
-            SessionActor::new(SessionConfig::sidecar("exec-2"), server2, runner2).run(),
-        );
-        let _ = client2.recv_event().await;
-        let mut executor2 = ClientExecutor::new(
-            ExecutorConfig::default(),
-            mapper,
-            Arc::clone(&injector2) as Arc<dyn InputInjector>,
-            None,
-            None,
-        );
-        executor2
-            .human_interrupt_flag()
-            .store(true, Ordering::Release);
-        let yield_outcome = executor2
-            .run_goal(&mut client2, "Move", ExecutionMode::Act, 5)
-            .await;
-        assert_eq!(yield_outcome.status, ExecutorStatus::PausedByUser);
-        assert!(*injector2.released.lock().unwrap() >= 1);
-        let _ = client2.send_event(ClientEvent::SessionStop).await;
-        let _ = actor_handle2.await;
+            fn inspect_frontmost(&self) -> Result<AccessibilitySnapshot, PlatformError> {
+                Ok(AccessibilitySnapshot::default())
+            }
+        }
+
+        #[tokio::test]
+        async fn cancelled_batch_cannot_prompt_finish_or_inject_into_a_replacement() {
+            use skydive_proto::{CommandUpdate, CommandUpdateOp, SafetyOutcome, SafetyTier};
+
+            let (mut client, server) = in_memory_pair(8);
+            let server = Arc::new(server);
+            let lookup = Arc::new(CancelDuringHitTest {
+                peer: server.clone(),
+                hit: Notify::new(),
+            });
+            let injector = Arc::new(RecordingInjector::default());
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig::default(),
+                mapper(),
+                injector.clone(),
+                Some(lookup.clone()),
+                None,
+            );
+            let update = |batch_seq, command: Option<CommandBody>| ServerEvent::ComputerCommands {
+                batch_seq,
+                updates: vec![CommandUpdate {
+                    op: if command.is_some() {
+                        CommandUpdateOp::Ready
+                    } else {
+                        CommandUpdateOp::Cancelled
+                    },
+                    id: format!("batch-{batch_seq}"),
+                    input_video_capture_ntp_ms: 0,
+                    frame_generation: 1,
+                    command,
+                }],
+            };
+            let enqueue = async {
+                server
+                    .send_event(update(
+                        1,
+                        Some(CommandBody::Click {
+                            button: MouseButton::Left,
+                            point: Some(Point::new(500.0, 500.0)),
+                        }),
+                    ))
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(2), lookup.hit.notified())
+                    .await
+                    .unwrap();
+                for event in [
+                    ServerEvent::ComputerSafetyFinished {
+                        check_id: "old".into(),
+                        tier: SafetyTier::Tier1,
+                        outcome: SafetyOutcome::ConfirmRequired,
+                        explanation: "Old approval".into(),
+                    },
+                    update(
+                        1,
+                        Some(CommandBody::Done {
+                            summary: "Stale".into(),
+                        }),
+                    ),
+                    update(1, None),
+                    update(
+                        1,
+                        Some(CommandBody::Press {
+                            key: "Enter".into(),
+                        }),
+                    ),
+                    update(2, Some(CommandBody::Press { key: "Tab".into() })),
+                    update(
+                        2,
+                        Some(CommandBody::Done {
+                            summary: "Current".into(),
+                        }),
+                    ),
+                ] {
+                    server.send_event(event).await.unwrap();
+                }
+            };
+            let (outcome, ()) = tokio::join!(
+                biased;
+                executor.run_goal(&mut client, "Navigate", ExecutionMode::Act, 5),
+                enqueue,
+            );
+            assert_eq!(outcome.status, ExecutorStatus::Completed);
+            assert_eq!(outcome.summary, "Current");
+            assert_eq!(outcome.steps_executed, 1);
+            assert_eq!(*injector.events.lock().unwrap(), ["press(Tab)"]);
+        }
+
+        #[tokio::test]
+        async fn remote_steer_interrupts_a_paced_click_and_skips_queued_input() {
+            let runner = Arc::new(ScriptedTurnRunner::new(vec![
+                vec![
+                    CommandBody::Click {
+                        button: MouseButton::Left,
+                        point: Some(Point::new(500.0, 500.0)),
+                    },
+                    CommandBody::Text {
+                        content: "obsolete".into(),
+                    },
+                ],
+                vec![CommandBody::Press { key: "Tab".into() }],
+                vec![CommandBody::Done {
+                    summary: "Steered".into(),
+                }],
+            ]));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}/v1/skylink", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                axum::serve(listener, skydive_server::build_router(runner))
+                    .await
+                    .unwrap();
+            });
+            let mut client = skydive_transport::connect_remote_skylink(&url)
+                .await
+                .unwrap();
+            let _ = client.recv_event().await;
+            let controls = client.control_sender();
+            let injector = Arc::new(RecordingInjector::default());
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig {
+                    click_pacing_ms: 60_000,
+                    ..ExecutorConfig::default()
+                },
+                mapper(),
+                injector.clone(),
+                Some(Arc::new(MockA11y {
+                    app: "Editor".into(),
+                    button: "Sign Out",
+                })),
+                None,
+            )
+            .with_click_pacing_observer(Arc::new(move |_, _, _| {
+                controls
+                    .try_send(ClientEvent::InputTextAppend {
+                        client_event_id: "correction".into(),
+                        submission_id: "corrected".into(),
+                        text: "Press Tab instead".into(),
+                        mode: ExecutionMode::Act,
+                        steer: true,
+                        partial: false,
+                        target_os: None,
+                    })
+                    .unwrap();
+            }));
+
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(3),
+                executor.run_goal(&mut client, "Click the button", ExecutionMode::Act, 5),
+            )
+            .await
+            .expect("steer must not wait for click pacing to finish");
+            assert_eq!(outcome.status, ExecutorStatus::Completed);
+            assert_eq!(outcome.summary, "Steered");
+            assert_eq!(outcome.steps_executed, 1);
+            assert_eq!(*injector.events.lock().unwrap(), ["press(Tab)"]);
+            assert_eq!(*injector.released.lock().unwrap(), 2);
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn stage5_client_executor_multi_step_nack_and_human_yield() {
+            let mapper = mapper();
+
+            // 1) Multi-step move -> click (snapped) -> text -> next turn -> done
+            let injector = Arc::new(RecordingInjector::default());
+            let runner = Arc::new(ScriptedTurnRunner::new(vec![
+                vec![
+                    CommandBody::Move {
+                        point: Point::new(500.0, 500.0),
+                    },
+                    CommandBody::Click {
+                        button: MouseButton::Left,
+                        point: Some(Point::new(500.0, 500.0)),
+                    },
+                    CommandBody::Text {
+                        content: "你好 🚀".to_owned(),
+                    },
+                ],
+                vec![CommandBody::Done {
+                    summary: "All steps completed".to_owned(),
+                }],
+            ]));
+            let (mut client, server) = in_memory_pair(32);
+            let actor_handle = tokio::spawn(
+                SessionActor::new(SessionConfig::sidecar("exec-1"), server, runner).run(),
+            );
+            let _ = client.recv_event().await; // SessionCreated
+
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig {
+                    initial_settle_wait_ms: 1,
+                    settle_poll_interval_ms: 1,
+                    max_settle_wait_ms: 50,
+                    expected_app: Some("Excel".to_owned()),
+                    ..ExecutorConfig::default()
+                },
+                mapper.clone(),
+                Arc::clone(&injector) as Arc<dyn InputInjector>,
+                Some(Arc::new(MockA11y {
+                    app: "Excel".to_owned(),
+                    button: "OK",
+                })),
+                Some(Arc::new(StaticCapture)),
+            );
+            let outcome = executor
+                .run_goal(&mut client, "Fill Q4", ExecutionMode::Act, 10)
+                .await;
+            assert_eq!(outcome.status, ExecutorStatus::Completed);
+            assert_eq!(outcome.steps_executed, 3);
+            assert!(outcome.final_frame_webp.is_some());
+            assert!(*injector.released.lock().unwrap() >= 1);
+            let _ = client.send_event(ClientEvent::SessionStop).await;
+            let _ = actor_handle.await;
+
+            // 2) Human physical yield aborts batch and calls release_all
+            let injector2 = Arc::new(RecordingInjector::default());
+            let runner2 = Arc::new(ScriptedTurnRunner::new(vec![vec![CommandBody::Move {
+                point: Point::new(100.0, 100.0),
+            }]]));
+            let (mut client2, server2) = in_memory_pair(16);
+            let actor_handle2 = tokio::spawn(
+                SessionActor::new(SessionConfig::sidecar("exec-2"), server2, runner2).run(),
+            );
+            let _ = client2.recv_event().await;
+            let mut executor2 = ClientExecutor::new(
+                ExecutorConfig::default(),
+                mapper,
+                Arc::clone(&injector2) as Arc<dyn InputInjector>,
+                None,
+                None,
+            );
+            executor2
+                .human_interrupt_flag()
+                .store(true, Ordering::Release);
+            let yield_outcome = executor2
+                .run_goal(&mut client2, "Move", ExecutionMode::Act, 5)
+                .await;
+            assert_eq!(yield_outcome.status, ExecutorStatus::PausedByUser);
+            assert!(*injector2.released.lock().unwrap() >= 1);
+            let _ = client2.send_event(ClientEvent::SessionStop).await;
+            let _ = actor_handle2.await;
+        }
     }
 
     #[tokio::test]

@@ -170,7 +170,10 @@ impl SidecarMcpBackend {
             while let Some(ev) = client.recv_event().await {
                 match ev {
                     ServerEvent::ComputerCommands { updates, .. } => {
-                        commands_emitted += updates.len();
+                        commands_emitted += updates
+                            .iter()
+                            .filter(|u| u.op == skydive_proto::CommandUpdateOp::Ready)
+                            .count();
                     }
                     ServerEvent::ComputerSafetyFinished {
                         outcome,

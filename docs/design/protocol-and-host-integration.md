@@ -88,12 +88,41 @@ Over HTTP/2 WebSocket (`/v1/skylink`) or local IPC stream, each binary frame use
 - `error` / `session.closed`: `{ code, reason, message }`
 
 #### Client -> Server (`ClientEvent`)
-- `input.text.append`: `{ client_event_id, submission_id, text, mode: "act" | "guide", steer: bool }` (supports both initial goals and mid-flight steering!)
+- `input.text.append`: `{ client_event_id, submission_id, text, mode: "act" | "guide", steer: bool, partial?: bool }`
+- `voice.barge_in`: `{ speech_start_ntp_ms }` (a control event, not audio transcription)
 - `computer.command.results`: `{ batch_seq, settled_in_ms, results: [{ command_id, ok, snapped_point?, error?, timing }] }`
 - `computer.input.nack`: `{ batch_seq, aborted_from_command_id, reason: "human_takeover" | "window_changed" | "modal_detected" | "guardian_denied" | "stale_frame" }` *(used by `DisplayFrameFence` on cross-display generation mismatch)*
 - `computer.inspect.result`: `{ id, frontmost_app, window_bounds, focused_element, interactive_nodes[], ax_diff? }`
 - `computer.safety.decision`: `{ check_id, approved: bool, scope: "once" | "session" }`
 - `annotations.clear` / `session.pause` / `session.resume` / `session.stop`
+
+### 2.3 Interrupting a turn
+
+`SessionActor` listens for client controls while the model is generating, including
+before the first line. The actor owns one generation worker per attempt; an interruption
+ends that attempt rather than letting it drain into a replacement. An unfinished Copilot
+WebSocket response is discarded with its connection. This does not promise that a remote
+provider stops billing immediately.
+
+- A replacement input receives `input.accepted` and, for an outstanding batch, a
+  `computer.commands` update with `op: "cancelled"` and no command. A steering or partial
+  instruction refines the existing prefix; a new goal starts a separate prefix.
+- `voice.barge_in` retires work and waits for input. `session.pause` does not replay work:
+  resuming an active goal requests a new `computer.inspect.result` before replanning.
+  `session.stop` ends the session with `session.closed`.
+- A cancellation retires **all batches through `batch_seq`**, including unconsumed `ready`
+  and terminal commands. The update ID is informational. Batch numbers start at 1, increase
+  across goals, and also identify the corresponding `telemetry.frame.frame_id`. A cancelled
+  turn need not produce telemetry. This cutoff is independent of display `frame_generation`.
+- Discard late results, nacks, inspect replies and pending approval decisions for retired
+  work. An approved session grant remains valid until revoked. A current nack interrupts
+  generation and requests a new observation; match its opaque inspection ID.
+
+The Rust executor checks the cutoff before dispatch and wakes pending asynchronous waits,
+including click pacing and settlement. The cutoff is local to a sidecar or takes effect
+when the client bridge receives a remote cancellation. Already issued native calls cannot
+be undone. Physical input remains an independent local stop path. Neither wire ordering
+nor the in-memory tests establish a network latency bound or a working microphone.
 
 ---
 
@@ -125,7 +154,7 @@ A core design goal of `open-skydive` is enabling **any** Desktop Agent app to ga
    - **Output**: Structured JSON `{ status: "completed" | "needs_confirmation" | "paused_by_user" | "failed", summary, steps_executed, duration_ms, verification }` + 1 bounded final verification image (`image/webp`).
 2. **`computer_steer`**
    - **Input**: `{ "task_id": "...", "instruction": "Keep the bar chart, but place the legend at the bottom instead." }`
-   - **Behavior**: Injects a mid-flight steering update into the active `SessionActor`, cancelling unexecuted queued commands in `< 10 ms` and continuing seamlessly.
+   - **Behavior**: Submits a steering update. Unlike a concurrent SkyLink control sender, the current live MCP path still shares the task's transport lock. Concurrent host delivery and latency measurement are tracked in [P0.2](implementation-roadmap.md#realtime-control-plan).
 3. **`computer_annotate` & `computer_clear_annotations`**
    - **Input**: `{ "drawings": [{ "type": "circle", "x": 842, "y": 118, "radius": 28 }, { "type": "platter", "x": 780, "y": 165, "text": "Click Layer Mask here" }] }`
    - **Behavior**: Lets any external LLM highlight UI elements and teach users directly on their live screen without taking mouse control (`mode = "guide"`).

@@ -295,4 +295,80 @@ mod tests {
         assert_eq!(accepts.load(Ordering::SeqCst), 2);
         let _ = srv.await;
     }
+
+    #[tokio::test]
+    async fn interrupted_ws_response_is_not_reused_for_the_replacement_turn() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use skydive_proto::{CommandBody, Point};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = Arc::new(StaticTokenProvider::from_lease(HostAuthLease {
+            bearer_token: "test-lease".to_owned(),
+            profile_generation: 1,
+            expires_at_unix_ms: u64::MAX,
+            endpoint: Some(format!("http://{}", listener.local_addr().unwrap())),
+        }));
+        let client = CopilotResponsesClient::new(provider).unwrap();
+        let server = tokio::spawn(async move {
+            let (first, _) = listener.accept().await.unwrap();
+            let mut first = accept_async(first).await.unwrap();
+            first.next().await.unwrap().unwrap();
+            first
+                .send(Message::Text(
+                    r#"{"type":"response.output_text.delta","delta":"move 100,100\n"}"#.into(),
+                ))
+                .await
+                .unwrap();
+            // Keep the first response open. A second request must use a fresh connection.
+            let (second, _) = listener.accept().await.unwrap();
+            let mut second = accept_async(second).await.unwrap();
+            second.next().await.unwrap().unwrap();
+            second
+                .send(Message::Text(
+                    r#"{"type":"response.output_text.delta","delta":"move 200,200\n"}"#.into(),
+                ))
+                .await
+                .unwrap();
+            second
+                .send(Message::Text(r#"{"type":"response.completed"}"#.into()))
+                .await
+                .unwrap();
+        });
+        let prefix = ConversationPrefix::new(DEFAULT_COPILOT_MODEL, "Move", ExecutionMode::Act);
+        let bundle = TemporalVisionBundle {
+            prev_keyframe_webp: None,
+            curr_screen_webp: Bytes::new(),
+            cursor_crop_2x_webp: None,
+            inspect_summary: None,
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            tokio::select! {
+                result = client.stream_turn(&prefix, &bundle, tx) => panic!("unexpected end: {result:?}"),
+                item = rx.recv() => assert!(matches!(item, Some(StreamedTurnItem::Command(_)))),
+            }
+            assert!(!client.is_ws_warm().await);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            client.stream_turn(&prefix, &bundle, tx).await.unwrap();
+            assert!(matches!(
+                rx.recv().await,
+                Some(StreamedTurnItem::Command(CommandBody::Move { point }))
+                    if point == Point::new(200.0, 200.0)
+            ));
+            assert!(matches!(
+                rx.recv().await,
+                Some(StreamedTurnItem::Completed { .. })
+            ));
+            assert!(client.is_ws_warm().await);
+            server.await.unwrap();
+        })
+        .await
+        .expect("the replacement turn was blocked by the interrupted socket");
+    }
 }
