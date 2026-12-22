@@ -100,9 +100,8 @@ press Return
 ```
 
 - **Immediate Per-Line Dispatch**: As `skydive-copilot` reads `response.output_text.delta` events over persistent `ws:/responses` (or HTTP/2 SSE fallback), every completed `\n` line is parsed into a strongly typed `CommandBody` (25 commands, including native OS fast-paths `open_app`, `focus_app`, `open_uri`, and single-turn local assertion `verify_uia`), checked by `Guardian` Tier-1 (`< 2 ms`), and pushed to the client as `computer.commands` (`op: "ready"`). By the time the model emits `text "=SUM(B2:B48)"`, the client's virtual cursor has already glided to `(318, 942)` and switched sheets.
-- **Adaptive Effort Tiers**:
-  - **Routine visual navigation (`90%+` of steps)**: `reasoning: { effort: "none" }` (mapped internally from `ReasoningEffort::Minimal`, with `reasoning.summary` omitted for lowest TTFT) and single-image current-frame turns.
-  - **Ambiguity / `nack` / error / empty-turn escalation**: Automatically escalates the retry turn to `reasoning: { effort: "low" }` or `"medium"`, attaches `prev_keyframe` + bounded AX/UIA element table, and guards against consecutive `inspect` loops and premature same-turn `done` without `verify_uia`.
+- **Interruption**: The session owner polls controls before model deltas. A cancellation retires the old batch independently of the display generation and invalidates pending approvals. See [control and speech semantics](protocol-and-host-integration.md#23-interrupting-a-turn).
+- **Effort and verification**: The default remains `low`, escalating to `medium` on recovery. `SKYDIVE_ADAPTIVE_LOOP=1` selects `none` on routine requests without temporal previews or inspection context, omits their previous keyframe and challenges an unverified terminal after selected edits or activations. Effort is changed on the request clone, not the stored prefix. `SKYDIVE_INSTANT_ROUTER=1` is independent; the same Guardian gate applies on both paths.
 
 ### Engine 2: Persistent GPU Capture Ring, Settlement Detection & Zero Self-Occlusion
 
@@ -115,10 +114,9 @@ press Return
    - Result: Users see rich glowing boxes, arrows, ink, and the animated virtual cursor on screen, while `gpt-6.1-terra` always sees an unoccluded desktop.
 3. **Zero-WebP Perceptual Visual Settlement Detector (`16×16` Grid)**:
    - Divides each captured RGBA frame into a `16×16` grid (256 tiles) and computes luma/edge hashes directly on raw RGBA (`diff_rgba_frame`) without paying WebP encode costs during settlement polling.
-   - After an action batch completes:
-     - Waits briefly (`initial_settle_wait_ms = 50 ms`, skipping early if an AX value/focus change event fires).
-     - As soon as 2 consecutive frames (~66 ms) exhibit `<= 1` dirty tile (ignoring blinking text carets or single-tile spinners), encodes one WebP frame (`1280px` default width) and triggers the next turn.
-     - Caps maximum wait (`max_settle_wait_ms = 800 ms`, configurable up to `1,500 ms`) so video playback or infinite spinners never stall the loop.
+   - A successful mutation starts a scoped observation while the model can still be generating. A later mutation replaces that worker. Samples must be newer than the action and the preceding sample; changes wake interruptible waits. An AX/UIA notification can wake polling early.
+   - Polling starts at 33 ms and backs off to four intervals on quiet frames. Require two stable samples after at least 50 ms. Clicks, Space and explicit waits also wait for change or the 800 ms deadline. On timeout, bypass the cache and require a fresh sample. A pull has its own one-second timeout; a stale or unauthorized capture is not proof of success.
+   - Recheck the target neighborhood after pacing and before dispatch. A moved target or an unconfirmed repeated activation produces `stale_frame` and a fresh inspection. This is a pixel-change guard, not proof of the application's semantic state.
 
 ### Engine 3: Temporal Vision Bundle, Persistent `ws:/responses` & Local VFS Memory
 
@@ -130,12 +128,12 @@ To give `/responses` **temporal awareness and long-horizon memory** while keepin
    - System instructions (OS-specific for Windows/macOS/Linux), DSL grammar, Turn 0 `[Desktop state]` (visible window list), and steps $1 \dots t-1$ form an **immutable byte-identical prefix**, maximizing `gpt-6.1-terra`'s automatic prompt cache. Periodic sliding-window compaction (`compact_if_due()`) runs every `K = 24` turns.
 2. **Adaptive Tail Vision Bundle**:
    - Only the final user observation item in `input[]` carries `input_image` parts (accompanied by HTTP/WS header `Copilot-Vision-Request: true`):
-     - **Normal fast-loop turns (`effort = none`)**: Sends only `curr_screen` (`detail: "high"`, `1280px` WebP) + optional `cursor_crop_2x` (`256×256` HiDPI crop on `inspect`) to minimize prefill latency and token cost.
-     - **Escalated / `nack` recovery turns (`effort = low/medium`)**: Attaches `prev_keyframe` (`detail: "low"`) alongside `curr_screen` and bounded AX/UIA `inspect_summary` so the model verifies state transitions and recovers accurately.
+     - **Standard turns**: An available earlier same-display, same-generation keyframe (`detail: "low"`), current WebP (`detail: "high"`, `1280px` default width) and optional matching inspect crop or bounded AX/UIA summary. The adaptive policy can omit the earlier keyframe on routine turns.
+     - **Temporal cues**: Up to three timestamped low-detail previews (a speech anchor and up to two motion samples) precede the current frame. On a delayed speech notification, prefer an authorized same-generation decision frame up to 100 ms before onset over a late pull. Never append these images to step history or start a desktop archive.
 3. **Copilot `ws:/responses` Primary Transport + Pre-Warming & Fallback**:
    - `CopilotResponsesClient` maintains a persistent **`wss://api.githubcopilot.com/responses`** WebSocket connection sending `type: "response.create"` frames (opt-out via `SKYDIVE_TRANSPORT=http`), sending `Editor-Version`, `Copilot-Integration-Id`, and `Copilot-Vision-Request: true` headers.
-   - If the WebSocket connection or send fails **before any executable command delta is emitted**, `stream_turn` falls back transparently to warm HTTP/2 `POST /responses` SSE (with single transient HTTP/2 retry); mid-stream interruptions resume cleanly from the client's exact `computer.command.results` watermark.
-   - **Planned (Stage 10)**: Eager `ws:/responses` pre-warming and idle keepalive/health checks (adapting the fast-fail fallback pattern of `WebRTCReservation`) so turn 0 avoids cold TLS/WS handshake latency.
+   - If the WebSocket connection or send fails **before any executable command delta is emitted**, `stream_turn` can fall back to HTTP/2 `POST /responses` SSE. Only completed responses return their sockets to the pool. An interrupted stream cannot leave unread commands for a new turn.
+   - The MCP host can prewarm and keep the connection alive. Voice onset may also prewarm a socket without submitting an interim transcript.
 4. **Local Encrypted SQLite VFS & Paginated Long-Horizon Memory (Planned — Stage 11)**:
    - Sliding-window compaction at `K = 24` turns discards older step details on 100–500 step L3 workflows (e.g., OSWorld 2.0).
    - Adding a local SQLite store (optimistic-lock `state`/`pending` tables + encrypted `files` VFS supporting `list`/`read`/`write`/`append`/`search`/`patch` on `notes.md`/`memory.md`/`preferences.md` + paginated `history_blobs` retrieval) preserves long-horizon facts without bloating the KV-cache prefix.

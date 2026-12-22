@@ -6,9 +6,10 @@ and the original [Skydive announcement](https://openai.com/index/meet-skydive/).
 This is a source comparison, primarily of the macOS desktop paths, plus a controlled local
 scheduling experiment. It is **not** a matched live benchmark of the three products.
 
-**Recommendation:** keep the Rust executor, SkyLink and Copilot `/responses`. Make it
-possible to stop old work before starting new work earlier. Then overlap speech, visual
-observation and reversible preparation. See the [implementation plan](../design/implementation-roadmap.md#realtime-control-plan).
+**Recommendation:** keep the Rust executor, SkyLink and Copilot `/responses`. Retire
+old work before starting new work, then overlap speech, visual observation and
+reversible preparation. See the [implementation plan](../design/implementation-roadmap.md#realtime-control-plan)
+and [what the matched replay measured](#matched-replay-in-open-skydive).
 
 ## Three different meanings of duplex
 
@@ -17,7 +18,7 @@ observation and reversible preparation. See the [implementation plan](../design/
 | OpenAI Skydive | Actions, continuous desktop video and direct speech tokens | OpenAI describes live media during execution. The precise server scheduler is not public. |
 | MiniSkydive desktop, default HTTP VLM | Mic, screen changes, local transcription, model output and a command worker | A `/chat/completions` request has a fixed input. New information can pause dispatch, wake a wait, replace the task or enter the next request. |
 | MiniSkydive, optional OpenAI Realtime / Gemini Live | Native bidirectional model sessions with streamed audio and sampled images | Provider-specific. Neither bridge requests synthesized speech output. |
-| open-skydive, Copilot | Newest-frame transport and per-line DSL dispatch during a streaming response | Each `response.create` takes a snapshot. A persistent socket saves setup time; it does not turn that snapshot into a live video stream. |
+| open-skydive, Copilot | Local voice previews, control handling, per-line dispatch and post-action observation | Each `response.create` takes a snapshot. A new intent can cancel a turn and re-observe, but a persistent socket does not turn that snapshot into a live video stream. |
 
 The useful distinction is between **receiving** new evidence, **invalidating** old
 commands before injection, and **conditioning the same generation** on new evidence.
@@ -182,7 +183,7 @@ spawned the model but then drained only its output. A control message could sit
 unread until the turn ended. The [executor](https://github.com/Yanhu007/open-skydive/blob/ac1ae71dec446ff6b9a97d99b20284a3a28dbfbc/crates/skydive-platform/src/executor.rs#L322-L340)
 ignored non-`ready` updates, including cancellation.
 
-**Local probe:** use a real `SessionActor`, `in_memory_pair` and Guardian, with a
+**Historical local probe:** use a real `SessionActor`, `in_memory_pair` and Guardian, with a
 gated `TurnRunner` instead of the model. Send a partial goal. After the first
 `ready` move, send `voice.barge_in` while generation of a second move is blocked.
 Release the gate after the specified delay. No desktop input was injected.
@@ -201,7 +202,9 @@ not model speed, native physical yield or a fixed 752 ms latency.
 `cancelled` **before** release in all three runs. No second `ready` or stale
 telemetry followed. The three in-process notification intervals were about 20, 19
 and 25 microseconds respectively (one sample per gate, single-thread Tokio, debug
-build). These are not percentiles or an end-to-end latency guarantee. The durable
+build). These are not percentiles or an end-to-end latency guarantee. Since P1.1,
+`partial` cannot launch a model request; use a committed initial goal when repeating
+the blocked-runner probe. The durable
 regression gates check event order instead of asserting these machine-specific times:
 
 ```sh
@@ -227,3 +230,80 @@ Other integration boundaries at that revision:
   [1,420 ms warm Terra example](fast-loop-model-benchmark.md) measures first token,
   not first correct action. The [offline speed fixture](https://github.com/Yanhu007/open-skydive/blob/ac1ae71dec446ff6b9a97d99b20284a3a28dbfbc/crates/skydive-lab/src/bench_speed.rs#L44-L104)
   uses preset clock values, not measured live percentiles.
+
+## Matched replay in open-skydive
+
+**What changed.** The [implemented scheduler](../../crates/skydive-server/src/session.rs)
+prioritizes controls over model deltas. A task-scoped sender lets the HUD, MCP or
+microphone interrupt a running task without a second event collector. The
+[speech pipeline](../../crates/skydive-platform/src/speech.rs) coalesces interim
+hypotheses, previews text and can prewarm the socket. It does not adopt Mini's
+speculative click or text execution. After a mutation, the
+[observation worker](../../crates/skydive-platform/src/observation.rs) samples while
+generation continues. The executor can recheck the target before committing input
+and request fresh evidence rather than blindly repeating an activation.
+
+The correction fixture caught a real scheduling error: during cold startup the
+cancellation notification could arrive after the pads had swapped colors. Pulling a
+screen at notification time then mislabeled the later image as speech onset. The
+executor now prefers an authorized decision frame within 100 ms before onset on
+the same display and generation. Previews travel with their grounding frame and
+expire with that observation. They are not a recording of the user's desktop.
+
+**Evidence.** On 2026-12-22, macOS arm64, debug build
+[`c13f365`](https://github.com/Yanhu007/open-skydive/commit/c13f365149c69d8cb5e31628b7a1d1ebc417764b),
+`skydive-lab bench-realtime --runs 5` ran six advancing-clock fixtures, six
+profiles and seeds 42-46. All **180/180** passed: 150 completed and 30 stopped
+as requested. There were **zero** stale, duplicate or incorrect injections, executor
+errors or timeouts. This run used synthetic PCM, time-released transcripts and the
+offline pixel policy, not a real recognizer or model. See the
+[replay protocol and live commands](../design/evaluation-and-benchmarks.md#matched-realtime-replay).
+
+| Profile | Passed | Attempts / success | Image parts / success | In-turn retries | Warm speech end to correct input, P50 / P95 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Standard | 30/30 | 2.67 | 5.67 | 0 | 748.5 / 754.1 |
+| Current frame on routine turns | 30/30 | 2.67 | 4.83 | 0 | 747.7 / 753.5 |
+| Minimal effort on routine turns | 30/30 | 2.67 | 5.67 | 0 | 749.3 / 756.0 |
+| Instant router | 30/30 | 2.33 | 5.17 | 0 | 749.2 / 754.3 |
+| Selective verification | 30/30 | 3.50 | 7.50 | 25 | 748.5 / 755.7 |
+| Adaptive without routing | 30/30 | 3.50 | 6.67 | 25 | 750.0 / 757.7 |
+
+The cost columns include all 30 trials per profile, including router hits; warm
+speech clocks use 12 samples per profile. The 25 retries in each verification
+profile were deliberate rechecks, not failed input. Offline attempts and image
+parts measure request composition, not billed tokens or dollars.
+
+| Standard profile clock | Cold P50 / P95 | Warm P50 / P95 | Samples (cold / warm) |
+| --- | ---: | ---: | ---: |
+| Local control to observed cancellation fence | 47 / 150 us | 62 / 150 us | 6 / 24 |
+| Speech onset to first correct input | 1,151.5 / 1,152.4 ms | 1,148.5 / 1,154.1 ms | 3 / 12 |
+| Speech end to final recognition request | 702.2 / 702.3 ms | 701.7 / 702.4 ms | 3 / 12 |
+| Final text release to first correct input | 49.8 / 49.8 ms | 47.1 / 51.8 ms | 3 / 12 |
+| First captured cue to correct click | 47.9 / 49.4 ms | 45.1 / 51.5 ms | 3 / 12 |
+| Age of decision frame at correct input | 47 / 50 ms | 41 / 52 ms | 6 / 24 |
+| Correct injection to local executor ACK | 3 / 5 us | 3 / 5 us | 6 / 24 |
+| Local ACK to first visible confirmation | 36.2 / 241.2 ms | 35.9 / 239.7 ms | 6 / 24 |
+| Whole task, including intentional waits and stops | 503.3 / 2,762.7 ms | 505.2 / 2,762.4 ms | 6 / 24 |
+
+Across 180 interruption events the local control-to-fence P50/P95 was **62/151 us**.
+That clock starts after detection; it does not demonstrate sub-millisecond
+microphone, network or physical-input latency. Across 90 spoken trials the
+median speech-end-to-input interval was **749.7 ms**, of which the median wait
+to request final recognition was **701.9 ms**. The configured 680 ms silence
+threshold plus packet delivery explains most of this fixture's delay. The
+reference text has virtually no recognition cost. These figures cannot be
+compared to Mini's published 865 ms or used to infer live TTFT.
+
+**Rollout decision.** The routine single-frame profile sent 145 rather than 170
+image parts (14.7% fewer). Routing the five exact `press Tab` goals took zero
+model calls and reached correct input in 5.9/10.3 ms P50/P95, versus 16.3/23.4 ms
+for the offline policy. Selective verification added 25 attempts without changing
+the fixture score. Keep the baseline model, low effort and existing frame policy.
+Use `SKYDIVE_ADAPTIVE_LOOP=1` or `SKYDIVE_INSTANT_ROUTER=1` only for explicit trials.
+Do not shorten endpointing on the basis of a synthetic envelope: a mid-sentence
+pause can precede the user's correction.
+
+The live Copilot credential and loopback STT endpoint were not configured for this
+run. The recorded-audio path was exercised with a loopback test recognizer, not
+real ASR. Native microphone behavior, macOS/Windows GUI recordings and live model
+quality remain unverified. No cross-product parity claim follows from these data.

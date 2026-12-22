@@ -69,10 +69,19 @@ Over HTTP/2 WebSocket (`/v1/skylink`) or local IPC stream, each binary frame use
 ```
 
 - `0x01` `ControlJson`: UTF-8 JSON `ClientEvent` or `ServerEvent` (`<= 64 KiB`).
-- `0x02` `ScreenFrameWebP`: `[u64 capture_ntp_ms][u16 display_id][u16 width][u16 height][u8[32] dirty_grid_256bit][webp_bytes...]` *(Stage 10 planned: optional `u64 frame_generation` header extension for `DisplayFrameFence` cross-display gating)*.
+- `0x02` `ScreenFrameWebP`: `[u64 capture_ntp_ms][u16 display_id][u16 width][u16 height][u8[32] dirty_grid_256bit][u64 frame_generation if flags & 0x04][webp_bytes...]`. A nonzero generation is echoed on commands and checked before input.
 - `0x03` `CursorCropWebP`: `[u64 capture_ntp_ms][u16 center_x][u16 center_y][u16 crop_px][webp_bytes...]`.
 - `0x04` `SharedMemoryDescriptor` (Local Sidecar only): `[u64 slot_generation][u32 ring_slot_index][u32 byte_len]` referencing pre-mapped OS shared memory (`mmap` / `CreateFileMappingW`).
-- `0x05` `AudioOpusFrame` (Reserved for Phase 2 Voice): `[u64 capture_ntp_ms][opus_48k_packet...]`.
+- `0x05` `AudioOpusFrame` (reserved): `[u64 capture_ntp_ms][opus_48k_packet...]`. The server does not consume Opus; `session.created.capabilities.supports_voice` is false. Desktop STT uses local PCM and sends controls.
+- `0x06` `ContextFrameWebP`: same payload as `0x02`, up to 1 MiB, with `flags & 0x08` indicating speech onset rather than motion. These previews are historical context, not coordinate targets.
+
+Send up to three previews immediately before the corresponding `0x02`, then its
+optional `0x03` crop, before the control that opens the turn. A control arriving
+before the current frame discards unpaired previews. Sidecar replacement operates on
+the current frame and its previews as a unit. Keep distinct chronological previews
+with a maximum edge of 320 px, matching display and generation, and a capture time
+strictly before the current image. A crop must match the current capture timestamp.
+The previous keyframe is suppressed across generation or display changes.
 
 ### 2.2 Core Control Events (`skydive-proto::events`)
 
@@ -88,7 +97,7 @@ Over HTTP/2 WebSocket (`/v1/skylink`) or local IPC stream, each binary frame use
 - `error` / `session.closed`: `{ code, reason, message }`
 
 #### Client -> Server (`ClientEvent`)
-- `input.text.append`: `{ client_event_id, submission_id, text, mode: "act" | "guide", steer: bool, partial?: bool }`
+- `input.text.append`: `{ client_event_id, submission_id, text, mode: "act" | "guide" | "dry_run", steer: bool, partial?: bool, target_os?: string, desktop_state?: string }`. Optional desktop metadata goes to the model prefix, never to the instant command parser.
 - `voice.barge_in`: `{ speech_start_ntp_ms }` (a control event, not audio transcription)
 - `computer.command.results`: `{ batch_seq, settled_in_ms, results: [{ command_id, ok, snapped_point?, error?, timing }] }`
 - `computer.input.nack`: `{ batch_seq, aborted_from_command_id, reason: "human_takeover" | "window_changed" | "modal_detected" | "guardian_denied" | "stale_frame" }` *(used by `DisplayFrameFence` on cross-display generation mismatch)*
@@ -105,9 +114,12 @@ WebSocket response is discarded with its connection. This does not promise that 
 provider stops billing immediately.
 
 - A replacement input receives `input.accepted` and, for an outstanding batch, a
-  `computer.commands` update with `op: "cancelled"` and no command. A steering or partial
-  instruction refines the existing prefix; a new goal starts a separate prefix.
-- `voice.barge_in` retires work and waits for input. `session.pause` does not replay work:
+  `computer.commands` update with `op: "cancelled"` and no command. A committed `steer`
+  appends a refinement; a new goal starts a separate prefix. A `partial` can put work
+  on hold but cannot enter history, invoke a model or trigger the instant router.
+- `voice.barge_in` retires work and waits for input. On a voice cancellation,
+  `input_video_capture_ntp_ms` carries the speech onset, not a new grounding frame.
+  `session.pause` does not replay work:
   resuming an active goal requests a new `computer.inspect.result` before replanning.
   `session.stop` ends the session with `session.closed`.
 - A cancellation retires **all batches through `batch_seq`**, including unconsumed `ready`
@@ -116,13 +128,38 @@ provider stops billing immediately.
   turn need not produce telemetry. This cutoff is independent of display `frame_generation`.
 - Discard late results, nacks, inspect replies and pending approval decisions for retired
   work. An approved session grant remains valid until revoked. A current nack interrupts
-  generation and requests a new observation; match its opaque inspection ID.
+  generation and requests a new observation; match its opaque inspection ID. The
+  interactive desktop holds batch completion for the current Guardian check, discards
+  speculative lines behind it and uses the original frame generation on approval.
+  Declining stops the goal. Headless executors return `needs_confirmation`.
 
 The Rust executor checks the cutoff before dispatch and wakes pending asynchronous waits,
 including click pacing and settlement. The cutoff is local to a sidecar or takes effect
 when the client bridge receives a remote cancellation. Already issued native calls cannot
-be undone. Physical input remains an independent local stop path. Neither wire ordering
-nor the in-memory tests establish a network latency bound or a working microphone.
+be undone. Physical input remains an independent local stop path. A hard stop issued
+before the task publishes its sender is latched during startup. These are ordering
+guarantees, not a network latency bound.
+
+### 2.4 Desktop speech and task ownership
+
+The desktop worker owns the only event receiver. CLI goals, HUD input, microphone
+finals and physical controls use its `TaskLease`; the overlay daemon is display-only.
+The HUD sends the current task ID with steering, pause, resume and approval decisions.
+A new goal gets a new actor, not an event collector competing with the old one.
+
+The opt-in microphone downmixes to 16 kHz mono PCM16 in 20 ms packets. Two consecutive
+voiced packets trigger onset. Continuous speech produces a prefix every 320 ms, with
+an additional clause trigger at a 280 ms pause. Final silence is 680 ms, measured
+from the first quiet packet's start. Recognition has one active request and one
+replaceable pending prefix. Finals supersede partials; utterance, revision, task ID
+and manual input epoch checks reject obsolete results. A short false onset or empty
+transcript can resume only the same suspended task. Stopping recognition mid-utterance
+instead leaves the task paused. Missing packets or an oversized utterance stop listening.
+
+The local server must accept multipart WAV at a loopback HTTP `SKYDIVE_STT_ENDPOINT`
+and return JSON with `text`. Raw audio is not sent to Copilot. A partial is only a
+redacted HUD preview; the socket may be prewarmed. A complete stop directive such as
+"Stop." or "Cancel task" stops the current task. "Do not stop" is not a stop directive.
 
 ---
 
@@ -133,6 +170,7 @@ A core design goal of `open-skydive` is enabling **any** Desktop Agent app to ga
 ### 3.1 Mode A: Standard MCP Server (`Codex` / `Claude` / `DeepSeek Harness`)
 
 `skydive-mcp` runs over `stdio` (`skydive-mcp`, supporting `--dry-run`) or exposes a Streamable HTTP router (`POST /mcp` via `build_mcp_http_router`). During live `computer_task` execution, `skydive-mcp`:
+- Publishes `{"jsonrpc":"2.0","method":"notifications/skydive/task_started","params":{"request_id":7,"task_id":"task-1"}}` after the initial input is queued. Treat `task_id` as opaque. For HTTP, request `Accept: application/json, text/event-stream` to receive this notification and the final JSON-RPC response in the same SSE stream. JSON-only clients receive the final response only.
 - Accepts dynamic in-place token updates via JSON-RPC method **`host/update_auth`** (`{ bearer_token, endpoint?, profile_generation? }`) without restarting a pooled MCP process;
 - Streams dirty-frame-deduplicated `<= 480×300 / <= 2 fps` PiP thumbnails via **`notifications/skydive/activity_frame`** and live visual action updates via **`notifications/skydive/overlay_command`**;
 - Auto-spawns the sibling **`skydive-desktop --overlay-daemon`** (UDP `127.0.0.1:19425`, opt-out via `SKYDIVE_NO_OVERLAY=1`, auto-hides after 15 s idle) to render live click-through virtual cursor and annotations on the user's desktop.
@@ -151,10 +189,10 @@ A core design goal of `open-skydive` is enabling **any** Desktop Agent app to ga
      }
      ```
    - **Behavior**: Runs the high-speed `30 fps capture -> settlement -> gpt-6.1-terra streaming DSL` loop internally without flooding the outer host agent's context window with dozens of full-screen images.
-   - **Output**: Structured JSON `{ status: "completed" | "needs_confirmation" | "paused_by_user" | "failed", summary, steps_executed, duration_ms, verification }` + 1 bounded final verification image (`image/webp`).
+   - **Output**: The original call returns the final `task_id`, `status`, `summary`, `steps_executed`, `duration_ms` and optional `verification_webp_base64`. A second concurrent goal is rejected as busy; it never shares the receiver.
 2. **`computer_steer`**
    - **Input**: `{ "task_id": "...", "instruction": "Keep the bar chart, but place the legend at the bottom instead." }`
-   - **Behavior**: Submits a steering update. Unlike a concurrent SkyLink control sender, the current live MCP path still shares the task's transport lock. Concurrent host delivery and latency measurement are tracked in [P0.2](implementation-roadmap.md#realtime-control-plan).
+   - **Behavior**: While the original call is pending, send a separate JSON-RPC request on stdio or a second HTTP POST. The response `{ "status": "accepted", "task_id": "..." }` means the control was queued, not that the new action succeeded. The original task retains its mode and event receiver. Empty instructions, stale task IDs and unavailable queues produce tool errors.
 3. **`computer_annotate` & `computer_clear_annotations`**
    - **Input**: `{ "drawings": [{ "type": "circle", "x": 842, "y": 118, "radius": 28 }, { "type": "platter", "x": 780, "y": 165, "text": "Click Layer Mask here" }] }`
    - **Behavior**: Lets any external LLM highlight UI elements and teach users directly on their live screen without taking mouse control (`mode = "guide"`).

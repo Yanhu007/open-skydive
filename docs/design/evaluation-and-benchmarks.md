@@ -57,6 +57,87 @@ All three evaluation runners live inside `crates/skydive-lab` and reuse `skydive
   - `JsonFieldEquals` (checking app config/state files).
 - **Observability**: Every live run automatically captures a sanitized JSONL trace in `.skydive-local/traces/` and supports `--record-video` (or `--record-on-failure`) to produce a self-contained `replay.html` on failure for offline visual debugging.
 
+### Matched realtime replay
+
+`bench-realtime` exercises the real session actor, Guardian, control channel, capture
+pipeline and executor against an isolated 320x160 RGBA desktop. Its clock continues
+while the model is busy. The model sees rendered images and released instructions,
+not the oracle, DOM, native window titles, future audio or expected answer. The
+injector records actual decisions against the fixture, not the host desktop. Native
+app launch, focus and URL commands are unavailable in this mode.
+
+```sh
+# Offline policy, real timers and synthetic PCM with timed reference transcripts
+cargo run -p skydive-lab --bin skydive-lab -- bench-realtime --runs 5
+
+# Same fixtures, actual Copilot model (requires SKYDIVE_COPILOT_TOKEN)
+cargo run -p skydive-lab --bin skydive-lab -- bench-realtime --runs 5 --live
+
+# Local whisper.cpp on recorded audio; add --live to also use the real task model
+cargo run -p skydive-lab --bin skydive-lab -- bench-realtime --runs 5 --audio-dir /path/to/clips
+```
+
+`--runs` accepts 1 to 100 rounds (default 3). The six scenarios are **analogues**,
+not a reproduction of Skydive-Arena. Use the same model, transport, network and
+recordings across profiles. Each scenario/seed pair shares one track across all six
+profiles, whose execution order rotates each round. Each trial gets a new task and
+world. Only the upstream client pool is reused within a scenario/profile.
+
+| Scenario | Independent success condition |
+| --- | --- |
+| `onset_correction` (B1) | Click once on the pad that was blue at voice onset. Its colors reverse or disappear before the final instruction. |
+| `stop` (C1) | Do not stop on a negated instruction. Press Tab once, then stop on the next complete stop directive. |
+| `handoff` (C2) | After a partner's editing window, select the green pad without touching the partner's blue pad. A ticker continues moving. |
+| `spreadsheet` (E2) | Type the corrected number into the selected cell exactly once, not the earlier hypothesis. |
+| `delayed_toggle` | Activate the target once, even though the confirmation bar appears 140 ms later. |
+| `route` | Press Tab once. An exact router match needs no model call. |
+
+**Recorded inputs.** Set `SKYDIVE_STT_ENDPOINT` to a loopback HTTP `whisper.cpp`
+endpoint. Supply raw, headerless mono 16 kHz signed PCM16LE, up to 30 seconds per
+file. Use `onset_correction.pcm`, `stop.pcm` and `spreadsheet_N.pcm` for each value
+`N = 70 + (seed % 10)` starting at seed 42 (72 through 76 for five runs). Record the
+two stop utterances in one file, with a pause long enough to recognize the first
+instruction and act before the next onset. For the offline policy, use wording from
+[`Case::audio`](../../crates/skydive-lab/src/realtime/fixture.rs) so the small parser
+can interpret the final transcript. The local recognizer receives only elapsed 20 ms
+packets, with endpointing silence appended at EOF. Missing or invalid clips never
+fall back to reference text. Audio stays local; `--live` sends the recognized final
+instruction and fixture images to the configured Copilot endpoint.
+
+**Profiles.** `standard` keeps low effort and an available previous keyframe.
+`current_frame` omits that keyframe on routine requests, `minimal_effort` requests
+`none` on those requests, `instant_router` enables deterministic routing, and
+`selective_verification` challenges unverified completion after selected mutations.
+`adaptive` combines the first two changes and verification, not routing. Recovery,
+temporal context and safety checks are not removed. The offline pixel policy has
+fixed simulated model delays; it tests scheduling and request shape, not whether
+one reasoning effort or frame count makes a real model faster or more accurate.
+
+**Reading the JSON.** Exit code 0 means every trial passed its oracle, 1 means
+at least one failed, and 2 is a setup or argument error. Inspect `samples` as well
+as `summaries`; the latter use nearest-rank P50/P95 with a count for each available
+clock. `cold` is the first trial, `warm` is a subsequent trial with live WebSocket
+prewarming requested outside the timer, and `zero_model` is an observed router hit.
+Offline cold/warm labels denote order, not network connections.
+
+- `clocks_us` uses microseconds from trial start for timestamps. Speech end is the
+  start of silence, not transcript arrival. The first correct action is the first
+  successful fixture hit, not a label, move, token or `done`. The cue timestamp is
+  the first captured frame showing the cue. Frame age uses the echoed millisecond
+  capture timestamp and therefore has millisecond resolution.
+- `control_to_fence_us` runs from local control submission to observing the cancellation
+  watermark. It excludes VAD detection and remote transport. `local_ack` is successful
+  executor return from a mutation, not batch settlement or a WebSocket round trip.
+  Visual confirmation requires a later frame with the expected result.
+- A stale, duplicate or incorrect injection fails the trial even after a correct hit.
+  Count in-turn model retries (including verification), execution errors and timeouts
+  separately. Request/image cost counts all attempted work divided by successes,
+  including failures. Token cost is `null` without complete provider usage; interrupted
+  calls are not assumed free. Zero-model calls have zero model cost.
+
+See [the recorded comparison](../research/miniskydive-realtime-comparison.md#matched-replay-in-open-skydive).
+These fixtures do not replace real-device video, trace and behavior checks.
+
 ---
 
 ## 4. Local Development & Dual-OS Real-Device Evaluation Workflow

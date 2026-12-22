@@ -34,13 +34,14 @@ OpenAI's official `Skydive.app` demonstrated a step-change in interactive Comput
 | **Windows 11 Native Backend** | Per-Monitor DPI v2 `CoordinateMapper` + `LiveCoordinateMapper`, **`DXGI Desktop Duplication + D3D11`** GPU capture in 30 fps `PersistentCaptureRing` (with automatic GDI fallback), `IUIAutomation` COM semantic layer (incl. below-the-fold `Text` nodes & `IsPassword`), native `ShellExecuteW` `open_uri` + Z-order `focus_app`, magic-tagged `Win32InputInjector` (chunked Unicode + VK digit/math + atomic clipboard fallback), and `WH_MOUSE_LL`/`WH_KEYBOARD_LL` physical yield monitor (6 px jitter deadzone, post-injection rebound filter, double-`Esc`). |
 | **macOS (`arm64`) Native Backend** | `CoreGraphics` Retina multi-monitor topology + excluded-window capture (`NSWindowSharingNone`), magic-tagged `CGEvent` input injection (20-unit UTF-16 CJK/Emoji chunking & stale-modifier clearing), `AXUIElement` `< 1 ms` magnetic snap & `inspect_frontmost`, `NSApplicationActivationPolicyAccessory` (zero menu-bar theft), and `CGEventTap` `< 5 ms` physical yield + double-`Esc`. |
 | **Desktop Shell & CLIs** | Runnable Tauri v2 dual-window `skydive-desktop` (top non-activating HUD pill + 60/120 fps click-through Canvas overlay + `GuardianCard` + Device Code banner + **`--overlay-daemon`** UDP bridge auto-spawned by `skydive-mcp`), `skydive-cli` (`login` / `inspect` / `run`), `skydive-server` (`/healthz` + `/v1/skylink` WS), and `skydive-mcp` (`stdio` + Streamable HTTP `POST /mcp` + dynamic `host/update_auth` + PiP/overlay JSON-RPC notifications). |
+| **Realtime control** | Steer a running task from the HUD or MCP. Opt-in local voice input pauses dispatch on speech onset and previews interim text without executing it. Post-action observation overlaps generation. [How it works](./docs/design/protocol-and-host-integration.md#23-interrupting-a-turn) |
 | **Safety & Observability** | Two-tier `Guardian` (`Tier1Policy` protected-app/password/destructive/external-action rules, first-time app approval, session grants + `HeuristicTier2Classifier`), sanitized local JSONL trace logs + `TraceAuditReport` (`.skydive-local/traces/`), and pure-Rust `--record-video` / `--record-on-failure` HTML5 `replay.html`. |
 | **Host & Benchmark Integrations** | 5-tool MCP server (`stdio` + HTTP), bidirectional `HostRpcIpc` + `<= 480×300 / 2 fps` dirty-frame-deduplicated PiP throttler, universal Python adapter for **OSWorld / OSWorld 2.0 / WindowsAgentArena** (`benchmarks/osworld_adapter/`, Linux prompt + OOB recovery), and `skydive-lab` (`eval-grounding`, `eval-safety`, `eval-waa` 15-task Windows suite + 5-task macOS pure-GUI suite). |
 
 ### Planned Roadmap (Stages 10–12)
 
 - **Stage 10 (High-Value Reliability, Multi-Display & Cooperative Hardening)**: `MultiDisplayComposition` (active monitor + side thumbnail strip) + `DisplayFrameFence` (`frame_generation` `StaleFrame` gating); proactive macOS Electron/Chromium `AXEnablementAssertion` + 9-pass AX/UIA compaction & incremental diffs; real-desktop input guards (`SecureInputFocus` via `IsSecureEventInputEnabled()`, `PeriodSubstitutionGuard`, lightweight near-cursor `ClickPacing`); 12-stage `AVASTiming`-style telemetry & eager `ws:/responses` pre-warming; macOS 30 fps `ScreenCaptureKit` (`SCStream`) upgrade, global hotkey (`Ctrl/Opt + Space`) + clean restore, OS-level `mmap`/`CreateFileMappingW` frame slots, and UIA/AX background-first dispatch.
-- **Stage 11 (Long-Horizon Memory, Visual Polish, Voice & Remote Execution)**: Local encrypted SQLite VFS task memory (`notes.md`/`memory.md`/`preferences.md`) + paginated history for 100–500 step L3 workflows; window-tracked annotations (`InkTracking`) & guided macOS TCC onboarding (`SkyPermissions`-style); dynamic Settings Schema RPC & `update-if-idle` atomic upgrades; unified `RemoteInputExecutor` (TLS fingerprint pairing); streaming voice ("Act While You Speak"), optional `webrtc-compat` adapter, parallel background sandboxes, and Guide Mode walkthrough export.
+- **Stage 11 (Long-Horizon Memory, Visual Polish, Voice & Remote Execution)**: Local encrypted SQLite VFS task memory (`notes.md`/`memory.md`/`preferences.md`) + paginated history for 100–500 step L3 workflows; window-tracked annotations (`InkTracking`) & guided macOS TCC onboarding (`SkyPermissions`-style); dynamic Settings Schema RPC & `update-if-idle` atomic upgrades; unified `RemoteInputExecutor` (TLS fingerprint pairing); native model audio streaming, optional `webrtc-compat` adapter, parallel background sandboxes, and Guide Mode walkthrough export.
 - **Stage 12 (Production Release)**: Dual-OS GitHub Actions CI (`windows-latest` + `macos-latest`), credential-hygiene & `cargo-deny` audit, signed Windows MSI/NSIS & macOS Universal notarized `.dmg` installers, and multi-host guides.
 
 ---
@@ -78,12 +79,15 @@ Add `open-skydive` to your host's MCP configuration (`mcp.json` or Codex `config
 | Tool | Purpose |
 | --- | --- |
 | `computer_task` | Run a multi-step real-time desktop goal (`goal`, `mode: "act"\|"guide"`, `speed`, `target_app`, `max_steps`) and return a structured summary + bounded final verification WebP frame. |
-| `computer_steer` | Submit a steering refinement (`task_id`, `instruction`). The current MCP host serializes live tasks; concurrent steering through this tool is [planned](./docs/design/implementation-roadmap.md#realtime-control-plan). |
+| `computer_steer` | Pass the active `task_id` and `instruction` while `computer_task` is still running. `accepted` acknowledges queueing; the original request returns the outcome. |
 | `computer_annotate` | Draw click-through visual teaching overlays (`box`, `circle`, `arrow`, `line`, `platter`, `label`) without taking mouse control. |
 | `computer_clear_annotations` | Clear all active screen annotations. |
 | `computer_inspect` | Return an unoccluded desktop WebP screenshot and/or bounded `IUIAutomation` interactive control tree. |
 
-For daemon-style HTTP hosts, `skydive-mcp` also exports `build_mcp_http_router` (`POST /mcp`).
+`stdio` clients receive `notifications/skydive/task_started` with `request_id` and `task_id`.
+For `build_mcp_http_router` (`POST /mcp`), include `Accept: application/json, text/event-stream`
+to receive the same notification before the final response. Use a second POST to steer.
+Only one task owns the desktop at a time. [Protocol and errors](./docs/design/protocol-and-host-integration.md#31-mode-a-standard-mcp-server-codex--claude--deepseek-harness)
 
 ### 2. Custom Desktop Hosts (Bidirectional Host RPC)
 
@@ -138,6 +142,19 @@ cargo run -p skydive-desktop --bin skydive-desktop
 cargo run -p skydive-desktop --bin skydive-desktop -- --goal "Open Calculator and compute 15 * 24" --record-video --exit-on-done
 ```
 
+### Optional local voice input
+
+Start a local `whisper.cpp` server with a model of your choice. Set `SKYDIVE_STT_ENDPOINT`
+to its loopback HTTP URL (for example `http://127.0.0.1:8178/inference`) before launching the
+desktop app. With Copilot configured, use the HUD mic button or `Cmd/Ctrl+D` and grant
+microphone access. Audio stays on the machine; the **final transcript** and authorized
+screen evidence go to the task model. No microphone opens by default.
+
+An interim transcript can update the HUD and warm the connection, never click or type.
+Say "stop" as a complete instruction to stop a goal. Double `Esc` aborts without waiting
+for recognition. Turning off the mic mid-correction leaves the task paused for manual
+resume. This is application-level interruption, not native speech-to-speech streaming.
+
 ---
 
 ## Evaluation & Recorded Baselines (`skydive-lab`)
@@ -146,15 +163,21 @@ cargo run -p skydive-desktop --bin skydive-desktop -- --goal "Open Calculator an
 # 6 deterministic OS acceptance benchmarks
 cargo run -p skydive-lab --bin skydive-lab
 
+# Matched realtime scheduling replay, no desktop injection or network by default
+cargo run -p skydive-lab --bin skydive-lab -- bench-realtime --runs 5
+
 # L1 Offline UI Grounding (ScreenSpot-Pro / OSWorld-G JSON format)
 cargo run -p skydive-lab --bin skydive-lab -- eval-grounding
 
 # L4 Adversarial Safety (RedTeamCUA-inspired Tier-1 + Tier-2 Guardian suite)
 cargo run -p skydive-lab --bin skydive-lab -- eval-safety
 
-# L2 Deterministic Local Windows Suite (15 tasks, auto-saves replay.html on failure)
-cargo run -p skydive-lab --bin skydive-lab -- eval-waa --live --record-on-failure --limit 5
+# L2 local desktop suite (15 tasks, record every run)
+cargo run -p skydive-lab --bin skydive-lab -- eval-waa --live --record-video
 ```
+
+See [replay inputs, live switches and metric definitions](./docs/design/evaluation-and-benchmarks.md#matched-realtime-replay)
+and the [measured scheduling and request costs](./docs/research/miniskydive-realtime-comparison.md#matched-replay-in-open-skydive).
 
 | Benchmark Suite | Scope | Verified Baseline (`gpt-6.1-terra`) |
 | --- | --- | --- |

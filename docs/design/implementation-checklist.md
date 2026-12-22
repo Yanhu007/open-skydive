@@ -151,7 +151,7 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
   - [x] Automatic `LastPresentTime`/black-frame/`DXGI_ERROR_ACCESS_LOST` fallback to `Win32DesktopCapture` (GDI).
 - [x] **9.5.3 Native Fast-Path DSL Primitives & Low-Latency Observation Pipeline** (`crates/skydive-proto/src/dsl.rs`, `skydive-platform/src/executor.rs`, `capture.rs`, `skydive-server/src/session.rs`)
   - [x] Expanded DSL from 21 to **25 commands** adding `open_app`, `focus_app` (Z-order promotion), `open_uri` (native `ShellExecuteW` without keystroke leakage + auto-attached UIA snapshot), and `verify_uia` (fast `< 5 ms` single-turn verification macro).
-  - [x] Implemented zero-WebP RGBA settlement diff (`diff_rgba_frame`), `1280px` default frame width, single-image normal turns (`prev_keyframe` attached on escalated/`nack` turns), Turn 0 `[Desktop state]` visible-window injection, and below-the-fold UIA `Text` node collection.
+  - [x] Implemented zero-WebP RGBA settlement diff (`diff_rgba_frame`), `1280px` default frame width, optional single-image routine turns, Turn 0 `[Desktop state]` visible-window injection, and below-the-fold UIA `Text` node collection.
   - [x] Hardened loop reliability: `goal_completed` deadlock fix on `nack`/command errors, stale server-event drain before new goals, empty-turn retry with effort escalation, same-turn `inspect` deduplication, auto-centering cursor before `scroll`, and post-injection cursor rebound filtering in `WH_MOUSE_LL`.
 - [x] **9.5.4 Live Overlay Daemon UDP Bridge & MCP Host Streaming** (`apps/skydive-desktop/src-tauri/src/main.rs`, `crates/skydive-mcp/src/main.rs`, `sidecar_backend.rs`)
   - [x] Added `skydive-desktop --overlay-daemon` UDP bridge (`127.0.0.1:19425`, auto-spawned by `skydive-mcp`, opt-out via `SKYDIVE_NO_OVERLAY=1`, auto-hides after 15 s idle).
@@ -213,12 +213,14 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
 - [ ] **11.6 Streaming Voice Input ("Act While You Speak") & Realtime Full-Duplex Extensions**
   - [x] Add optional `partial: bool` to `ClientEvent::InputTextAppend`, `ClientEvent::VoiceBargeIn`, and `StageTimings.speech_end_to_first_action_ms` (`crates/skydive-proto/src/events.rs`, `crates/skydive-server/src/session.rs`).
   - [x] Provide local `whisper.cpp` loopback STT, ONNX model discovery and `NoiseEscapingVad` primitives (`crates/skydive-platform/src/voice.rs`).
-  - [x] Bind `Cmd/Ctrl + D` instant voice/text toggle (`GlobalHotkeySpec::voice_toggle()` + HUD mic toggle), `0x05 AudioOpusFrame`, and 48 kHz clean-room synthesized UI sound cues (`crates/skydive-platform/src/hotkey.rs`, `voice.rs`, `apps/skydive-desktop`).
+  - [x] Bind `Cmd/Ctrl + D` when local STT is configured and provide the HUD mic toggle. The `0x05 AudioOpusFrame` codec is reserved; `supports_voice` does not advertise raw audio ingestion.
   - [x] Add `FullDuplexController` timing and crop helpers, feature-gated `webrtc-compat` packet mapping, `BackgroundSandboxPool` and `WalkthroughExporter` (`crates/skydive-server/src/duplex.rs`).
   - [x] **P0.1** Preempt in-flight turns, fence retired batches in the executor, invalidate outstanding approvals and discard interrupted Copilot connections. See [SkyLink cancellation semantics](protocol-and-host-integration.md#23-interrupting-a-turn).
-  - [ ] **P0.2** Connect HUD and concurrent MCP control producers to the live task owner.
-  - [ ] **P1.1 / P1.2** Connect the microphone and speech pipeline, reconcile revisions and add change-driven, timestamped observations.
-  - [ ] **P2** Run matched interaction replays and gate model tuning on latency, safety and task outcomes. See [dependencies and acceptance criteria](implementation-roadmap.md#realtime-control-plan).
+  - [x] **P0.2** Connect HUD controls and Guardian decisions to the actual executor. Announce active MCP task IDs over stdio and HTTP SSE; reject overlapping tasks and stale controls.
+  - [x] **P1.1** Connect opt-in native microphone capture, periodic VAD hypotheses and bounded loopback STT. Retire the current batch at onset; accept only a current final transcript.
+  - [x] **P1.2** Overlap post-input observation with generation, pair scoped motion/onset previews with the current frame, recheck changed targets and suppress unconfirmed repeated activations.
+  - [x] **P2** Implement six matched profiles, timed reference and recorded PCM tracks, and separate cold, warm and zero-model results. [Offline measurements](../research/miniskydive-realtime-comparison.md#matched-replay-in-open-skydive) do not justify changing the production defaults.
+  - [ ] **Release evidence**: Repeat with a live model and actual local speech recognition, then verify microphone, capture exclusion, focus, human takeover and recorded GUI tasks on macOS and Windows. See [acceptance criteria](implementation-roadmap.md#realtime-control-plan).
 
 ### Stage 12 — CI/CD, Security Audit, Signed Installers & Ecosystem Distribution
 - [ ] **12.1 Cross-Platform GitHub Actions CI**

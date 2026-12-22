@@ -113,14 +113,17 @@ Directly absorbs high-leverage architectural insights from comparative Skydive a
   - Zero-SDK `vendor:model` HTTP/SSE adapters (`copilot:` default, `openai:`, `openrouter:`, `anthropic:`, `gemini:`, `ollama:`, `lmstudio:`, `vllm:`, `openai-compatible:`, plus China-market presets `qwen:`, `zhipu:`, `kimi:`, `minimax:`, `deepseek:` with automatic WebP -> JPEG negotiation, `supports_vision` capability checks, and non-thinking fast-loop defaults);
   - Busy-screen animated-region throttling, Target-First virtual cursor preview during safety checks, `skydive-cli doctor [--ping]` + `readiness.json`, Per-App Notes, visual `Dry-run` mode, macOS stable local signing script, and `skydive-lab bench-speed` 6-clock offline regression suite.
 - **Stage 11.6 — Streaming Voice Input ("Act While You Speak") & Realtime Full-Duplex Extensions**:
-  - Local privacy-first STT (`whisper.cpp` loopback-only with redirect/proxy rejection + ONNX Runtime Parakeet/Canary/Whisper), noise-escaping VAD with mid-utterance trigger (`partial: bool`), `Cmd/Ctrl + D` toggle, `0x05 AudioOpusFrame`, optional realtime multimodal full-duplex lane (variable FPS + dirty-region crops + barge-in + `speech_end -> first_action` negative-latency metric), feature-gated `webrtc-compat`, parallel background sandboxes, and Guide Mode walkthrough export.
+  - Desktop speech uses opt-in native microphone capture, VAD, loopback `whisper.cpp`, interim previews and final-only commitment. ONNX model discovery, the `0x05 AudioOpusFrame` codec and feature-gated `webrtc-compat` mapping are not connected streaming audio providers.
 - **Production Release (Stage 12)**: Cross-platform GitHub Actions CI (`windows-latest` + `macos-latest`), credential-hygiene & `cargo-deny` audit, signed Windows MSI/NSIS + macOS Universal notarized `.dmg` installers, and multi-host integration guides.
 
 ### Realtime control plan
 
 The [MiniSkydive investigation](../research/miniskydive-realtime-comparison.md) separates
-streaming output from interruptible execution. Deliver in this order. A wire type or
-an isolated component is not evidence of a working desktop feature.
+streaming output from interruptible execution. The five implementation milestones below
+are wired through the application and [matched replay](evaluation-and-benchmarks.md#matched-realtime-replay).
+The [offline evidence](../research/miniskydive-realtime-comparison.md#matched-replay-in-open-skydive)
+covers scheduling and request composition, not live speech recognition, model quality
+or native device acceptance. The adaptive policy remains opt-in.
 
 | Priority | Scope and prerequisite | Acceptance gate |
 | --- | --- | --- |
