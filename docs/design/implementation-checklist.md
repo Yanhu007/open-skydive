@@ -210,11 +210,15 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
   - [x] Add busy-screen animated-region throttling in `SettlementDetector` (`novel_dirty_tiles`, `should_suppress_busy_upload` suppressing redundant frames inside persistent animated regions with unchanged AX/UIA tree) and Target-First virtual cursor preview (`crates/skydive-platform/src/settlement.rs`, `executor.rs`).
   - [x] Add `skydive-cli doctor [--write-readiness <path>]`, secret-free `ReadinessReport` (`readiness.json`), Per-App Notes (`AppNotesStore`, `skydive-cli notes`), first-class visual `ExecutionMode::DryRun` preview mode, and macOS local self-signed identity script (`scripts/macos-local-identity.sh`) preserving TCC grants across rebuilds (`crates/skydive-platform/src/app_notes.rs`, `crates/skydive-mcp/src/bin/skydive-cli.rs`, `crates/skydive-proto/src/types.rs`).
   - [x] Add `skydive-lab bench-speed` offline 6-clock deterministic latency regression suite (`endpoint`, `feedback`, `pointer`, `action`, `answer`, `done` + `frames_to_model` under quiet & busy-screen fixtures) (`crates/skydive-lab/src/bench_speed.rs`, `main.rs`).
-- [x] **11.6 Streaming Voice Input ("Act While You Speak") & Realtime Full-Duplex Extensions**
+- [ ] **11.6 Streaming Voice Input ("Act While You Speak") & Realtime Full-Duplex Extensions**
   - [x] Add optional `partial: bool` to `ClientEvent::InputTextAppend`, `ClientEvent::VoiceBargeIn`, and `StageTimings.speech_end_to_first_action_ms` (`crates/skydive-proto/src/events.rs`, `crates/skydive-server/src/session.rs`).
-  - [x] Integrate local privacy-first STT (`whisper.cpp` raw-TCP loopback-only blocking redirects/proxies + ONNX Runtime Parakeet/Canary/Whisper local model discovery) and `NoiseEscapingVad` feeding incremental clauses & barge-in into `SessionActor` (`crates/skydive-platform/src/voice.rs`).
+  - [x] Provide local `whisper.cpp` loopback STT, ONNX model discovery and `NoiseEscapingVad` primitives (`crates/skydive-platform/src/voice.rs`).
   - [x] Bind `Cmd/Ctrl + D` instant voice/text toggle (`GlobalHotkeySpec::voice_toggle()` + HUD mic toggle), `0x05 AudioOpusFrame`, and 48 kHz clean-room synthesized UI sound cues (`crates/skydive-platform/src/hotkey.rs`, `voice.rs`, `apps/skydive-desktop`).
-  - [x] Add optional realtime multimodal full-duplex lane (`FullDuplexController` with variable FPS + dirty-region crops + barge-in interruption + `speech_end -> first_action` negative-latency metric), feature-gated `webrtc-compat` (`crates/skydive-transport/src/webrtc_compat.rs`), parallel `BackgroundSandboxPool`, and Guide Mode `WalkthroughExporter` (`crates/skydive-server/src/duplex.rs`).
+  - [x] Add `FullDuplexController` timing and crop helpers, feature-gated `webrtc-compat` packet mapping, `BackgroundSandboxPool` and `WalkthroughExporter` (`crates/skydive-server/src/duplex.rs`).
+  - [x] **P0.1** Preempt in-flight turns, fence retired batches in the executor, invalidate outstanding approvals and discard interrupted Copilot connections. See [SkyLink cancellation semantics](protocol-and-host-integration.md#23-interrupting-a-turn).
+  - [ ] **P0.2** Connect HUD and concurrent MCP control producers to the live task owner.
+  - [ ] **P1.1 / P1.2** Connect the microphone and speech pipeline, reconcile revisions and add change-driven, timestamped observations.
+  - [ ] **P2** Run matched interaction replays and gate model tuning on latency, safety and task outcomes. See [dependencies and acceptance criteria](implementation-roadmap.md#realtime-control-plan).
 
 ### Stage 12 — CI/CD, Security Audit, Signed Installers & Ecosystem Distribution
 - [ ] **12.1 Cross-Platform GitHub Actions CI**

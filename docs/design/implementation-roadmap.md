@@ -25,6 +25,7 @@ open-skydive/
 └── docs/
     ├── research/
     │   ├── openai-skydive-investigation.md
+    │   ├── miniskydive-realtime-comparison.md
     │   └── fast-loop-model-benchmark.md
     └── design/
         ├── architecture.md
@@ -80,7 +81,7 @@ Once Milestone 1 (`skydive-proto` + workspace scaffold) lands, four major tracks
 All nine Phase 1 tracks plus PR #10 latency & realtime upgrades (`439b095`) are implemented and verified across Windows 11, macOS (`arm64`), and Ubuntu KVM (`OSWorld-Verified`):
 
 1. **`skydive-proto` & `skydive-transport`**: 25-command streaming DSL (including `open_app`, `focus_app`, `open_uri`, `verify_uia`), 8-byte `SkyLink v1` binary mux, newest-frame replacement slot, Sidecar channels, and remote WS client.
-2. **`skydive-copilot` & `skydive-server`**: Device Code + Host RPC auth, persistent **`ws:/responses`** transport with transparent HTTP/2 POST SSE fallback, append-only KV-cache (`prompt_cache_key`, `K=24` compaction), single-image normal turns + `prev_keyframe`/`2×` crop on `nack`, Turn 0 desktop state injection, `SessionActor` `steer` preemption, and empty-turn / `inspect`-loop / same-turn-`done` guards.
+2. **`skydive-copilot` & `skydive-server`**: Device Code + Host RPC auth, persistent **`ws:/responses`** transport with transparent HTTP/2 POST SSE fallback, append-only KV-cache (`prompt_cache_key`, `K=48` compaction), current frame with optional previous keyframe and `2×` crop, Turn 0 desktop state injection, `SessionActor` `steer` preemption, and empty-turn / `inspect`-loop / same-turn-`done` guards.
 3. **`skydive-platform` (Windows 11 + macOS Native)**:
    - Windows: `DXGI Desktop Duplication + D3D11` in 30 fps `PersistentCaptureRing` (with GDI fallback), `WDA_EXCLUDEFROMCAPTURE`, zero-WebP RGBA settlement (`diff_rgba_frame`), `IUIAutomation` COM + Win32 fallback, magic-tagged `SendInput` + atomic clipboard fallback, `WH_MOUSE_LL`/`WH_KEYBOARD_LL` `< 5 ms` yield with rebound filtering.
    - macOS: `CoreGraphics` excluded-window capture (`NSWindowSharingNone`), magic-tagged `CGEvent` with 20-unit UTF-16 CJK chunking, `AXUIElement`, `CGEventTap` `< 5 ms` yield, and `NSApplicationActivationPolicyAccessory`.
@@ -114,6 +115,29 @@ Directly absorbs high-leverage architectural insights from comparative Skydive a
 - **Stage 11.6 — Streaming Voice Input ("Act While You Speak") & Realtime Full-Duplex Extensions**:
   - Local privacy-first STT (`whisper.cpp` loopback-only with redirect/proxy rejection + ONNX Runtime Parakeet/Canary/Whisper), noise-escaping VAD with mid-utterance trigger (`partial: bool`), `Cmd/Ctrl + D` toggle, `0x05 AudioOpusFrame`, optional realtime multimodal full-duplex lane (variable FPS + dirty-region crops + barge-in + `speech_end -> first_action` negative-latency metric), feature-gated `webrtc-compat`, parallel background sandboxes, and Guide Mode walkthrough export.
 - **Production Release (Stage 12)**: Cross-platform GitHub Actions CI (`windows-latest` + `macos-latest`), credential-hygiene & `cargo-deny` audit, signed Windows MSI/NSIS + macOS Universal notarized `.dmg` installers, and multi-host integration guides.
+
+### Realtime control plan
+
+The [MiniSkydive investigation](../research/miniskydive-realtime-comparison.md) separates
+streaming output from interruptible execution. Deliver in this order. A wire type or
+an isolated component is not evidence of a working desktop feature.
+
+| Priority | Scope and prerequisite | Acceptance gate |
+| --- | --- | --- |
+| P0.1 - preempt a running turn | `SessionActor`, `ClientExecutor`, SkyLink and Copilot. Prioritize controls over model output, retire the old `batch_seq` independently of the display fence, invalidate outstanding approvals and discard unfinished upstream streams. | With the runner blocked before or between commands, acknowledge interruption **before releasing the runner**. No queued action, delayed click, terminal, result or approval from the retired batch may advance its replacement. A new turn must not read old socket bytes. |
+| P0.2 - connect real control producers | After P0.1, give the HUD and MCP one control sender per active task and one receiver owner. Route HUD controls to the actual executor, keep stdio/HTTP responsive during `computer_task`, publish the task ID early and reject stale IDs. | A concurrent HUD or `computer_steer` request reaches a blocked live task. No second collector, cross-task input or hung caller. Measure local control-to-fence P50/P95 separately from network time. |
+| P1.1 - listen and prepare | After P0.2, connect opt-in mic capture, local VAD and ASR. Use utterance and revision IDs, coalesce interim text, freeze on speech onset and reconcile with the final transcript. Advertise only connected capabilities. | Test continuous speech without pauses, corrections, false onsets, late finals and double Esc. No duplicate commits. Limit speculation to previews, prewarming and explicitly authorized reversible preparation; never permit generic clicks, text or sends on a partial. Keep Guardian in every dispatch path. |
+| P1.2 - observe changes | After P0.1, start observing after injection while generation finishes. Wake on scoped changes, keep a bounded onset/motion history in the active tail, back off on no-ops, require fresh post-action evidence and pull a frame on timeout. | A delayed toggle is not repeated. No stale action after a target moves. Verify quiet and animated screens, capture exclusion and persistent text-only history; no default desktop archive. |
+| P2 - measure and tune | Establish the matched replay below before changing model defaults. Compare one vs two frames, effort, routing and selective verification independently. Consider native streaming providers only if the remaining bottleneck requires them. | Report failures, retries, P50/P95 and cost per successful task. Do not ship a speedup bought with extra unsafe actions or lower success. |
+
+**Matched replay.** Use an advancing world clock, fixed seeds, model, resolution, network
+and audio track. Deliver only played audio and rendered pixels; do not add DOM hints.
+Cover onset and corrections (B1), selective stop (C1), shared editing (C2), spoken
+spreadsheet revisions (E2) and a local delayed toggle. Separate cold, warm and zero-model
+paths. Timestamp speech onset/end, first *correct* injection, visible cue to click,
+interrupt to fence, decision-frame age, ACK and confirmed state. Count stale injections
+after cancellation (must be zero), duplicate actions and task completion. Keep the
+[existing system and real-device gates](evaluation-and-benchmarks.md#4-local-development--dual-os-real-device-evaluation-workflow).
 
 ---
 
