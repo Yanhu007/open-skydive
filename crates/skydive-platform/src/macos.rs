@@ -347,17 +347,19 @@ pub fn chunk_utf16_for_cgevent(text: &str) -> Vec<Vec<u16>> {
     chunks
 }
 
-fn current_mouse_location() -> CGPoint {
+fn current_mouse_location() -> Result<CGPoint, PlatformError> {
     // SAFETY: `CGEventCreate(null)` returns a transient event holding the current cursor position.
     let ev = unsafe { CGEventCreate(null_mut()) };
     if ev.is_null() {
-        return CGPoint::default();
+        return Err(PlatformError::InputInjection(
+            "Could not read the cursor position".into(),
+        ));
     }
     // SAFETY: `ev` is non-null and released immediately after reading its location.
     unsafe {
         let p = CGEventGetLocation(ev);
         CFRelease(ev.cast_const());
-        p
+        Ok(p)
     }
 }
 
@@ -408,6 +410,12 @@ impl InputInjector for MacOsInputInjector {
         self.tag
     }
 
+    #[allow(clippy::cast_possible_truncation)]
+    fn cursor_position(&self) -> Result<Option<(f32, f32)>, PlatformError> {
+        let cursor = current_mouse_location()?;
+        Ok(Some((cursor.x as f32, cursor.y as f32)))
+    }
+
     fn move_cursor(&self, x: f32, y: f32) -> Result<(), PlatformError> {
         let src = create_event_source();
         let pt = CGPoint {
@@ -428,7 +436,7 @@ impl InputInjector for MacOsInputInjector {
                 x: f64::from(x),
                 y: f64::from(y),
             },
-            None => current_mouse_location(),
+            None => current_mouse_location()?,
         };
         let (down_type, up_type, cg_btn, clicks) = match button {
             MouseButton::Left => (
@@ -904,6 +912,10 @@ impl InputInjector for MacOsPlatform {
 
     fn move_cursor(&self, x: f32, y: f32) -> Result<(), PlatformError> {
         self.injector.move_cursor(x, y)
+    }
+
+    fn cursor_position(&self) -> Result<Option<(f32, f32)>, PlatformError> {
+        self.injector.cursor_position()
     }
 
     fn click(&self, button: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError> {

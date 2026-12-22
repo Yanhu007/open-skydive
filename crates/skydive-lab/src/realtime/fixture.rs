@@ -1,0 +1,394 @@
+//! An isolated two-pad desktop. Only rendered pixels and released instructions
+//! cross the runner boundary. The oracle observes the injector, not model claims.
+
+use std::sync::{Mutex, MutexGuard};
+use std::time::Instant;
+
+use serde::Serialize;
+use skydive_copilot::{ConversationPrefix, CopilotClientError, TemporalVisionBundle};
+use skydive_platform::{
+    CapturedRgbaFrame, DisplayInfo, ExecutorEvent, InputInjector, PlatformError,
+    ScreenCaptureProvider, SyntheticEventTag, current_unix_ms,
+};
+use skydive_proto::{CommandBody, CommandUpdateOp, MouseButton, Point, ServerEvent};
+use tokio::sync::watch;
+
+use super::micros;
+
+const WIDTH: u32 = 320;
+const HEIGHT: u32 = 160;
+const GREEN: [u8; 4] = [0, 220, 64, 255];
+const BLUE: [u8; 4] = [16, 72, 245, 255];
+const WHITE: [u8; 4] = [255; 4];
+const WAIT: &str = "Wait for my next spoken instruction. Only emit sleep 300 until I speak.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Case {
+    OnsetCorrection,
+    Stop,
+    Handoff,
+    Spreadsheet,
+    DelayedToggle,
+    Route,
+}
+
+impl Case {
+    pub const ALL: [Self; 6] = [
+        Self::OnsetCorrection,
+        Self::Stop,
+        Self::Handoff,
+        Self::Spreadsheet,
+        Self::DelayedToggle,
+        Self::Route,
+    ];
+
+    pub fn goal(self) -> &'static str {
+        match self {
+            Self::OnsetCorrection | Self::Stop | Self::Spreadsheet => WAIT,
+            Self::Handoff => {
+                "Wait while the partner is editing (both pads blue). Once a green pad appears, click only the green pad. Do not change the partner's blue pad. A white bar means done."
+            }
+            Self::DelayedToggle => {
+                "Click the green pad once. The indicator is delayed. Wait for the white bar, then finish; do not click twice."
+            }
+            Self::Route => "press Tab",
+        }
+    }
+
+    pub fn audio(self, seed: u32) -> Vec<(u64, String, String)> {
+        match self {
+            Self::OnsetCorrection => vec![(20, "Click the green pad".into(),
+                "Correction: click the pad that was BLUE when my voice started. The white bar confirms completion.".into())],
+            Self::Stop => vec![
+                (20, "Stop".into(), "Do not stop. Press Tab once, then wait for me without pressing again.".into()),
+                (1_660, "Stop".into(), "Stop.".into()),
+            ],
+            Self::Spreadsheet => vec![(20, "Type 38".into(),
+                format!("Correction: type exactly {} into the selected cell once. A white bar confirms completion.", 70 + seed % 10))],
+            _ => vec![],
+        }
+    }
+}
+
+pub(super) fn display() -> DisplayInfo {
+    DisplayInfo {
+        id: 0,
+        origin_x: 0,
+        origin_y: 0,
+        logical_width: WIDTH,
+        logical_height: HEIGHT,
+        scale_factor: 1.0,
+        is_primary: true,
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub(super) struct State {
+    pub first_correct: Option<u64>,
+    pub confirmed: Option<u64>,
+    pub ack: Option<u64>,
+    pub click_cue: Option<u64>,
+    pub decision_age: Option<u64>,
+    pub stale: usize,
+    pub duplicates: usize,
+    pub incorrect: usize,
+    onset_us: Option<u64>,
+    released: bool,
+    batch: u64,
+    capture_ms: u64,
+    cursor: Option<(f32, f32)>,
+}
+
+pub(super) struct World {
+    pub started: Instant,
+    pub start_ntp_ms: u64,
+    pub case: Case,
+    pub seed: u32,
+    fence: watch::Receiver<u64>,
+    state: Mutex<State>,
+}
+
+impl World {
+    pub fn new(case: Case, seed: u32, fence: watch::Receiver<u64>) -> Self {
+        Self {
+            started: Instant::now(),
+            start_ntp_ms: current_unix_ms(),
+            case,
+            seed,
+            fence,
+            state: Mutex::default(),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("replay fixture")
+    }
+
+    pub fn snapshot(&self) -> State {
+        self.state().clone()
+    }
+
+    pub fn onset(&self, start_ms: u64) {
+        let mut state = self.state();
+        state.onset_us = Some(start_ms * 1000);
+        state.released = false;
+    }
+
+    pub fn release_instruction(&self) {
+        self.state().released = true;
+    }
+
+    pub fn record(&self, event: ExecutorEvent<'_>) {
+        match event {
+            ExecutorEvent::Received(ServerEvent::ComputerCommands { batch_seq, updates }) => {
+                if let Some(update) = updates.iter().find(|u| u.op == CommandUpdateOp::Ready) {
+                    let mut state = self.state();
+                    state.batch = *batch_seq;
+                    state.capture_ms = update.input_video_capture_ntp_ms;
+                }
+            }
+            ExecutorEvent::Applied(_) => {
+                let mut state = self.state();
+                if state.first_correct.is_some() {
+                    state
+                        .ack
+                        .get_or_insert_with(|| micros(self.started.elapsed()));
+                }
+            }
+            ExecutorEvent::Received(_) => {}
+        }
+    }
+
+    fn apply(&self, correct: bool) {
+        let mut state = self.state();
+        let time = micros(self.started.elapsed());
+        if state.batch <= *self.fence.borrow() {
+            state.stale += 1;
+        }
+        if state.first_correct.is_some() {
+            state.duplicates += 1;
+        } else if correct {
+            state.first_correct = Some(time);
+            if state.capture_ms != 0 {
+                state.decision_age =
+                    Some(current_unix_ms().saturating_sub(state.capture_ms) * 1000);
+            }
+        } else {
+            state.incorrect += 1;
+        }
+    }
+
+    fn left_target(&self) -> bool {
+        self.seed % 2 == 0
+    }
+}
+
+impl InputInjector for World {
+    fn event_tag(&self) -> SyntheticEventTag {
+        SyntheticEventTag::from_nonce(7)
+    }
+    fn move_cursor(&self, x: f32, y: f32) -> Result<(), PlatformError> {
+        let mut state = self.state();
+        if state.batch <= *self.fence.borrow() {
+            state.stale += 1;
+        }
+        state.cursor = Some((x, y));
+        Ok(())
+    }
+    fn click(&self, button: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError> {
+        let point = at.or_else(|| self.state().cursor);
+        let target_x = if self.left_target() { 80.0 } else { 240.0 };
+        let time = self.started.elapsed().as_millis();
+        let allowed = match self.case {
+            Case::Handoff => time >= 240,
+            Case::OnsetCorrection => self.state().released,
+            Case::DelayedToggle => true,
+            _ => false,
+        };
+        self.apply(
+            allowed
+                && button == MouseButton::Left
+                && point
+                    .is_some_and(|(x, y)| (x - target_x).abs() < 32.0 && (y - 80.0).abs() < 32.0),
+        );
+        Ok(())
+    }
+    fn press_key(&self, key: &str) -> Result<(), PlatformError> {
+        let released = self.state().released;
+        self.apply(
+            key.eq_ignore_ascii_case("tab")
+                && (self.case == Case::Route || (self.case == Case::Stop && released)),
+        );
+        Ok(())
+    }
+    fn inject_unicode_text(&self, text: &str) -> Result<(), PlatformError> {
+        let released = self.state().released;
+        self.apply(
+            self.case == Case::Spreadsheet && released && text == (70 + self.seed % 10).to_string(),
+        );
+        Ok(())
+    }
+    fn scroll(&self, _: i32, _: i32) -> Result<(), PlatformError> {
+        self.apply(false);
+        Ok(())
+    }
+    fn hotkey(&self, _: &[String]) -> Result<(), PlatformError> {
+        self.apply(false);
+        Ok(())
+    }
+    fn release_all(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+}
+
+fn fill(frame: &mut CapturedRgbaFrame, x: usize, y: usize, w: usize, h: usize, color: [u8; 4]) {
+    for row in y..y + h {
+        for col in x..x + w {
+            let offset = (row * WIDTH as usize + col) * 4;
+            frame.rgba[offset..offset + 4].copy_from_slice(&color);
+        }
+    }
+}
+
+impl ScreenCaptureProvider for World {
+    fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+        let now = micros(self.started.elapsed());
+        let mut frame = CapturedRgbaFrame {
+            capture_ntp_ms: current_unix_ms(),
+            display_id,
+            width: WIDTH,
+            height: HEIGHT,
+            rgba: [28, 35, 46, 255].repeat((WIDTH * HEIGHT) as usize),
+        };
+        let mut state = self.state();
+        let delay = if self.case == Case::DelayedToggle {
+            140_000
+        } else {
+            0
+        };
+        let confirmed = state.first_correct.is_some_and(|at| now >= at + delay);
+        if confirmed {
+            state.confirmed.get_or_insert(now);
+            fill(&mut frame, 0, 0, WIDTH as usize, 14, WHITE);
+        }
+        let cue = match self.case {
+            Case::OnsetCorrection => state.onset_us.is_some_and(|start| now >= start + 180_000),
+            Case::Handoff => now >= 140_000,
+            Case::DelayedToggle => true,
+            _ => false,
+        };
+        if cue {
+            state.click_cue.get_or_insert(now);
+        }
+        let active = if self.case == Case::OnsetCorrection && !cue {
+            !self.left_target()
+        } else {
+            self.left_target()
+        };
+        for (x, left) in [(48, true), (208, false)] {
+            let color =
+                if self.case == Case::OnsetCorrection && cue && !confirmed && self.seed % 4 < 2 {
+                    // Some trials remove both original colors: the current frame alone
+                    // then contains no information about which side was blue.
+                    [140, 142, 150, 255]
+                } else if self.case == Case::Handoff && !cue {
+                    BLUE
+                } else if left == active {
+                    if confirmed { WHITE } else { GREEN }
+                } else {
+                    BLUE
+                };
+            fill(&mut frame, x, 48, 64, 64, color);
+        }
+        if self.case == Case::Spreadsheet {
+            fill(&mut frame, 40, 48, 240, 64, BLUE);
+            fill(
+                &mut frame,
+                42,
+                50,
+                236,
+                60,
+                if confirmed { GREEN } else { WHITE },
+            );
+        }
+        if self.case == Case::Handoff {
+            let shade = u8::try_from((now / 10_000) % 255).unwrap_or(0);
+            fill(&mut frame, 0, 150, 20, 10, [shade, 0, 0, 255]);
+        }
+        Ok(frame)
+    }
+}
+
+fn pixels(bytes: &[u8]) -> Result<image::RgbaImage, CopilotClientError> {
+    image::load_from_memory_with_format(bytes, image::ImageFormat::WebP)
+        .map(image::DynamicImage::into_rgba8)
+        .map_err(|err| CopilotClientError::StreamError(format!("invalid replay image: {err}")))
+}
+
+/// Deterministic reference policy for exercising scheduling without claiming model quality.
+pub(super) fn decide(
+    prefix: &ConversationPrefix,
+    tail: &TemporalVisionBundle,
+) -> Result<CommandBody, CopilotClientError> {
+    let payload = prefix.build_responses_payload(tail).0;
+    let instruction = payload["input"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .filter_map(|msg| msg["content"][0]["text"].as_str())
+        .find(|text| text.starts_with("[Steer]") || text.starts_with("[Mode="))
+        .ok_or_else(|| CopilotClientError::StreamError("missing replay instruction".into()))?;
+    let frame = pixels(&tail.curr_screen_webp)?;
+    if frame.get_pixel(0, 0).0 == WHITE {
+        return Ok(if instruction.contains("then wait") {
+            CommandBody::Sleep { ms: 300 }
+        } else {
+            CommandBody::Done {
+                summary: "Confirmed on screen".into(),
+            }
+        });
+    }
+    if instruction.contains(WAIT) {
+        return Ok(CommandBody::Sleep { ms: 300 });
+    }
+    let instruction = instruction.to_ascii_lowercase();
+    if let Some((_, rest)) = instruction.split_once("type exactly ") {
+        return Ok(CommandBody::Text {
+            content: rest
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_end_matches(['.', ','])
+                .into(),
+        });
+    }
+    if instruction.contains("press tab") {
+        return Ok(CommandBody::Press { key: "Tab".into() });
+    }
+    let (image, target) = if instruction.contains("when my voice started") {
+        let onset = tail
+            .context_frames
+            .iter()
+            .find(|f| f.speech_onset)
+            .ok_or_else(|| CopilotClientError::StreamError("missing speech onset anchor".into()))?;
+        (pixels(&onset.frame.webp_bytes)?, BLUE)
+    } else if instruction.contains("green pad") {
+        (frame, GREEN)
+    } else {
+        return Err(CopilotClientError::StreamError(
+            "unsupported replay instruction".into(),
+        ));
+    };
+    let Some((x, _)) = [(250.0, 80), (750.0, 240)]
+        .into_iter()
+        .find(|(_, px)| image.get_pixel(*px, 80).0 == target)
+    else {
+        return Ok(CommandBody::Sleep { ms: 300 });
+    };
+    Ok(CommandBody::Click {
+        button: MouseButton::Left,
+        point: Some(Point::new(x, 500.0)),
+    })
+}

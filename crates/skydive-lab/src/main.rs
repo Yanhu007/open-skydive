@@ -3,6 +3,7 @@
 //! - `skydive-lab eval-grounding [--dataset <json> --images <dir> --live --limit <n>]`
 //! - `skydive-lab eval-safety [--corpus <json>]`
 //! - `skydive-lab eval-waa [--tasks <json> --live --record-video --limit <n>]`
+//! - `skydive-lab bench-realtime [--runs <rounds>] [--live] [--audio-dir <dir>]`
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -37,8 +38,46 @@ async fn main() {
         Some("eval-safety") => run_eval_safety(&args[1..]).await,
         Some("eval-waa") => run_eval_waa(&args[1..]).await,
         Some("bench-speed") => run_bench_speed(&args[1..]),
+        Some("bench-realtime") => match run_realtime(&args[1..]).await {
+            Ok(true) => {}
+            Ok(false) => std::process::exit(1),
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+        },
         _ => run_system_benchmarks().await,
     }
+}
+
+async fn run_realtime(args: &[String]) -> Result<bool, String> {
+    let mut rounds = 3;
+    let mut live = false;
+    let mut audio_dir = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--runs" => {
+                rounds = args
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("missing or invalid --runs")?;
+            }
+            "--live" => live = true,
+            "--audio-dir" => {
+                audio_dir = Some(PathBuf::from(
+                    args.next().ok_or("missing --audio-dir path")?,
+                ));
+            }
+            _ => return Err(format!("unknown bench-realtime argument: {arg}")),
+        }
+    }
+    let report = skydive_lab::realtime::run_replay(rounds, live, audio_dir.as_deref()).await?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?
+    );
+    Ok(report.passed)
 }
 
 fn run_bench_speed(args: &[String]) {

@@ -10,6 +10,8 @@
   const pauseIcon = document.getElementById("pause-icon");
   const playIcon = document.getElementById("play-icon");
   const stopBtn = document.getElementById("stop-btn");
+  const approvalBanner = document.getElementById("approval-banner");
+  const approvalReason = document.getElementById("approval-reason");
 
   const SPEEDS = [
     { value: "deliberate", badge: "0.5×", title: "Deliberate" },
@@ -19,6 +21,7 @@
   let speedIndex = 1;
   let paused = false;
   let taskId = null;
+  let checkId = null;
   let voiceListening = false;
 
   function setVoiceListening(active) {
@@ -53,6 +56,32 @@
   }
 
   const showError = (error) => setStatus("stopped", String(error));
+
+  function dismissApproval() {
+    checkId = null;
+    approvalBanner.classList.add("hidden");
+    approvalReason.textContent = "";
+    approvalReason.title = "";
+  }
+
+  async function decide(approved, scope) {
+    if (!taskId || !checkId) return;
+    const id = checkId;
+    const task = taskId;
+    try {
+      await invoke("approve_safety_check", { taskId: task, checkId: id, approved, scope });
+      if (task === taskId && (!checkId || id === checkId)) {
+        dismissApproval();
+        setStatus(approved ? "running" : "stopped", approved ? "Running" : "Cancelled");
+      }
+    } catch (error) {
+      if (task === taskId && checkId === id) showError(error);
+    }
+  }
+
+  document.getElementById("approve-once").addEventListener("click", () => decide(true, "once"));
+  document.getElementById("approve-session").addEventListener("click", () => decide(true, "session"));
+  document.getElementById("decline-action").addEventListener("click", () => decide(false, "once"));
 
   function syncPauseButton() {
     pauseIcon.classList.toggle("hidden", paused);
@@ -137,16 +166,26 @@
     applyUiEvent(ev) {
       if (!ev || !ev.kind) return;
       if (ev.kind === "task_started") {
+        dismissApproval();
         taskId = ev.task_id;
         paused = false;
         syncPauseButton();
         setStatus("running", "Running");
       } else if (ev.kind === "task_finished") {
         if (taskId && ev.task_id !== taskId) return;
+        dismissApproval();
         taskId = null;
         paused = false;
         syncPauseButton();
         setStatus(ev.title.startsWith("Completed") ? "ready" : "stopped", ev.title);
+      } else if (ev.kind === "guardian_prompt" && taskId) {
+        checkId = ev.check_id;
+        approvalReason.textContent = ev.explanation;
+        approvalReason.title = ev.explanation;
+        approvalBanner.classList.remove("hidden");
+        setStatus("paused", "Approval required");
+      } else if (ev.kind === "guardian_dismissed" || ev.kind === "clear_overlay") {
+        dismissApproval();
       } else if (ev.kind === "status_label") {
         const lower = (ev.title || "").toLowerCase();
         const state = lower.includes("done") || lower.includes("ready")
@@ -169,7 +208,9 @@
       } else if (ev.kind === "voice_mode_toggled") {
         setVoiceListening(ev.listening);
       } else if (ev.kind === "voice_preview") {
-        setStatus("running", `Hearing: ${ev.text}`);
+        if (!paused && !checkId) {
+          setStatus("running", ev.text ? `Hearing: ${ev.text}` : taskId ? "Running" : "Listening...");
+        }
       } else if (ev.kind === "voice_error") {
         showError(ev.message);
       }

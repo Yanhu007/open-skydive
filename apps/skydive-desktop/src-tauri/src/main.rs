@@ -15,11 +15,11 @@ use microphone::Microphone;
 use skydive_copilot::{CopilotResponsesClient, StaticTokenProvider};
 use skydive_desktop::{DesktopSessionController, DesktopTasks, DesktopUiEvent};
 use skydive_platform::{
-    AccessibilityProvider, ClientExecutor, CoordinateMapper, ExecutorConfig, InputInjector,
-    ScreenCaptureProvider, SessionRecorder, SessionTraceLogger, SyntheticEventTag, TraceRecord,
-    current_unix_ms, sanitize_command_for_log,
+    AccessibilityProvider, ClientExecutor, CoordinateMapper, ExecutorConfig, ExecutorEvent,
+    InputInjector, ScreenCaptureProvider, SessionRecorder, SessionTraceLogger, SyntheticEventTag,
+    TraceRecord, current_unix_ms, sanitize_command_for_log,
 };
-use skydive_proto::{ApprovalScope, ClientEvent, CursorSpeed, ExecutionMode, HostAuthLease};
+use skydive_proto::{ApprovalScope, CursorSpeed, ExecutionMode, HostAuthLease};
 use skydive_server::{CopilotTurnRunner, TurnRunner};
 use tauri::{Emitter as _, Manager as _, State};
 #[cfg(target_os = "macos")]
@@ -56,11 +56,7 @@ fn set_cursor_speed(state: State<'_, DesktopTasks>, speed: String) {
 
 #[tauri::command]
 async fn pause_session(state: State<'_, DesktopTasks>, task_id: String) -> Result<(), String> {
-    state.invalidate_speech();
-    state
-        .interrupt_flag()
-        .store(true, std::sync::atomic::Ordering::Release);
-    state.send(&task_id, ClientEvent::SessionPause)
+    state.pause(&task_id)
 }
 
 #[tauri::command]
@@ -74,11 +70,8 @@ async fn stop_session(
     mic: State<'_, Microphone>,
     task_id: Option<String>,
 ) -> Result<(), String> {
-    state.invalidate_speech();
+    state.stop(task_id.as_deref())?;
     mic.stop();
-    if let Some(id) = task_id {
-        state.send(&id, ClientEvent::SessionStop)?;
-    }
     Ok(())
 }
 
@@ -90,6 +83,7 @@ async fn clear_annotations(app: tauri::AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 async fn approve_safety_check(
+    app: tauri::AppHandle,
     state: State<'_, DesktopTasks>,
     task_id: String,
     check_id: String,
@@ -101,14 +95,9 @@ async fn approve_safety_check(
     } else {
         ApprovalScope::Once
     };
-    state.send(
-        &task_id,
-        ClientEvent::ComputerSafetyDecision {
-            check_id,
-            approved,
-            scope: parsed_scope,
-        },
-    )
+    state.decide(&task_id, check_id, approved, parsed_scope)?;
+    app.emit(UI_EVENT_NAME, DesktopUiEvent::GuardianDismissed)
+        .map_err(|err| err.to_string())
 }
 
 fn parse_speed(s: &str) -> CursorSpeed {
@@ -286,9 +275,7 @@ fn main() {
                         // Must call Tauri `show()` so WebView2's `ICoreWebView2Controller::put_IsVisible(true)` fires.
                         let _ = overlay.show();
                     }
-                    if let Ok(hwnd) = overlay.hwnd() {
-                        let _ = skydive_desktop::configure_overlay_window(hwnd.0 as isize);
-                    }
+                    skydive_desktop::configure_overlay_window(overlay.hwnd()?.0 as isize)?;
                 }
                 if let Some(hud) = app.get_webview_window("hud") {
                     if let Ok(Some(mon)) = hud.primary_monitor() {
@@ -306,9 +293,7 @@ fn main() {
                         // Must call Tauri `show()` so WebView2 actually renders the HUD pill.
                         let _ = hud.show();
                     }
-                    if let Ok(hwnd) = hud.hwnd() {
-                        let _ = skydive_desktop::configure_hud_window(hwnd.0 as isize);
-                    }
+                    skydive_desktop::configure_hud_window(hud.hwnd()?.0 as isize)?;
                 }
                 skydive_platform::windows::restore_foreground_hwnd(prior_foreground_hwnd);
 
@@ -344,9 +329,7 @@ fn main() {
                         let _ = hud.set_position(LogicalPosition::new(x, 44.0));
                     }
                     let _ = hud.show();
-                    if let Ok(ns_win) = hud.ns_window() {
-                        let _ = skydive_desktop::configure_hud_window(ns_win as isize);
-                    }
+                    skydive_desktop::configure_hud_window(hud.ns_window()? as isize)?;
                 }
                 if let Some(overlay) = app.get_webview_window("overlay") {
                     if let Ok(Some(mon)) = overlay.primary_monitor() {
@@ -358,9 +341,7 @@ fn main() {
                     }
                     let _ = overlay.set_ignore_cursor_events(true);
                     let _ = overlay.show();
-                    if let Ok(ns_win) = overlay.ns_window() {
-                        let _ = skydive_desktop::configure_overlay_window(ns_win as isize);
-                    }
+                    skydive_desktop::configure_overlay_window(overlay.ns_window()? as isize)?;
                 }
 
                 let app_handle_yield = app.handle().clone();
@@ -454,10 +435,13 @@ fn main() {
                                 recorder.as_ref().map(SessionRecorder::overlay_handle);
                             if let Some(ov) = &rec_overlay {
                                 ov.set_cursor(skydive_proto::Point::new(500.0, 500.0));
-                                ov.set_action(format!("Goal: {goal}"));
+                                ov.set_action(format!("Goal: {}", skydive_platform::redact_secrets(&goal)));
                             }
 
                             let overlay_app = app_handle.clone();
+                            let controls = tasks.clone();
+                            let control_id = task_id.clone();
+                            let control_app = app_handle.clone();
                             let cursor = tasks.clone();
                             let pacing_app = app_handle.clone();
                             let ui_logger = trace_logger.clone();
@@ -471,7 +455,17 @@ fn main() {
                             .with_human_interrupt_flag(tasks.interrupt_flag())
                             .with_speech_clock(tasks.speech_clock())
                             .with_speech_onset(job.onset)
-                            .with_interactive_pause()
+                            .with_interactive_controls(Arc::new(move |event| {
+                                if let ExecutorEvent::Received(event) = event
+                                    && let Some(update) = controls.on_control(&control_id, event)
+                                    && let Err(err) = control_app.emit(UI_EVENT_NAME, update)
+                                {
+                                    tracing::error!(%err, "HUD control notification failed");
+                                    if let Err(err) = controls.stop(Some(&control_id)) {
+                                        tracing::error!(%err, "failed to stop disconnected HUD task");
+                                    }
+                                }
+                            }))
                             .with_click_pacing_observer(Arc::new(
                                 move |point, label, duration_ms| {
                                     let _ = pacing_app.emit(
@@ -611,12 +605,20 @@ fn main() {
                                     max_steps,
                                     |sender| {
                                         job.lease.connect(sender);
+                                        if tasks.active_id().is_none() {
+                                            return;
+                                        }
                                         let _ = app_handle.emit(
                                             UI_EVENT_NAME,
                                             DesktopUiEvent::TaskStarted {
                                                 task_id: task_id.clone(),
                                             },
                                         );
+                                        if tasks.interrupt_flag().load(std::sync::atomic::Ordering::Acquire) {
+                                            let _ = app_handle.emit(
+                                                UI_EVENT_NAME, DesktopUiEvent::HumanYield { aborted: false },
+                                            );
+                                        }
                                     },
                                 )
                                 .await;

@@ -6,14 +6,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
+use serde::Serialize;
 use skydive_copilot::{
     ConversationPrefix, DEFAULT_COPILOT_MODEL, StreamedTurnItem, TemporalVisionBundle,
 };
 use skydive_guardian::{ActionContext, GuardianEngine};
 use skydive_proto::{
     AxDiffTracker, ClientEvent, CommandBody, CommandUpdate, CommandUpdateOp, InspectScope,
-    MouseButton, Point, SafetyOutcome, SafetyTier, ServerEvent, ServerMode, SessionCapabilities,
-    format_ax_diff, format_dsl_line,
+    MouseButton, Point, ReasoningEffort, SafetyOutcome, SafetyTier, ScreenFramePayload,
+    ServerEvent, ServerMode, SessionCapabilities, format_ax_diff, format_dsl_line,
 };
 use skydive_transport::{ServerTransport, TransportError};
 use tokio::sync::mpsc;
@@ -178,6 +179,35 @@ impl SessionConfig {
     }
 }
 
+/// Independently measurable changes to the baseline. Production only opts into
+/// the combined profile explicitly; no profile disables existing safety checks.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnPolicy {
+    #[default]
+    Standard,
+    CurrentFrame,
+    MinimalEffort,
+    SelectiveVerification,
+    Adaptive,
+}
+
+/// Counts model attempts, including retries that do not produce a client telemetry frame.
+/// An interrupted attempt can have no reported usage, even if it was billable.
+#[derive(Debug, Default, Serialize)]
+pub struct SessionMetrics {
+    pub requests: usize,
+    pub retries: usize,
+    pub images: usize,
+    pub minimal: usize,
+    pub deliberate: usize,
+    pub completed: usize,
+    pub usage_reports: usize,
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionState {
     Idle,
@@ -194,6 +224,16 @@ impl SessionState {
     fn has_outstanding_batch(self) -> bool {
         matches!(self, Self::Streaming | Self::AwaitingResults)
     }
+
+    fn can_resume(self) -> bool {
+        match self {
+            Self::Paused { resume_turn } | Self::Listening { resume_turn } => resume_turn,
+            Self::Idle | Self::Closed => false,
+            Self::StartTurn | Self::Streaming | Self::AwaitingResults | Self::AwaitingInspect => {
+                true
+            }
+        }
+    }
 }
 
 /// Stateful per-session orchestrator actor.
@@ -203,9 +243,13 @@ pub struct SessionActor {
     transport: ServerTransport,
     runner: Arc<dyn TurnRunner>,
     guardian: GuardianEngine,
+    interactive_approvals: bool,
+    held_telemetry: Option<ServerEvent>,
+    policy: TurnPolicy,
+    needs_verification: bool,
     instant_router: InstantRouter,
     prefix: Option<ConversationPrefix>,
-    prev_keyframe_webp: Option<Bytes>,
+    prev_keyframe: Option<ScreenFramePayload>,
     latest_action_ctx: ActionContext,
     ax_diff_tracker: AxDiffTracker,
     pending_inspect_summary: Option<String>,
@@ -238,9 +282,17 @@ impl SessionActor {
             transport,
             runner,
             guardian: GuardianEngine::new(),
+            interactive_approvals: false,
+            held_telemetry: None,
+            policy: if std::env::var("SKYDIVE_ADAPTIVE_LOOP").is_ok_and(|v| v == "1") {
+                TurnPolicy::Adaptive
+            } else {
+                TurnPolicy::Standard
+            },
+            needs_verification: false,
             instant_router: InstantRouter::for_current_os(),
             prefix: None,
-            prev_keyframe_webp: None,
+            prev_keyframe: None,
             latest_action_ctx: ActionContext::default(),
             ax_diff_tracker: AxDiffTracker::new(),
             pending_inspect_summary: None,
@@ -262,8 +314,28 @@ impl SessionActor {
         }
     }
 
+    #[must_use]
+    pub const fn with_turn_policy(mut self, policy: TurnPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// Keep a live HUD task open for a decision instead of completing the batch early.
+    #[must_use]
+    pub const fn with_interactive_approvals(mut self) -> Self {
+        self.interactive_approvals = true;
+        self
+    }
+
     /// Runs the session event loop until the client sends `session.stop` or disconnects.
-    pub async fn run(mut self) -> Result<(), TransportError> {
+    pub async fn run(self) -> Result<(), TransportError> {
+        self.run_with_metrics(&mut SessionMetrics::default()).await
+    }
+
+    pub async fn run_with_metrics(
+        mut self,
+        metrics: &mut SessionMetrics,
+    ) -> Result<(), TransportError> {
         self.transport
             .send_event(ServerEvent::SessionCreated {
                 session_id: self.config.session_id.clone(),
@@ -275,7 +347,7 @@ impl SessionActor {
 
         while self.state != SessionState::Closed {
             if self.state == SessionState::StartTurn {
-                self.execute_streaming_turn().await?;
+                self.execute_streaming_turn(metrics).await?;
             } else {
                 let event = self.transport.recv_event().await;
                 self.handle_event(event).await?;
@@ -286,6 +358,7 @@ impl SessionActor {
 
     fn clear_pending_batch(&mut self) {
         self.guardian.cancel_pending();
+        self.held_telemetry = None;
         self.pending_inspects.clear();
         self.last_turn_dsl.clear();
         self.last_turn_truncated_count = 0;
@@ -294,7 +367,9 @@ impl SessionActor {
     async fn cancel_batch(&mut self, timestamp_ms: u64) -> Result<(), TransportError> {
         self.clear_pending_batch();
         self.pending_inspect_summary = None;
-        if self.state.has_outstanding_batch() {
+        if self.state.has_outstanding_batch()
+            || (timestamp_ms > 0 && self.batch_seq > 0 && self.state.can_resume())
+        {
             self.transport
                 .send_event(ServerEvent::ComputerCommands {
                     batch_seq: self.batch_seq,
@@ -312,11 +387,10 @@ impl SessionActor {
     }
 
     async fn hold_for_speech(&mut self, timestamp_ms: u64) -> Result<(), TransportError> {
-        if !matches!(
-            self.state,
-            SessionState::Paused { .. } | SessionState::Listening { .. }
-        ) {
-            let resume_turn = self.state != SessionState::Idle && !self.goal_completed;
+        if !matches!(self.state, SessionState::Paused { .. })
+            && (timestamp_ms > 0 || !matches!(self.state, SessionState::Listening { .. }))
+        {
+            let resume_turn = self.state.can_resume();
             self.cancel_batch(timestamp_ms).await?;
             self.state = SessionState::Listening { resume_turn };
         }
@@ -344,6 +418,7 @@ impl SessionActor {
                     client_event_id,
                     submission_id,
                     text,
+                    desktop_state,
                     mode,
                     steer,
                     partial,
@@ -370,6 +445,7 @@ impl SessionActor {
                         return Ok(());
                     }
                     self.cancel_batch(0).await?;
+                    self.needs_verification = false;
                     self.goal_completed = false;
                     self.total_mutating_actions_emitted = 0;
                     self.last_turn_nav_only_count = 0;
@@ -380,10 +456,16 @@ impl SessionActor {
                     if steer && let Some(prefix) = &mut self.prefix {
                         prefix.append_steer(&text);
                     } else {
-                        self.prev_keyframe_webp = None;
+                        self.prev_keyframe = None;
+                        let mut goal = text.clone();
+                        if let Some(state) = desktop_state {
+                            goal.push_str("\n[Desktop state: ");
+                            goal.push_str(&state);
+                            goal.push(']');
+                        }
                         self.prefix = Some(ConversationPrefix::new_for_os(
                             self.config.model.clone(),
-                            &text,
+                            &goal,
                             mode,
                             target_os.as_deref(),
                         ));
@@ -391,7 +473,7 @@ impl SessionActor {
 
                     if matches!(self.state, SessionState::Paused { .. }) {
                         self.state = SessionState::Paused { resume_turn: true };
-                    } else if steer && self.prev_keyframe_webp.is_some() {
+                    } else if steer && self.prev_keyframe.is_some() {
                         // An interrupted batch may already have changed the target.
                         self.request_observation().await?;
                     } else if self.config.enable_instant_router
@@ -518,10 +600,22 @@ impl SessionActor {
                     approved,
                     scope,
                 } => {
-                    if let Some(pending) = self.guardian.resolve(&check_id, approved, scope)
-                        && approved
-                    {
-                        self.emit_ready_command(pending.command, 0, 0).await?;
+                    if let Some(pending) = self.guardian.resolve(&check_id, approved, scope) {
+                        if approved {
+                            let source = self.prev_keyframe.as_ref();
+                            self.emit_ready_command(
+                                pending.command,
+                                source.map_or(0, |frame| frame.capture_ntp_ms),
+                                source.map_or(0, |frame| frame.frame_generation),
+                            )
+                            .await?;
+                            if let Some(event) = self.held_telemetry.take() {
+                                self.transport.send_event(event).await?;
+                            }
+                        } else if self.interactive_approvals {
+                            self.stop_session("approval_declined", "Action declined by user.")
+                                .await?;
+                        }
                     }
                 }
                 ClientEvent::MemoryHistoryPage { entries, .. } => {
@@ -543,7 +637,7 @@ impl SessionActor {
                 ClientEvent::MemoryAttachmentChunk { .. } | ClientEvent::AnnotationsClear => {}
                 ClientEvent::SessionPause => {
                     if !matches!(self.state, SessionState::Paused { .. }) {
-                        let resume_turn = self.state != SessionState::Idle && !self.goal_completed;
+                        let resume_turn = self.state.can_resume();
                         self.cancel_batch(0).await?;
                         self.state = SessionState::Paused { resume_turn };
                     }
@@ -560,21 +654,34 @@ impl SessionActor {
                     }
                 }
                 ClientEvent::SessionStop => {
-                    self.guardian.revoke_all();
-                    self.transport
-                        .send_event(ServerEvent::SessionClosed {
-                            code: "stopped".to_owned(),
-                            reason: "client_stop".to_owned(),
-                            message: "Session stopped by client.".to_owned(),
-                        })
+                    self.stop_session("client_stop", "Session stopped by client.")
                         .await?;
-                    self.state = SessionState::Closed;
                 }
             }
         } else {
             self.state = SessionState::Closed;
         }
         Ok(())
+    }
+
+    async fn stop_session(&mut self, reason: &str, message: &str) -> Result<(), TransportError> {
+        self.guardian.revoke_all();
+        self.state = SessionState::Closed;
+        self.transport
+            .send_event(ServerEvent::SessionClosed {
+                code: "stopped".to_owned(),
+                reason: reason.to_owned(),
+                message: message.to_owned(),
+            })
+            .await
+    }
+
+    async fn finish_batch(&mut self, telemetry: ServerEvent) -> Result<(), TransportError> {
+        if self.interactive_approvals && self.guardian.pending_count() > 0 {
+            self.held_telemetry = Some(telemetry);
+            return Ok(());
+        }
+        self.transport.send_event(telemetry).await
     }
 
     async fn execute_instant_batch(
@@ -584,6 +691,7 @@ impl SessionActor {
         let frame = self.transport.try_take_screen_frame();
         let capture_ntp_ms = frame.as_ref().map_or(0, |f| f.capture_ntp_ms);
         let frame_generation = frame.as_ref().map_or(0, |f| f.frame_generation);
+        self.prev_keyframe = frame;
         self.batch_seq += 1;
         self.state = SessionState::AwaitingResults;
 
@@ -631,24 +739,26 @@ impl SessionActor {
             }
         }
 
-        self.transport
-            .send_event(ServerEvent::TelemetryFrame {
-                frame_id: self.batch_seq,
-                capture_to_first_action_ms: 0,
-                ttft_ms: 0,
-                cached_input_tokens: 0,
-                input_tokens: 0,
-                output_tokens: 0,
-                stage_timings: Some(skydive_proto::StageTimings {
-                    capture_ntp_ms,
-                    ..skydive_proto::StageTimings::default()
-                }),
-            })
-            .await
+        self.finish_batch(ServerEvent::TelemetryFrame {
+            frame_id: self.batch_seq,
+            capture_to_first_action_ms: 0,
+            ttft_ms: 0,
+            cached_input_tokens: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            stage_timings: Some(skydive_proto::StageTimings {
+                capture_ntp_ms,
+                ..skydive_proto::StageTimings::default()
+            }),
+        })
+        .await
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn execute_streaming_turn(&mut self) -> Result<(), TransportError> {
+    async fn execute_streaming_turn(
+        &mut self,
+        metrics: &mut SessionMetrics,
+    ) -> Result<(), TransportError> {
         let observation = self.transport.try_take_observation();
         let frame = observation.as_ref().map(|obs| &obs.current);
         let capture_ntp_ms = frame.as_ref().map_or(0, |f| f.capture_ntp_ms);
@@ -656,13 +766,27 @@ impl SessionActor {
         let curr_webp = frame
             .as_ref()
             .map_or_else(Bytes::new, |f| f.webp_bytes.clone());
-        let crop_webp = self.transport.try_take_cursor_crop().map(|c| c.webp_bytes);
-        let context_frames = observation.map(|obs| obs.context).unwrap_or_default();
-
-        let prev_webp = self.prev_keyframe_webp.clone();
-        if !curr_webp.is_empty() {
-            self.prev_keyframe_webp = Some(curr_webp.clone());
+        let crop_webp = self
+            .transport
+            .try_take_cursor_crop()
+            .filter(|c| frame.is_some() && c.capture_ntp_ms == capture_ntp_ms)
+            .map(|c| c.webp_bytes);
+        let prev_webp = self
+            .prev_keyframe
+            .as_ref()
+            .zip(frame)
+            .filter(|(old, current)| {
+                old.frame_generation == current.frame_generation
+                    && old.display_id == current.display_id
+                    && old.capture_ntp_ms < current.capture_ntp_ms
+            })
+            .map(|(old, _)| old.webp_bytes.clone());
+        if let Some(current) = frame
+            && !curr_webp.is_empty()
+        {
+            self.prev_keyframe = Some(current.clone());
         }
+        let context_frames = observation.map(|obs| obs.context).unwrap_or_default();
 
         self.batch_seq += 1;
         self.state = SessionState::Streaming;
@@ -679,17 +803,44 @@ impl SessionActor {
         let mut fallback_challenged_done: Option<CommandBody> = None;
 
         for attempt in 0..2 {
-            let prefix = self.prefix.clone().expect("turn requires a submitted goal");
+            let mut prefix = self.prefix.clone().expect("turn requires a submitted goal");
+            let routine = attempt == 0
+                && prefix.reasoning_effort() == ReasoningEffort::Low
+                && self.pending_inspect_summary.is_none()
+                && context_frames.is_empty();
+            if routine
+                && matches!(
+                    self.policy,
+                    TurnPolicy::MinimalEffort | TurnPolicy::Adaptive
+                )
+            {
+                prefix.prefer_fast_action();
+            }
+            let single_frame = routine
+                && !curr_webp.is_empty()
+                && matches!(self.policy, TurnPolicy::CurrentFrame | TurnPolicy::Adaptive);
             self.last_turn_dsl.clear();
             self.last_turn_truncated_count = 0;
             let tail = TemporalVisionBundle {
                 context_frames: context_frames.clone(),
-                prev_keyframe_webp: prev_webp.clone(),
+                prev_keyframe_webp: if single_frame {
+                    None
+                } else {
+                    prev_webp.clone()
+                },
                 curr_screen_webp: curr_webp.clone(),
                 cursor_crop_2x_webp: crop_webp.clone(),
                 inspect_summary: self.pending_inspect_summary.take(),
             };
 
+            metrics.requests += 1;
+            metrics.retries += usize::from(attempt > 0);
+            metrics.images += tail.context_frames.len()
+                + usize::from(!tail.curr_screen_webp.is_empty())
+                + usize::from(tail.prev_keyframe_webp.is_some())
+                + usize::from(tail.cursor_crop_2x_webp.is_some());
+            metrics.minimal += usize::from(prefix.reasoning_effort() == ReasoningEffort::Minimal);
+            metrics.deliberate += usize::from(prefix.reasoning_effort() == ReasoningEffort::Medium);
             let (tx, mut rx) = mpsc::channel(32);
             let runner = Arc::clone(&self.runner);
             // Dropping this set aborts the worker on preemption, disconnect or actor shutdown.
@@ -772,6 +923,19 @@ impl SessionActor {
                         }
                         if matches!(cmd, CommandBody::Done { .. }) {
                             if saw_mutating_action && !saw_local_verify {
+                                continue;
+                            }
+                            if attempt == 0
+                                && self.needs_verification
+                                && !saw_local_verify
+                                && matches!(
+                                    self.policy,
+                                    TurnPolicy::SelectiveVerification | TurnPolicy::Adaptive
+                                )
+                            {
+                                challenged_terminal_reason = Some(
+                                    "Verify the result of the last edit or activation against the current screen. Do not repeat the action. Return done only for a verified result; otherwise inspect or continue with the missing step.".to_owned(),
+                                );
                                 continue;
                             }
                             if attempt == 0
@@ -961,6 +1125,9 @@ impl SessionActor {
                                     .await?;
                             }
                             SafetyOutcome::ConfirmRequired => {
+                                // Even an approved command may change the target. Never play
+                                // speculative lines that arrived behind the approval prompt.
+                                batch_truncated = true;
                                 let check_id = maybe_check_id
                                     .unwrap_or_else(|| format!("chk-{}", self.batch_seq));
                                 self.transport
@@ -993,6 +1160,11 @@ impl SessionActor {
                         usage,
                         mut stage_timings,
                     } => {
+                        metrics.completed += 1;
+                        metrics.usage_reports += usize::from(usage.input_tokens > 0);
+                        metrics.input_tokens += usage.input_tokens;
+                        metrics.cached_tokens += usage.cached_input_tokens;
+                        metrics.output_tokens += usage.output_tokens;
                         let first_ms = first_action_ms.unwrap_or(ttft_ms);
                         stage_timings.capture_ntp_ms = capture_ntp_ms;
                         stage_timings.queue_ms = queue_ms;
@@ -1013,7 +1185,7 @@ impl SessionActor {
 
             if let Some(err_msg) = upstream_err {
                 if let Some(ev) = completed_telemetry {
-                    self.transport.send_event(ev).await?;
+                    self.finish_batch(ev).await?;
                 }
                 self.transport
                     .send_event(ServerEvent::Error {
@@ -1060,7 +1232,7 @@ impl SessionActor {
                     self.emit_ready_command(done_cmd, capture_ntp_ms, frame_generation)
                         .await?;
                     if let Some(ev) = completed_telemetry {
-                        self.transport.send_event(ev).await?;
+                        self.finish_batch(ev).await?;
                     }
                     break;
                 }
@@ -1084,7 +1256,7 @@ impl SessionActor {
             }
 
             if let Some(ev) = completed_telemetry {
-                self.transport.send_event(ev).await?;
+                self.finish_batch(ev).await?;
             }
             break;
         }
@@ -1103,6 +1275,20 @@ impl SessionActor {
         let cmd_id = format!("cmd-{}", self.command_seq);
         if matches!(cmd, CommandBody::Inspect | CommandBody::OpenUri { .. }) {
             self.pending_inspects.insert(cmd_id.clone());
+        }
+        if matches!(
+            cmd,
+            CommandBody::Click { .. }
+                | CommandBody::ClickElement { .. }
+                | CommandBody::Text { .. }
+                | CommandBody::TextElement { .. }
+                | CommandBody::Press { .. }
+                | CommandBody::Hotkey { .. }
+                | CommandBody::Drag { .. }
+        ) {
+            self.needs_verification = true;
+        } else if matches!(cmd, CommandBody::VerifyUia { .. }) {
+            self.needs_verification = false;
         }
         if matches!(cmd, CommandBody::Done { .. } | CommandBody::Fail { .. }) {
             self.goal_completed = true;

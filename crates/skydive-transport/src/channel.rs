@@ -97,6 +97,11 @@ impl ClientTransport {
         *self.cancelled_through.borrow()
     }
 
+    /// Observe control-to-fence timing without taking ownership of the event receiver.
+    pub fn cancellation_watch(&self) -> watch::Receiver<u64> {
+        self.cancelled_through.clone()
+    }
+
     /// Wake a pending action or settlement wait on batch retirement or peer disconnect.
     pub async fn batch_cancelled(&self, batch_seq: u64) {
         let mut watermark = self.cancelled_through.clone();

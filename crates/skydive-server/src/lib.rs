@@ -17,7 +17,7 @@ pub use memory_vfs::{
     AttachmentChunkAssembler, DEFAULT_ATTACHMENT_CHUNK_BYTES, EncryptedMemoryVfs, HistoryPage,
     MEMORY_VFS_SCHEMA_VERSION, MemoryVfsError, PendingMutation, VfsSearchHit, normalize_vfs_path,
 };
-pub use session::{SessionActor, SessionConfig};
+pub use session::{SessionActor, SessionConfig, SessionMetrics, TurnPolicy};
 pub use turn_runner::{
     CopilotTurnRunner, MultiProviderTurnRunner, ScriptedTurnRunner, TurnFuture, TurnRunner,
 };
@@ -87,6 +87,7 @@ mod tests {
                 steer: false,
                 partial: false,
                 target_os: None,
+                desktop_state: None,
             })
             .await
             .unwrap();
@@ -152,6 +153,7 @@ mod tests {
                 steer: true,
                 partial: false,
                 target_os: None,
+                desktop_state: None,
             })
             .await
             .unwrap();
@@ -243,6 +245,7 @@ mod tests {
                 steer: false,
                 partial: false,
                 target_os: None,
+                desktop_state: None,
             })
             .await
             .unwrap();
@@ -330,6 +333,7 @@ mod tests {
                 steer: false,
                 partial: false,
                 target_os: None,
+                desktop_state: None,
             })
             .await
             .unwrap();
@@ -379,6 +383,7 @@ mod tests {
                 steer: false,
                 partial: false,
                 target_os: None,
+                desktop_state: Some("frontmost=Browser | visible_windows=Editor, Calendar".into()),
             })
             .await
             .unwrap();
@@ -456,7 +461,109 @@ mod tests {
                 steer,
                 partial: false,
                 target_os: None,
+                desktop_state: None,
             }
+        }
+
+        #[tokio::test]
+        async fn remote_turns_receive_only_their_matching_visual_evidence() {
+            use skydive_proto::{ContextFrame, CursorCropPayload};
+            #[derive(Debug)]
+            struct FrameProbe(mpsc::UnboundedSender<TemporalVisionBundle>);
+            impl TurnRunner for FrameProbe {
+                fn stream_turn<'a>(
+                    &'a self,
+                    _: &'a ConversationPrefix,
+                    tail: &'a TemporalVisionBundle,
+                    commands: mpsc::Sender<StreamedTurnItem>,
+                ) -> TurnFuture<'a> {
+                    Box::pin(async move {
+                        self.0.send(tail.clone()).unwrap();
+                        commands.closed().await;
+                        Ok(())
+                    })
+                }
+            }
+            let (probe, mut observed) = mpsc::unbounded_channel();
+            let router = build_router(Arc::new(FrameProbe(probe)));
+            let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}/v1/skylink", socket.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+            let frame = |capture_ntp_ms, frame_generation| ScreenFramePayload {
+                capture_ntp_ms,
+                frame_generation,
+                display_id: 0,
+                width: 160,
+                height: 90,
+                dirty_grid_256bit: [0; 32],
+                webp_bytes: Bytes::from_static(b"image"),
+            };
+            let crop = CursorCropPayload {
+                capture_ntp_ms: 20,
+                center_x: 10,
+                center_y: 10,
+                crop_px: 16,
+                webp_bytes: Bytes::from_static(b"crop"),
+            };
+            timeout(Duration::from_secs(3), async {
+                let mut client = skydive_transport::connect_remote_skylink(&url)
+                    .await
+                    .unwrap();
+                let _ = client.recv_event().await;
+                client.push_cursor_crop(crop.clone());
+                client.push_observation(
+                    frame(20, 1),
+                    vec![
+                        ContextFrame {
+                            frame: frame(10, 1),
+                            speech_onset: true,
+                        },
+                        ContextFrame {
+                            frame: frame(15, 1),
+                            speech_onset: false,
+                        },
+                    ],
+                );
+                client
+                    .send_event(ClientEvent::AnnotationsClear)
+                    .await
+                    .unwrap();
+                client.send_event(voice_input(false)).await.unwrap();
+                let first = observed.recv().await.unwrap();
+                assert_eq!(first.context_frames.len(), 2);
+                assert!(first.context_frames[0].speech_onset);
+                assert_eq!(first.context_frames[1].frame.capture_ntp_ms, 15);
+                assert_eq!(first.cursor_crop_2x_webp, Some(crop.webp_bytes.clone()));
+                client.send_event(voice_input(true)).await.unwrap();
+                let id = loop {
+                    if let ServerEvent::ComputerInspectStarted { id, .. } =
+                        client.recv_event().await.unwrap()
+                    {
+                        break id;
+                    }
+                };
+                client.push_cursor_crop(crop);
+                client.push_screen_frame(frame(50, 2));
+                client
+                    .send_event(ClientEvent::ComputerInspectResult {
+                        id,
+                        frontmost_app: "Editor".into(),
+                        window_bounds: RectPx::default(),
+                        focused_element: None,
+                        interactive_nodes: vec![],
+                    })
+                    .await
+                    .unwrap();
+                let next = observed.recv().await.unwrap();
+                assert!(!next.curr_screen_webp.is_empty());
+                assert!(next.prev_keyframe_webp.is_none());
+                assert!(next.context_frames.is_empty());
+                assert!(next.cursor_crop_2x_webp.is_none());
+                client.send_event(ClientEvent::SessionStop).await.unwrap();
+            })
+            .await
+            .expect("remote observations must precede the event that opens their turn");
+            server.abort();
         }
 
         #[tokio::test]
@@ -699,6 +806,7 @@ mod tests {
                 steer: false,
                 partial: false,
                 target_os: Some("windows".to_owned()),
+                desktop_state: None,
             })
             .await
             .unwrap();
@@ -758,6 +866,7 @@ mod tests {
                 steer: false,
                 partial: false,
                 target_os: Some("windows".to_owned()),
+                desktop_state: None,
             })
             .await
             .unwrap();
@@ -830,6 +939,7 @@ mod tests {
                 steer: false,
                 partial: false,
                 target_os: Some("windows".to_owned()),
+                desktop_state: None,
             })
             .await
             .unwrap();
@@ -891,6 +1001,7 @@ mod tests {
                 steer: false,
                 partial: false,
                 target_os: Some("linux".to_owned()),
+                desktop_state: None,
             })
             .await
             .unwrap();
@@ -1006,6 +1117,7 @@ mod tests {
                 steer: false,
                 partial: false,
                 target_os: Some("windows".to_owned()),
+                desktop_state: None,
             })
             .await
             .unwrap();
@@ -1102,6 +1214,7 @@ mod tests {
                 steer: false,
                 partial: false,
                 target_os: Some("windows".to_owned()),
+                desktop_state: None,
             })
             .await
             .unwrap();
@@ -1173,6 +1286,7 @@ mod tests {
                 steer: false,
                 partial: false,
                 target_os: Some("linux".to_owned()),
+                desktop_state: None,
             })
             .await
             .unwrap();
@@ -1243,6 +1357,7 @@ mod tests {
                 steer: false,
                 partial: false,
                 target_os: Some("windows".to_owned()),
+                desktop_state: None,
             })
             .await
             .unwrap();
@@ -1344,6 +1459,7 @@ mod tests {
                 steer: false,
                 partial: false,
                 target_os: Some("windows".to_owned()),
+                desktop_state: None,
             })
             .await
             .unwrap();

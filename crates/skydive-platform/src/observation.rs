@@ -157,6 +157,10 @@ pub(crate) fn target_changed(
         for col in x.saturating_sub(3)..=(x + 3).min(before.width - 1) {
             let offset = (row as usize * before.width as usize + col as usize) * 4;
             if (offset..offset + 3).any(|i| before.rgba[i].abs_diff(after.rgba[i]) > 32) {
+                // A small target can occupy only the center pixel after downscaling.
+                if col == x && row == y {
+                    return true;
+                }
                 changed += 1;
             }
             count += 1;

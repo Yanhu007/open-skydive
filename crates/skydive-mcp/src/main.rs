@@ -432,9 +432,9 @@ fn interrupt_task(
     controls: &skydive_transport::TaskControls,
 ) {
     if action != skydive_platform::YieldAction::IgnoreSynthetic
-        && !flag.swap(true, Ordering::AcqRel)
-        && let Some(id) = controls.active_id()
-        && let Err(err) = controls.send(&id, skydive_proto::ClientEvent::SessionStop)
+        && (!flag.swap(true, Ordering::AcqRel)
+            || action == skydive_platform::YieldAction::AbortDoubleEsc)
+        && let Err(err) = controls.interrupt(true)
     {
         tracing::warn!(%err, "MCP physical interruption was not delivered");
     }

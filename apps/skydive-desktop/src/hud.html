@@ -113,6 +113,13 @@
         </div>
       </main>
 
+      <section id="approval-banner" class="auth-banner hidden" role="alertdialog" aria-label="Action approval" aria-describedby="approval-reason">
+        <span id="approval-reason"></span>
+        <button id="approve-once" class="auth-action-btn" type="button">Approve once</button>
+        <button id="approve-session" class="auth-action-btn" type="button">For this task</button>
+        <button id="decline-action" class="auth-action-btn" type="button">Cancel</button>
+      </section>
+
       <section id="device-auth-banner" class="auth-banner hidden" aria-live="polite">
         <span class="auth-label">GitHub Sign-In</span>
         <button id="copy-code-btn" class="auth-code-btn" type="button" title="Copy code">

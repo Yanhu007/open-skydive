@@ -99,6 +99,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stopping_the_mic_mid_correction_leaves_a_resumable_hold() {
+        use skydive_proto::ClientEvent;
+        let (tasks, mut jobs) = DesktopTasks::new(None);
+        let id = tasks.submit("Review the sheet".into(), None).unwrap();
+        let job = jobs.recv().await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        job.lease.connect(tx);
+        let pending = tasks.speech_onset(20).unwrap().unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(ClientEvent::VoiceBargeIn { .. })
+        ));
+        assert!(tasks.pause("expired").is_err());
+        assert!(tasks.stop(Some("expired")).is_err());
+        assert!(tasks.speech_is_current(&pending));
+        assert_eq!(
+            tasks.end_listening(),
+            Some(DesktopUiEvent::HumanYield { aborted: false })
+        );
+        assert_eq!(rx.recv().await, Some(ClientEvent::SessionPause));
+        tasks
+            .finish_speech(pending, Some(("Stale".into(), 100)))
+            .unwrap();
+        tasks.resume(&id).unwrap();
+        assert_eq!(rx.recv().await, Some(ClientEvent::SessionResume));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn double_escape_during_initial_capture_precedes_any_host_control() {
+        let (tasks, mut jobs) = DesktopTasks::new(None);
+        let id = tasks.submit("Review documents".into(), None).unwrap();
+        let job = jobs.recv().await.unwrap();
+        tasks.yield_to_human(YieldAction::PauseForHuman);
+        tasks.yield_to_human(YieldAction::AbortDoubleEsc);
+        tasks.yield_to_human(YieldAction::PauseForHuman);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        job.lease.connect(tx);
+        assert_eq!(
+            rx.recv().await,
+            Some(skydive_proto::ClientEvent::SessionStop)
+        );
+        assert!(tasks.submit("Late steer".into(), Some(&id)).is_err());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn live_approval_holds_the_batch_and_rejects_stale_decisions() {
+        use skydive_proto::{ApprovalScope, ClientEvent, ServerEvent};
+        use std::time::Duration;
+        let (tasks, mut jobs) = DesktopTasks::new(None);
+        let id = tasks.submit("Review the form".into(), None).unwrap();
+        let job = jobs.recv().await.unwrap();
+        let runner = Arc::new(ScriptedTurnRunner::new(vec![vec![
+            CommandBody::Confirm {
+                reason: "Continue?".into(),
+            },
+            CommandBody::Press {
+                key: "Enter".into(),
+            },
+        ]]));
+        let controller = DesktopSessionController::spawn_sidecar(&id, runner).await;
+        controller
+            .submit_instruction(job.text, ExecutionMode::Act, false)
+            .await
+            .unwrap();
+        let mut client = controller.into_transport();
+        job.lease.connect(client.control_sender());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let check = loop {
+                let event = client.recv_event().await.unwrap();
+                if let Some(DesktopUiEvent::GuardianPrompt { check_id, .. }) =
+                    tasks.on_control(&id, &event)
+                {
+                    break check_id;
+                }
+            };
+            assert!(tasks.resume(&id).is_err());
+            assert!(
+                tasks
+                    .decide(&id, "old".into(), true, ApprovalScope::Once)
+                    .is_err()
+            );
+            assert!(tasks.yield_to_human(YieldAction::PauseForHuman).is_none());
+            tasks
+                .decide(&id, check.clone(), true, ApprovalScope::Once)
+                .unwrap();
+            assert!(tasks.decide(&id, check, true, ApprovalScope::Once).is_err());
+            assert!(matches!(client.recv_event().await,
+                Some(ServerEvent::ComputerCommands { updates, .. })
+                    if matches!(updates[0].command, Some(CommandBody::Confirm { .. }))));
+            assert!(matches!(
+                client.recv_event().await,
+                Some(ServerEvent::TelemetryFrame { .. })
+            ));
+            tasks.send(&id, ClientEvent::SessionStop).unwrap();
+            assert!(matches!(
+                client.recv_event().await,
+                Some(ServerEvent::SessionClosed { .. })
+            ));
+        })
+        .await
+        .expect("the held batch must resume without a second receiver");
+    }
+
+    #[tokio::test]
     async fn hud_steers_the_active_task_and_double_escape_invalidates_its_handle() {
         use skydive_proto::ClientEvent;
         let (tasks, mut jobs) = DesktopTasks::new(None);

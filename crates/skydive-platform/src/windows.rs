@@ -6,7 +6,7 @@
 use std::mem::size_of;
 
 use skydive_proto::MouseButton;
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -21,8 +21,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, HWND_TOPMOST,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW,
+    HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
     SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     WDA_EXCLUDEFROMCAPTURE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -235,6 +235,18 @@ impl Win32InputInjector {
 impl InputInjector for Win32InputInjector {
     fn event_tag(&self) -> SyntheticEventTag {
         self.tag
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn cursor_position(&self) -> Result<Option<(f32, f32)>, PlatformError> {
+        let mut point = POINT { x: 0, y: 0 };
+        // SAFETY: GetCursorPos writes one POINT to this stack allocation.
+        if unsafe { GetCursorPos(&raw mut point) } == 0 {
+            return Err(PlatformError::InputInjection(
+                std::io::Error::last_os_error().to_string(),
+            ));
+        }
+        Ok(Some((point.x as f32, point.y as f32)))
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]

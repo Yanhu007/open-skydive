@@ -394,6 +394,9 @@ pub enum ClientEvent {
         submission_id: String,
         /// User or host natural-language instruction.
         text: String,
+        /// Observation metadata is never part of the instruction matched by the instant router.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        desktop_state: Option<String>,
         /// Act vs. visual guide mode.
         mode: ExecutionMode,
         /// If `true`, refine the current goal and preempt unexecuted commands from its old batch.
@@ -522,6 +525,7 @@ mod tests {
             steer: true,
             partial: false,
             target_os: Some("windows".to_owned()),
+            desktop_state: None,
         };
         let cli_json = serde_json::to_string(&cli).unwrap();
         assert!(cli_json.contains("\"type\":\"input.text.append\""));

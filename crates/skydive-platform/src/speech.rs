@@ -1,9 +1,12 @@
 //! Bounded, utterance-scoped PCM windowing and transcript reconciliation.
 
-use crate::voice::{NoiseEscapingVad, STT_SAMPLE_RATE_16K, VadConfig, VadDecision};
+use tokio::task::JoinSet;
+
+use crate::traits::PlatformError;
+use crate::voice::{LocalSttClient, NoiseEscapingVad, STT_SAMPLE_RATE_16K, VadConfig, VadDecision};
 
 pub const FRAME_SAMPLES: usize = STT_SAMPLE_RATE_16K as usize / 50;
-const FRAME_MS: u64 = 20;
+pub const FRAME_MS: u64 = 20;
 const PARTIAL_MS: u64 = 320;
 const MAX_SAMPLES: usize = STT_SAMPLE_RATE_16K as usize * 30;
 
@@ -20,6 +23,57 @@ pub struct RecognitionRequest {
     pub samples: Vec<i16>,
 }
 
+/// The microphone and recorded replay use the same bounded recognition queue:
+/// one running request, one replaceable prefix, and no wait behind a stale partial.
+#[derive(Debug, Default)]
+pub struct RecognitionQueue {
+    jobs: JoinSet<(SpeechRevision, Result<String, PlatformError>)>,
+    pending: Option<(LocalSttClient, RecognitionRequest)>,
+}
+
+impl RecognitionQueue {
+    pub fn clear(&mut self) {
+        self.jobs = JoinSet::new();
+        self.pending = None;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+
+    pub fn submit(&mut self, stt: &LocalSttClient, request: RecognitionRequest) {
+        if request.key.speech_end_ms.is_some() {
+            self.clear();
+        }
+        if self.jobs.is_empty() {
+            self.start(stt.clone(), request);
+        } else {
+            self.pending = Some((stt.clone(), request));
+        }
+    }
+
+    fn start(&mut self, stt: LocalSttClient, request: RecognitionRequest) {
+        self.jobs.spawn(async move {
+            let result = stt.transcribe_pcm16(&request.samples).await;
+            (request.key, result)
+        });
+    }
+
+    pub async fn receive(&mut self) -> Result<(SpeechRevision, String), String> {
+        let (key, text) = self
+            .jobs
+            .join_next()
+            .await
+            .ok_or("No pending recognition request")?
+            .map_err(|err| format!("Speech worker failed: {err}"))?;
+        let text = text.map_err(|err| err.to_string())?;
+        if let Some((stt, request)) = self.pending.take() {
+            self.start(stt, request);
+        }
+        Ok((key, text))
+    }
+}
+
 #[derive(Debug)]
 pub enum SpeechEvent {
     Onset { utterance: u64, start_ms: u64 },
@@ -32,6 +86,18 @@ pub enum Transcript {
     Preview(String),
     Final { text: String, end_ms: u64 },
     Noise,
+}
+
+/// Only an explicit, complete stop directive is a hard stop. Substrings inside
+/// corrections, quotes or negations are ordinary instructions.
+pub fn is_stop_directive(text: &str) -> bool {
+    matches!(
+        text.trim()
+            .trim_end_matches(['.', '!'])
+            .to_ascii_lowercase()
+            .as_str(),
+        "stop" | "stop now" | "cancel" | "cancel task"
+    )
 }
 
 #[derive(Debug)]

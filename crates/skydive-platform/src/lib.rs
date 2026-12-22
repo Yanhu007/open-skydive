@@ -55,8 +55,8 @@ pub use coordinates::{
     magnetic_snap_logical,
 };
 pub use executor::{
-    ClickPacingObserver, ClientExecutor, CommandObserver, ExecutorConfig, ExecutorOutcome,
-    ExecutorStatus,
+    ClickPacingObserver, ClientExecutor, CommandObserver, EventObserver, ExecutorConfig,
+    ExecutorEvent, ExecutorOutcome, ExecutorStatus,
 };
 pub use hotkey::{GlobalHotkeyGuard, GlobalHotkeySpec};
 pub use ink_tracking::{AnchoredAnnotation, InkTracker, transform_command_for_window};

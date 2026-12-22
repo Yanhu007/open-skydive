@@ -324,7 +324,9 @@
     },
     showGuardianCard(checkId, explanation, x, y) {
       state.activeCheckId = checkId;
-      guardianReason.textContent = explanation;
+      // The OS overlay stays click-through. Live decisions belong to the HUD.
+      guardianCard.querySelector(".guardian-actions").style.display = taskId ? "none" : "";
+      guardianReason.textContent = taskId ? `${explanation} Review in the HUD.` : explanation;
       guardianCard.style.left = `${Math.min(window.innerWidth - 360, Math.max(16, toPxX(x ?? 500)))}px`;
       guardianCard.style.top = `${Math.min(window.innerHeight - 140, Math.max(64, toPxY(y ?? 300)))}px`;
       guardianCard.classList.remove("hidden");
@@ -365,6 +367,9 @@
         window.__SKYDIVE_OVERLAY__.clear();
       } else if (ev.kind === "guardian_prompt") {
         window.__SKYDIVE_OVERLAY__.showGuardianCard(ev.check_id, ev.explanation);
+      } else if (ev.kind === "guardian_dismissed") {
+        state.activeCheckId = null;
+        guardianCard.classList.add("hidden");
       } else if (ev.kind === "click_pacing" && ev.point) {
         window.__SKYDIVE_OVERLAY__.showClickPacing(ev.point.x, ev.point.y, ev.label, ev.duration_ms);
       } else if (ev.kind === "update_anchored_annotations" && Array.isArray(ev.annotations)) {

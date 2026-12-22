@@ -64,6 +64,7 @@ pub enum DesktopUiEvent {
         /// Human-readable policy explanation.
         explanation: String,
     },
+    GuardianDismissed,
     /// Displays a lightweight near-cursor `ClickPacing` countdown ring before committing a
     /// medium-risk click (physical pointer movement or `Esc` cancels immediately).
     ClickPacing {
@@ -108,7 +109,9 @@ pub struct DesktopTasks {
     speed: Arc<Mutex<CursorSpeed>>,
     interrupted: Arc<AtomicBool>,
     input_epoch: Arc<AtomicU64>,
+    speech_hold: Arc<AtomicBool>,
     speech_end: Arc<AtomicU64>,
+    approval: Arc<Mutex<Option<(String, String)>>>,
     unavailable: Option<String>,
 }
 
@@ -137,7 +140,9 @@ impl DesktopTasks {
                 speed: Arc::new(Mutex::new(CursorSpeed::Balanced)),
                 interrupted: Arc::new(AtomicBool::new(false)),
                 input_epoch: Arc::new(AtomicU64::new(0)),
+                speech_hold: Arc::new(AtomicBool::new(false)),
                 speech_end: Arc::new(AtomicU64::new(0)),
+                approval: Arc::new(Mutex::new(None)),
                 unavailable,
             },
             rx,
@@ -172,11 +177,22 @@ impl DesktopTasks {
 
     pub fn invalidate_speech(&self) {
         self.input_epoch.fetch_add(1, Ordering::AcqRel);
+        self.speech_hold.store(false, Ordering::Release);
         self.speech_end.store(0, Ordering::Release);
     }
 
+    /// An interrupted utterance is not evidence of silence. Leave the goal
+    /// explicitly paused for the user, rather than silently resuming it.
+    pub fn end_listening(&self) -> Option<DesktopUiEvent> {
+        if self.speech_hold.swap(false, Ordering::AcqRel) {
+            return self.yield_to_human(YieldAction::PauseForHuman);
+        }
+        self.input_epoch.fetch_add(1, Ordering::AcqRel);
+        None
+    }
+
     pub fn speech_onset(&self, start_ms: u64) -> Result<Option<SpeechTarget>, String> {
-        let epoch = self.input_epoch.load(Ordering::Acquire);
+        let epoch = self.input_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         let task_id = self.active_id();
         if let Some(id) = &task_id {
             if self.interrupted.load(Ordering::Acquire) {
@@ -188,6 +204,7 @@ impl DesktopTasks {
                     speech_start_ntp_ms: start_ms,
                 },
             )?;
+            self.speech_hold.store(true, Ordering::Release);
         }
         Ok(Some(SpeechTarget {
             epoch,
@@ -211,29 +228,23 @@ impl DesktopTasks {
         if !self.speech_is_current(&target) {
             return Ok(());
         }
-        let Some((text, end_ms)) = transcript else {
-            if let Some(id) = target.task_id {
-                self.send(&id, ClientEvent::SessionResume)?;
+        match (target.task_id, transcript) {
+            (Some(id), None) => self.send(&id, ClientEvent::SessionResume)?,
+            (id, Some((text, _))) if skydive_platform::speech::is_stop_directive(&text) => {
+                if let Some(id) = id {
+                    self.stop(Some(&id))?;
+                }
             }
-            return Ok(());
-        };
-        if matches!(
-            text.trim_end_matches(['.', '!'])
-                .to_ascii_lowercase()
-                .as_str(),
-            "stop" | "stop now" | "cancel" | "cancel task"
-        ) {
-            if let Some(id) = target.task_id {
-                self.send(&id, ClientEvent::SessionStop)?;
+            (Some(id), Some((text, end_ms))) => {
+                self.speech_end.store(end_ms, Ordering::Release);
+                self.controls.steer(&id, text)?;
             }
-            return Ok(());
+            (None, Some((text, end_ms))) => {
+                self.start(text, target.onset, end_ms)?;
+            }
+            (None, None) => {}
         }
-        self.speech_end.store(end_ms, Ordering::Release);
-        if let Some(id) = target.task_id {
-            self.controls.steer(&id, text)?;
-        } else {
-            self.start(text, target.onset)?;
-        }
+        self.speech_hold.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -249,22 +260,26 @@ impl DesktopTasks {
         if text.trim().is_empty() {
             return Err("Empty desktop instruction".into());
         }
-        self.invalidate_speech();
         if let Some(id) = task_id {
             self.controls.steer(id, text)?;
+            self.clear_approval();
             self.resume(id)?;
             return Ok(id.to_owned());
         }
-        self.start(text, None)
+        self.start(text, None, 0)
     }
 
     fn start(
         &self,
         text: String,
         onset: Option<skydive_proto::ContextFrame>,
+        end_ms: u64,
     ) -> Result<String, String> {
         let id = format!("desktop-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let lease = self.controls.claim(id.clone(), ExecutionMode::Act)?;
+        self.clear_approval();
+        self.invalidate_speech();
+        self.speech_end.store(end_ms, Ordering::Release);
         self.interrupted.store(false, Ordering::Release);
         self.jobs
             .try_send(DesktopGoal { lease, text, onset })
@@ -276,13 +291,119 @@ impl DesktopTasks {
         self.controls.send(id, event).map_err(str::to_owned)
     }
 
-    pub fn resume(&self, id: &str) -> Result<(), String> {
+    fn check_task(&self, id: &str) -> Result<(), String> {
         if self.active_id().as_deref() != Some(id) {
             return Err("Task is no longer active".into());
+        }
+        Ok(())
+    }
+
+    pub fn pause(&self, id: &str) -> Result<(), String> {
+        self.check_task(id)?;
+        self.invalidate_speech();
+        self.interrupted.store(true, Ordering::Release);
+        self.send(id, ClientEvent::SessionPause)
+    }
+
+    pub fn stop(&self, id: Option<&str>) -> Result<(), String> {
+        if id != self.active_id().as_deref() {
+            return Err("Task is no longer active".into());
+        }
+        self.invalidate_speech();
+        self.interrupted.store(true, Ordering::Release);
+        if let Some(id) = id {
+            self.send(id, ClientEvent::SessionStop)?;
+        } else {
+            self.controls.interrupt(true)?;
+        }
+        Ok(())
+    }
+
+    pub fn resume(&self, id: &str) -> Result<(), String> {
+        self.check_task(id)?;
+        if self
+            .approval
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+        {
+            return Err("Resolve the approval before resuming".into());
         }
         self.invalidate_speech();
         self.interrupted.store(false, Ordering::Release);
         self.send(id, ClientEvent::SessionResume)
+    }
+
+    fn clear_approval(&self) {
+        self.approval
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
+
+    pub fn on_control(&self, id: &str, event: &ServerEvent) -> Option<DesktopUiEvent> {
+        if self.active_id().as_deref() != Some(id) {
+            return None;
+        }
+        if event.cancelled_batch().is_some() {
+            self.clear_approval();
+            return Some(DesktopUiEvent::ClearOverlay);
+        }
+        if let ServerEvent::ComputerSafetyFinished {
+            check_id,
+            outcome: SafetyOutcome::ConfirmRequired,
+            explanation,
+            ..
+        } = event
+        {
+            // The queue is held until an explicit decision. Moving to the
+            // approval buttons must not cause an automatic resume.
+            self.interrupted.store(true, Ordering::Release);
+            *self
+                .approval
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some((id.to_owned(), check_id.clone()));
+            return Some(DesktopUiEvent::GuardianPrompt {
+                check_id: check_id.clone(),
+                explanation: explanation.clone(),
+            });
+        }
+        None
+    }
+
+    pub fn decide(
+        &self,
+        id: &str,
+        check_id: String,
+        approved: bool,
+        scope: ApprovalScope,
+    ) -> Result<(), String> {
+        self.check_task(id)?;
+        let mut pending = self
+            .approval
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !pending
+            .as_ref()
+            .is_some_and(|(task, check)| task == id && check == &check_id)
+        {
+            return Err("Approval is no longer active".into());
+        }
+        self.interrupted.store(!approved, Ordering::Release);
+        if let Err(err) = self.send(
+            id,
+            ClientEvent::ComputerSafetyDecision {
+                check_id,
+                approved,
+                scope,
+            },
+        ) {
+            self.interrupted.store(true, Ordering::Release);
+            return Err(err);
+        }
+        pending.take();
+        Ok(())
     }
 
     pub fn yield_to_human(&self, action: YieldAction) -> Option<DesktopUiEvent> {
@@ -294,14 +415,10 @@ impl DesktopTasks {
         if self.interrupted.swap(true, Ordering::AcqRel) && !aborted {
             return None;
         }
-        let id = self.active_id()?;
-        let event = if aborted {
-            ClientEvent::SessionStop
-        } else {
-            ClientEvent::SessionPause
-        };
-        if let Err(err) = self.send(&id, event) {
-            tracing::warn!(%err, "desktop control was not delivered");
+        match self.controls.interrupt(aborted) {
+            Ok(false) => return None,
+            Ok(true) => {}
+            Err(err) => tracing::warn!(%err, "desktop control was not delivered"),
         }
         Some(DesktopUiEvent::HumanYield { aborted })
     }
@@ -350,6 +467,7 @@ impl DesktopCommandHandle {
                 steer,
                 partial: false,
                 target_os: Some(std::env::consts::OS.to_owned()),
+                desktop_state: None,
             })
             .await
             .map_err(|_| TransportError::Closed)
@@ -417,7 +535,8 @@ impl DesktopSessionController {
     /// Spawns an embedded local Sidecar [`SessionActor`] and completes its handshake.
     pub async fn spawn_sidecar(session_id: impl Into<String>, runner: Arc<dyn TurnRunner>) -> Self {
         let (mut client, server) = in_memory_pair(DEFAULT_CONTROL_CAPACITY);
-        let actor = SessionActor::new(SessionConfig::sidecar(session_id), server, runner);
+        let actor = SessionActor::new(SessionConfig::sidecar(session_id), server, runner)
+            .with_interactive_approvals();
         tokio::spawn(async move {
             let _ = actor.run().await;
         });
@@ -476,6 +595,7 @@ impl DesktopSessionController {
                 steer,
                 partial: false,
                 target_os: Some(std::env::consts::OS.to_owned()),
+                desktop_state: None,
             })
             .await
     }

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use skydive_proto::{
     ClientEvent, CommandBody, CommandExecutionResult, CommandTiming, CommandUpdateOp, ContextFrame,
-    CoordMode, ExecutionMode, NackReason, Point, SafetyOutcome, ServerEvent,
+    CoordMode, ExecutionMode, MouseButton, NackReason, Point, SafetyOutcome, ServerEvent,
 };
 use skydive_transport::ClientTransport;
 use tokio::sync::Notify;
@@ -125,8 +125,23 @@ impl Default for ExecutorConfig {
 /// the virtual cursor and annotations in real time).
 pub type CommandObserver = Arc<dyn Fn(&CommandBody) + Send + Sync>;
 
+/// Passive instrumentation; the executor remains the only owner of the event stream.
+#[derive(Clone, Copy, Debug)]
+pub enum ExecutorEvent<'a> {
+    Received(&'a ServerEvent),
+    Applied(&'a CommandBody),
+}
+
+pub type EventObserver = Arc<dyn Fn(ExecutorEvent<'_>) + Send + Sync>;
+
 /// Callback invoked when lightweight `ClickPacing` begins a pre-click countdown near a target.
 pub type ClickPacingObserver = Arc<dyn Fn(Point, &str, u32) + Send + Sync>;
+
+#[derive(Clone, Copy)]
+enum Activation {
+    Click(MouseButton, Point),
+    Space,
+}
 
 /// Multi-step client execution engine for `open-skydive`.
 pub struct ClientExecutor {
@@ -139,8 +154,10 @@ pub struct ClientExecutor {
     capture: Option<Arc<dyn ScreenCaptureProvider>>,
     settlement: SettlementDetector,
     decision_frame: Option<CapturedRgbaFrame>,
+    decision_generation: u64,
+    request_crop: bool,
     onset: Option<ContextFrame>,
-    unconfirmed: Option<CommandBody>,
+    unconfirmed: Option<Activation>,
     human_interrupted: Arc<AtomicBool>,
     interactive_pause: bool,
     speech_end_ms: Option<Arc<AtomicU64>>,
@@ -152,6 +169,8 @@ pub struct ClientExecutor {
     trace_logger: Option<Arc<SessionTraceLogger>>,
     last_opened_uri: Option<String>,
     command_observer: Option<CommandObserver>,
+    event_observer: Option<EventObserver>,
+    isolated: bool,
     click_pacing_observer: Option<ClickPacingObserver>,
 }
 
@@ -186,6 +205,8 @@ impl ClientExecutor {
             capture,
             settlement: SettlementDetector::default(),
             decision_frame: None,
+            decision_generation: 0,
+            request_crop: false,
             onset: None,
             unconfirmed: None,
             human_interrupted: Arc::new(AtomicBool::new(false)),
@@ -199,6 +220,8 @@ impl ClientExecutor {
             trace_logger: None,
             last_opened_uri: None,
             command_observer: None,
+            event_observer: None,
+            isolated: false,
             click_pacing_observer: None,
         }
     }
@@ -245,6 +268,20 @@ impl ClientExecutor {
         self
     }
 
+    #[must_use]
+    pub fn with_event_observer(mut self, observer: EventObserver) -> Self {
+        self.event_observer = Some(observer);
+        self
+    }
+
+    /// For simulated or remote desktops with their own providers. Never discover,
+    /// focus or launch an application on the machine running this executor.
+    #[must_use]
+    pub const fn with_isolated_desktop(mut self) -> Self {
+        self.isolated = true;
+        self
+    }
+
     /// Returns a shared flag that `PhysicalInputMonitor` sets on `< 5 ms` human yield / double-`Esc`.
     pub fn human_interrupt_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.human_interrupted)
@@ -258,11 +295,12 @@ impl ClientExecutor {
         self
     }
 
-    /// A HUD can resume the same task after physical takeover. Headless hosts still
-    /// return `PausedByUser` so their caller never waits for an absent UI.
+    /// Pair a live HUD with an actor configured for interactive approvals. Headless
+    /// hosts instead return `PausedByUser` or `NeedsConfirmation` without waiting.
     #[must_use]
-    pub const fn with_interactive_pause(mut self) -> Self {
+    pub fn with_interactive_controls(mut self, observer: EventObserver) -> Self {
         self.interactive_pause = true;
+        self.event_observer = Some(observer);
         self
     }
 
@@ -330,7 +368,9 @@ impl ClientExecutor {
 
         transport.drain_stale_events();
         self.decision_frame = None;
+        self.request_crop = false;
         self.unconfirmed = None;
+        self.last_compacted_nodes.clear();
         let mut observed_cutoff = transport.cancelled_through();
         let mut latest_webp = self.capture_and_push_frame(transport);
         if self.capture.is_some() && latest_webp.is_none() {
@@ -344,12 +384,12 @@ impl ClientExecutor {
                 Vec::new(),
             );
         }
-        let initial_text = self.enrich_goal_with_desktop_state(goal);
         if let Err(err) = transport
             .send_event(ClientEvent::InputTextAppend {
                 client_event_id: "exec-ev-1".to_owned(),
                 submission_id: "exec-sub-1".to_owned(),
-                text: initial_text,
+                text: goal.to_owned(),
+                desktop_state: self.desktop_state(),
                 mode,
                 steer: false,
                 partial: false,
@@ -387,6 +427,9 @@ impl ClientExecutor {
                 if batch_seq < current_batch_seq {
                     continue;
                 }
+                if let Some(observer) = &self.event_observer {
+                    observer(ExecutorEvent::Received(&event));
+                }
                 if current_batch_seq != 0
                     && let Err(err) = self.injector.release_all()
                 {
@@ -402,16 +445,31 @@ impl ClientExecutor {
                 }
                 batch_results.clear();
                 observation = None;
+                self.request_crop = false;
                 self.onset = None;
                 if let ServerEvent::ComputerCommands { updates, .. } = &event
-                    && updates.iter().any(|u| u.input_video_capture_ntp_ms > 0)
+                    && let Some(start_ms) = updates
+                        .iter()
+                        .map(|u| u.input_video_capture_ntp_ms)
+                        .find(|ms| *ms > 0)
                     && let Some(scope) = self.capture_scope(self.config.display_id)
                 {
-                    match scope
-                        .sample(true)
-                        .await
-                        .and_then(|f| preview(&thumbnail(&f), scope.generation, true))
+                    // A delayed VAD notification can arrive after the screen has already
+                    // changed. Prefer a nearby pre-onset frame over a late pull.
+                    let anchor = if let Some(prior) = &self.decision_frame
+                        && self.decision_generation == scope.generation
+                        && prior.display_id == scope.display_id
+                        && prior.capture_ntp_ms <= start_ms
+                        && start_ms - prior.capture_ntp_ms <= 100
                     {
+                        preview(prior, scope.generation, true)
+                    } else {
+                        scope
+                            .sample(true)
+                            .await
+                            .and_then(|f| preview(&thumbnail(&f), scope.generation, true))
+                    };
+                    match anchor {
                         Ok(anchor) => self.onset = Some(anchor),
                         Err(err) => tracing::warn!(%err, "speech onset preview unavailable"),
                     }
@@ -427,6 +485,18 @@ impl ClientExecutor {
                 && !matches!(event, ServerEvent::SessionClosed { .. })
             {
                 continue;
+            }
+            if nacked_batch_seq.is_some()
+                && matches!(
+                    event,
+                    ServerEvent::ComputerSafetyStarted { .. }
+                        | ServerEvent::ComputerSafetyFinished { .. }
+                )
+            {
+                continue;
+            }
+            if let Some(observer) = &self.event_observer {
+                observer(ExecutorEvent::Received(&event));
             }
             // A nack can now stop the producer before telemetry. Charge it once on the
             // recovery request, whether or not a trailing telemetry event was queued.
@@ -483,11 +553,47 @@ impl ClientExecutor {
                             observation = self.observe(true);
                         }
                         if let CommandBody::Done { summary } = cmd {
-                            latest_webp = self.capture_and_push_frame(transport);
+                            // An instant route or local verification can end the turn
+                            // before the usual telemetry / command-results exchange.
+                            if let Some(job) = observation.take() {
+                                let settled = tokio::select! {
+                                    biased;
+                                    () = transport.batch_cancelled(batch_seq) => break,
+                                    result = self.finish_observation(transport, Some(job)) => result,
+                                };
+                                match settled {
+                                    Ok((_, webp)) => latest_webp = webp,
+                                    Err(err) => {
+                                        let _ = self.injector.release_all();
+                                        return self.finish_outcome(
+                                            ExecutorStatus::Failed,
+                                            err.to_string(),
+                                            total_steps,
+                                            started,
+                                            latest_webp,
+                                            overlay_commands,
+                                            trace,
+                                        );
+                                    }
+                                }
+                            } else if self.capture.is_some() {
+                                latest_webp = self.capture_and_push_frame(transport);
+                            }
                             if batch_seq <= transport.cancelled_through() {
                                 break;
                             }
                             let _ = self.injector.release_all();
+                            if self.capture.is_some() && latest_webp.is_none() {
+                                return self.finish_outcome(
+                                    ExecutorStatus::Failed,
+                                    "No authorized final screen observation".into(),
+                                    total_steps,
+                                    started,
+                                    None,
+                                    overlay_commands,
+                                    trace,
+                                );
+                            }
                             return self.finish_outcome(
                                 ExecutorStatus::Completed,
                                 summary,
@@ -588,25 +694,22 @@ impl ClientExecutor {
                         }
 
                         let exec_start = Instant::now();
-                        let command_start_ms = current_unix_ms();
                         if let Some(observer) = &self.command_observer {
                             observer(&cmd);
                         }
                         let frontmost_app = self.observe_frontmost_app();
                         let focused_pw = self.is_focused_password();
                         let dsl_line = sanitize_command_for_log(&cmd, focused_pw);
-                        let res = if self
-                            .unconfirmed
-                            .as_ref()
-                            .is_some_and(|prev| repeats_activation(prev, &cmd))
+                        let res = if matches!(self.unconfirmed, Some(Activation::Space))
+                            && matches!(&cmd, CommandBody::Press { key } if key.eq_ignore_ascii_case("space"))
                         {
                             Err(PlatformError::StaleTarget)
                         } else if mode == ExecutionMode::DryRun {
                             match &cmd {
-                                CommandBody::Inspect => {
-                                    self.send_inspect_result(&upd.id, transport).await;
-                                    Ok(None)
-                                }
+                                CommandBody::Inspect => self
+                                    .send_inspect_result(&upd.id, transport, false)
+                                    .await
+                                    .map(|()| None),
                                 CommandBody::Label { .. }
                                 | CommandBody::Box { .. }
                                 | CommandBody::Circle { .. }
@@ -655,21 +758,35 @@ impl ClientExecutor {
                         match res {
                             Ok(snapped_point) => {
                                 if mode == ExecutionMode::Act && cmd.mutates_desktop() {
-                                    let activation = matches!(
-                                        cmd,
-                                        CommandBody::Click { .. }
-                                            | CommandBody::ClickElement { .. }
-                                    ) || matches!(&cmd, CommandBody::Press { key } if key.eq_ignore_ascii_case("space"));
-                                    observation = self.observe(activation);
-                                    self.unconfirmed =
-                                        (activation && observation.is_some()).then(|| cmd.clone());
+                                    let applied_ms = current_unix_ms();
+                                    if let Some(observer) = &self.event_observer {
+                                        observer(ExecutorEvent::Applied(&cmd));
+                                    }
+                                    let activation = match &cmd {
+                                        CommandBody::Click { button, .. }
+                                        | CommandBody::ClickElement { button, .. } => self
+                                            .mapper
+                                            .from_global_logical(
+                                                self.config.display_id,
+                                                self.last_cursor_logical.0,
+                                                self.last_cursor_logical.1,
+                                            )
+                                            .map(|p| Activation::Click(*button, p)),
+                                        CommandBody::Press { key }
+                                            if key.eq_ignore_ascii_case("space") =>
+                                        {
+                                            Some(Activation::Space)
+                                        }
+                                        _ => None,
+                                    };
+                                    observation = self.observe(activation.is_some());
+                                    self.unconfirmed = observation.as_ref().and(activation);
                                     if let Some(clock) = &self.speech_end_ms
                                         && let end @ 1.. = clock.swap(0, Ordering::AcqRel)
                                     {
-                                        speech_to_action = i64::try_from(
-                                            i128::from(command_start_ms) - i128::from(end),
-                                        )
-                                        .ok();
+                                        speech_to_action =
+                                            i64::try_from(i128::from(applied_ms) - i128::from(end))
+                                                .ok();
                                     }
                                 }
                                 trace.push(format!("{dsl_line} -> ok ({exec_ms}ms)"));
@@ -759,14 +876,29 @@ impl ClientExecutor {
                     }
                 }
                 ServerEvent::ComputerInspectStarted { id, .. } => {
-                    self.send_inspect_result(&id, transport).await;
+                    if let Err(err) = self.send_inspect_result(&id, transport, true).await {
+                        let _ = self.injector.release_all();
+                        return self.finish_outcome(
+                            ExecutorStatus::Failed,
+                            err.to_string(),
+                            total_steps,
+                            started,
+                            latest_webp,
+                            overlay_commands,
+                            trace,
+                        );
+                    }
                 }
                 ServerEvent::ComputerSafetyFinished {
                     outcome,
                     explanation,
                     ..
                 } => match outcome {
+                    SafetyOutcome::ConfirmRequired if self.interactive_pause => {
+                        let _ = self.injector.release_all();
+                    }
                     SafetyOutcome::ConfirmRequired => {
+                        let _ = self.injector.release_all();
                         return self.finish_outcome(
                             ExecutorStatus::NeedsConfirmation,
                             explanation,
@@ -778,6 +910,7 @@ impl ClientExecutor {
                         );
                     }
                     SafetyOutcome::Blocked => {
+                        let _ = self.injector.release_all();
                         return self.finish_outcome(
                             ExecutorStatus::Blocked,
                             explanation,
@@ -813,6 +946,7 @@ impl ClientExecutor {
                                     client_event_id: reminder_id.clone(),
                                     submission_id: reminder_id,
                                     text: reminder,
+                                    desktop_state: None,
                                     mode,
                                     steer: true,
                                     partial: false,
@@ -980,18 +1114,37 @@ impl ClientExecutor {
     ) -> Result<Option<Point>, PlatformError> {
         // Synchronous accessibility calls can outlast a cancellation on another thread.
         // Recheck at the commit point, not just when the command was dequeued.
+        let interrupted = self.human_interrupted.clone();
         let check_batch = || {
             if batch_seq <= transport.cancelled_through() {
                 return Err(PlatformError::InputInjection(
                     "batch cancelled before input dispatch".to_owned(),
                 ));
             }
+            if interrupted.load(Ordering::Acquire) {
+                return Err(PlatformError::InputInjection(
+                    "physical input before dispatch".into(),
+                ));
+            }
             Ok(())
         };
+        if self.isolated
+            && matches!(
+                cmd,
+                CommandBody::OpenApp { .. }
+                    | CommandBody::FocusApp { .. }
+                    | CommandBody::OpenUri { .. }
+            )
+        {
+            return Err(PlatformError::Unsupported(
+                "native app actions on an isolated desktop",
+            ));
+        }
         match cmd {
             CommandBody::Move { point } => {
                 if let Some((gx, gy)) = self.handle_composed_switch_or_map(*point)? {
                     self.last_cursor_logical = (gx, gy);
+                    check_batch()?;
                     self.injector.move_cursor(gx, gy)?;
                 }
                 Ok(None)
@@ -1011,23 +1164,21 @@ impl ClientExecutor {
                         CoordMode::Normalized1000,
                     ) {
                         self.last_cursor_logical = (gx, gy);
+                        check_batch()?;
                         self.injector.move_cursor(gx, gy)?;
                     }
                     let _ = self.capture_and_push_frame(transport);
                     return Ok(None);
                 }
                 let target_logical = match point {
-                    Some(pt) => {
-                        let (gx, gy) = self.map_point(*pt)?;
-                        self.last_cursor_logical = (gx, gy);
-                        Some((gx, gy))
-                    }
-                    None => None,
+                    Some(pt) => Some(self.map_point(*pt)?),
+                    None => self.injector.cursor_position()?,
                 };
 
                 let mut snapped_out = None;
                 let mut hit_node = None;
                 let final_logical = if let Some((gx, gy)) = target_logical {
+                    self.last_cursor_logical = (gx, gy);
                     if let Some(a11y) = &self.accessibility
                         && let Ok(Some(node)) = a11y.element_at_point(gx, gy)
                     {
@@ -1080,11 +1231,14 @@ impl ClientExecutor {
                     }
                 }
 
-                self.check_target(final_logical.unwrap_or(self.last_cursor_logical))
-                    .await?;
+                self.check_target(
+                    final_logical.unwrap_or(self.last_cursor_logical),
+                    Some(*button),
+                )
+                .await?;
                 check_batch()?;
                 if self.config.background_first_dispatch
-                    && *button == skydive_proto::MouseButton::Left
+                    && *button == MouseButton::Left
                     && let Some((gx, gy)) = final_logical
                     && let Some(a11y) = &self.accessibility
                     && a11y.try_background_invoke(gx, gy).unwrap_or(false)
@@ -1101,9 +1255,9 @@ impl ClientExecutor {
                 let cx = (node.bounds.x as f32) + (node.bounds.width as f32) * 0.5;
                 let cy = (node.bounds.y as f32) + (node.bounds.height as f32) * 0.5;
                 self.last_cursor_logical = (cx, cy);
-                self.check_target((cx, cy)).await?;
+                self.check_target((cx, cy), Some(*button)).await?;
                 check_batch()?;
-                if *button == skydive_proto::MouseButton::Left
+                if *button == MouseButton::Left
                     && let Some(a11y) = &self.accessibility
                     && a11y.try_background_invoke(cx, cy).unwrap_or(false)
                 {
@@ -1122,10 +1276,9 @@ impl ClientExecutor {
                 let cx = (node.bounds.x as f32) + (node.bounds.width as f32) * 0.5;
                 let cy = (node.bounds.y as f32) + (node.bounds.height as f32) * 0.5;
                 self.last_cursor_logical = (cx, cy);
-                self.check_target((cx, cy)).await?;
+                self.check_target((cx, cy), None).await?;
                 check_batch()?;
-                self.injector
-                    .click(skydive_proto::MouseButton::Left, Some((cx, cy)))?;
+                self.injector.click(MouseButton::Left, Some((cx, cy)))?;
                 Ok(self
                     .mapper
                     .from_global_logical(self.config.display_id, cx, cy))
@@ -1144,18 +1297,17 @@ impl ClientExecutor {
                 let cx = (node.bounds.x as f32) + (node.bounds.width as f32) * 0.5;
                 let cy = (node.bounds.y as f32) + (node.bounds.height as f32) * 0.5;
                 self.last_cursor_logical = (cx, cy);
-                self.check_target((cx, cy)).await?;
+                self.check_target((cx, cy), None).await?;
                 check_batch()?;
-                self.injector
-                    .click(skydive_proto::MouseButton::Left, Some((cx, cy)))?;
+                self.injector.click(MouseButton::Left, Some((cx, cy)))?;
                 check_batch()?;
                 if let Some(a11y) = &self.accessibility
                     && a11y.try_background_set_value(content)?
                 {
                     return Ok(None);
                 }
-                let _period_guard =
-                    crate::input_guards::PeriodSubstitutionGuard::enter_for_text(content);
+                let _period_guard = (!self.isolated)
+                    .then(|| crate::input_guards::PeriodSubstitutionGuard::enter_for_text(content));
                 check_batch()?;
                 self.injector.inject_unicode_text(content)?;
                 Ok(None)
@@ -1163,7 +1315,7 @@ impl ClientExecutor {
             CommandBody::Drag { from, to } => {
                 let (fx, fy) = self.map_point(*from)?;
                 let (tx, ty) = self.map_point(*to)?;
-                self.check_target((fx, fy)).await?;
+                self.check_target((fx, fy), None).await?;
                 check_batch()?;
                 self.injector.move_cursor(fx, fy)?;
                 check_batch()?;
@@ -1174,7 +1326,9 @@ impl ClientExecutor {
             CommandBody::Scroll { dy, dx } => {
                 // Ensure the cursor is inside the foreground window before scrolling so
                 // wheel events always land on the active window rather than an unfocused corner.
-                if let Some((l, t, r, b)) = frontmost_window_rect() {
+                if !self.isolated
+                    && let Some((l, t, r, b)) = frontmost_window_rect()
+                {
                     let (cx, cy) = self.last_cursor_logical;
                     let inside = cx >= (l as f32)
                         && cx <= (r as f32)
@@ -1206,8 +1360,8 @@ impl ClientExecutor {
                 {
                     return Ok(None);
                 }
-                let _period_guard =
-                    crate::input_guards::PeriodSubstitutionGuard::enter_for_text(content);
+                let _period_guard = (!self.isolated)
+                    .then(|| crate::input_guards::PeriodSubstitutionGuard::enter_for_text(content));
                 check_batch()?;
                 self.injector.inject_unicode_text(content)?;
                 Ok(None)
@@ -1219,13 +1373,16 @@ impl ClientExecutor {
                         .map(|s| s.trim().to_owned())
                         .filter(|s| !s.is_empty())
                         .collect();
+                    check_batch()?;
                     self.injector.hotkey(&parts)?;
                 } else {
+                    check_batch()?;
                     self.injector.press_key(key)?;
                 }
                 Ok(None)
             }
             CommandBody::Hotkey { keys } => {
+                check_batch()?;
                 self.injector.hotkey(keys)?;
                 // Give OS shell launchers (e.g. Win+R Run dialog) time to open & take focus
                 // before any immediately following `text` command in the same batch.
@@ -1282,9 +1439,11 @@ impl ClientExecutor {
             }
             CommandBody::OpenApp { target } => {
                 let focus_hint = app_focus_title_hint(target);
+                check_batch()?;
                 if focus_window_by_title(focus_hint) {
                     tokio::time::sleep(Duration::from_millis(120)).await;
                 } else {
+                    check_batch()?;
                     launch_os_target(target, false)?;
                     if !self.wait_for_window_and_focus(focus_hint, 1_500).await {
                         return Err(PlatformError::InputInjection(format!(
@@ -1306,6 +1465,7 @@ impl ClientExecutor {
                 } else {
                     ""
                 };
+                check_batch()?;
                 launch_os_target(uri, true)?;
                 self.last_opened_uri = Some(normalized_uri);
                 if hint.is_empty() {
@@ -1315,10 +1475,11 @@ impl ClientExecutor {
                 }
                 // Automatically attach a bounded UIA snapshot (including below-the-fold Text nodes)
                 // so the next model turn can read page values directly without extra scroll turns.
-                self.send_inspect_result(cmd_id, transport).await;
+                self.send_inspect_result(cmd_id, transport, false).await?;
                 Ok(None)
             }
             CommandBody::FocusApp { title } => {
+                check_batch()?;
                 if !focus_window_by_title(title) {
                     return Err(PlatformError::InputInjection(format!(
                         "no visible window matching `{title}`"
@@ -1332,7 +1493,7 @@ impl ClientExecutor {
                 Ok(None)
             }
             CommandBody::Inspect => {
-                self.send_inspect_result(cmd_id, transport).await;
+                self.send_inspect_result(cmd_id, transport, false).await?;
                 Ok(None)
             }
             CommandBody::Label { .. }
@@ -1442,10 +1603,22 @@ impl ClientExecutor {
             .collect()
     }
 
-    async fn check_target(&self, (x, y): (f32, f32)) -> Result<(), PlatformError> {
+    async fn check_target(
+        &self,
+        (x, y): (f32, f32),
+        button: Option<MouseButton>,
+    ) -> Result<(), PlatformError> {
         let Some(scope) = self.capture_scope(self.config.display_id) else {
             return Ok(());
         };
+        let display = scope.display.ok_or(PlatformError::StaleTarget)?;
+        if !(0.0..f64::from(display.logical_width))
+            .contains(&(f64::from(x) - f64::from(display.origin_x)))
+            || !(0.0..f64::from(display.logical_height))
+                .contains(&(f64::from(y) - f64::from(display.origin_y)))
+        {
+            return Err(PlatformError::StaleTarget);
+        }
         let reference = self
             .decision_frame
             .as_ref()
@@ -1454,17 +1627,20 @@ impl ClientExecutor {
             .mapper
             .from_global_logical(scope.display_id, x, y)
             .ok_or(PlatformError::StaleTarget)?;
+        if let Some(Activation::Click(previous, at)) = self.unconfirmed
+            && button == Some(previous)
+            && (point.x - at.x).abs() <= 8.0
+            && (point.y - at.y).abs() <= 8.0
+        {
+            return Err(PlatformError::StaleTarget);
+        }
         let current = scope.sample(true).await?;
         if current.capture_ntp_ms < reference.capture_ntp_ms
+            || scope.generation != self.decision_generation
             || scope.generation != self.frame_fence.current_generation()
             || target_changed(reference, &thumbnail(&current), point)
         {
             return Err(PlatformError::StaleTarget);
-        }
-        if self.human_interrupted.load(Ordering::Acquire) {
-            return Err(PlatformError::InputInjection(
-                "physical input before dispatch".into(),
-            ));
         }
         Ok(())
     }
@@ -1482,6 +1658,7 @@ impl ClientExecutor {
             .ok()
     }
 
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn publish_frame(
         &mut self,
         transport: &ClientTransport,
@@ -1505,8 +1682,32 @@ impl ClientExecutor {
         }
         self.last_encode_ms = u32::try_from(enc_start.elapsed().as_millis()).unwrap_or(u32::MAX);
         self.multi_display_layout = layout;
-        self.decision_frame = Some(thumbnail(raw));
+        let current = thumbnail(raw);
+        if let (Some(activation), Some(reference)) = (self.unconfirmed, &self.decision_frame) {
+            let changed = match activation {
+                Activation::Click(_, point) => target_changed(reference, &current, point),
+                Activation::Space => reference.rgba != current.rgba,
+            };
+            if changed || self.decision_generation != generation {
+                self.unconfirmed = None;
+            }
+        }
+        self.decision_frame = Some(current);
+        self.decision_generation = generation;
         let webp = payload.webp_bytes.clone();
+        if std::mem::take(&mut self.request_crop) {
+            let cursor = self
+                .mapper
+                .from_global_logical(
+                    raw.display_id,
+                    self.last_cursor_logical.0,
+                    self.last_cursor_logical.1,
+                )
+                .ok_or(PlatformError::StaleTarget)?;
+            let cx = (f64::from(cursor.x) * f64::from(raw.width - 1) / 1000.0).round() as u32;
+            let cy = (f64::from(cursor.y) * f64::from(raw.height - 1) / 1000.0).round() as u32;
+            transport.push_cursor_crop(build_cursor_crop_payload(raw, cx, cy, 256)?);
+        }
         if let Some(onset) = self.onset.take() {
             motion.insert(0, onset);
         }
@@ -1514,21 +1715,19 @@ impl ClientExecutor {
         Ok(webp)
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    async fn send_inspect_result(&mut self, id: &str, transport: &ClientTransport) {
-        if let Some(scope) = self.capture_scope(self.config.display_id)
-            && let Ok(raw) = scope
-                .sample(true)
-                .await
-                .inspect_err(|err| tracing::warn!(%err, "inspect frame held"))
-        {
-            let cx = self.last_cursor_logical.0.max(0.0) as u32;
-            let cy = self.last_cursor_logical.1.max(0.0) as u32;
-            if let Ok(crop) = build_cursor_crop_payload(&raw, cx, cy, 256) {
-                transport.push_cursor_crop(crop);
-            }
-            if let Err(err) = self.publish_frame(transport, &raw, scope.generation, Vec::new()) {
-                tracing::warn!(%err, "inspect frame not published");
+    async fn send_inspect_result(
+        &mut self,
+        id: &str,
+        transport: &ClientTransport,
+        start_turn: bool,
+    ) -> Result<(), PlatformError> {
+        // A streamed inspect cannot replace the decision frame of later commands
+        // in that same batch. Its crop belongs to the next settled observation.
+        if let Some(scope) = self.capture_scope(self.config.display_id) {
+            self.request_crop = true;
+            if start_turn {
+                let raw = scope.sample(true).await?;
+                self.publish_frame(transport, &raw, scope.generation, Vec::new())?;
             }
         }
         let snap = self
@@ -1539,7 +1738,7 @@ impl ClientExecutor {
         let compacted_nodes =
             skydive_proto::compact_accessibility_nodes(&snap.interactive_nodes, snap.window_bounds);
         self.last_compacted_nodes.clone_from(&compacted_nodes);
-        let _ = transport
+        transport
             .send_event(ClientEvent::ComputerInspectResult {
                 id: id.to_owned(),
                 frontmost_app: snap.frontmost_app,
@@ -1547,7 +1746,8 @@ impl ClientExecutor {
                 focused_element: snap.focused_element,
                 interactive_nodes: compacted_nodes,
             })
-            .await;
+            .await
+            .map_err(|err| PlatformError::Capture(format!("inspect delivery failed: {err}")))
     }
 
     fn observe(&self, wait_for_change: bool) -> Option<Observation> {
@@ -1571,23 +1771,6 @@ impl ClientExecutor {
         let generation = job.generation;
         let started = job.started;
         let evidence = job.finish().await?;
-        let changed = self.decision_frame.as_ref().is_some_and(|reference| {
-            let current = thumbnail(&evidence.current);
-            let point = self.mapper.from_global_logical(
-                self.config.display_id,
-                self.last_cursor_logical.0,
-                self.last_cursor_logical.1,
-            );
-            match (&self.unconfirmed, point) {
-                (Some(CommandBody::Click { .. } | CommandBody::ClickElement { .. }), Some(p)) => {
-                    target_changed(reference, &current, p)
-                }
-                _ => reference.rgba != current.rgba,
-            }
-        });
-        if changed {
-            self.unconfirmed = None;
-        }
         self.last_capture_ms = evidence.capture_ms;
         let webp = self.publish_frame(transport, &evidence.current, generation, evidence.motion)?;
         Ok((
@@ -1659,19 +1842,20 @@ impl ClientExecutor {
             .and_then(|a11y| a11y.frontmost_app_name())
     }
 
-    fn enrich_goal_with_desktop_state(&self, goal: &str) -> String {
+    fn desktop_state(&self) -> Option<String> {
+        if self.isolated {
+            return None;
+        }
         let frontmost = self
             .observe_frontmost_app()
             .unwrap_or_else(|| "unknown".to_owned());
         let visible = list_desktop_window_titles(8);
-        if visible.is_empty() {
-            goal.to_owned()
-        } else {
+        (!visible.is_empty()).then(|| {
             format!(
-                "{goal}\n[Desktop state: frontmost={frontmost} | visible_windows={}]",
+                "frontmost={frontmost} | visible_windows={}",
                 visible.join(", ")
             )
-        }
+        })
     }
 
     fn resolve_indexed_element(
@@ -1754,16 +1938,6 @@ impl ClientExecutor {
             trace,
             trace_log_path,
         }
-    }
-}
-
-fn repeats_activation(previous: &CommandBody, next: &CommandBody) -> bool {
-    match (previous, next) {
-        (CommandBody::Click { point: Some(a), .. }, CommandBody::Click { point: Some(b), .. }) => {
-            (a.x - b.x).abs() <= 8.0 && (a.y - b.y).abs() <= 8.0
-        }
-        (CommandBody::Press { key: a }, CommandBody::Press { key: b }) => a.eq_ignore_ascii_case(b),
-        _ => previous == next,
     }
 }
 

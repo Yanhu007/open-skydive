@@ -52,6 +52,12 @@ pub trait InputInjector: Send + Sync {
     /// Moves the cursor to global logical coordinates `(x, y)`.
     fn move_cursor(&self, x: f32, y: f32) -> Result<(), PlatformError>;
 
+    /// Native pointer location for validating `click` without coordinates. A
+    /// virtual injector may instead use the executor's last dispatched move.
+    fn cursor_position(&self) -> Result<Option<(f32, f32)>, PlatformError> {
+        Ok(None)
+    }
+
     /// Performs a mouse click at the current or specified global logical coordinate.
     fn click(&self, button: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError>;
 

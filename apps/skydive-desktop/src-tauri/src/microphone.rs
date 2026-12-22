@@ -9,7 +9,7 @@ use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
 use skydive_copilot::CopilotResponsesClient;
 use skydive_desktop::{DesktopTasks, DesktopUiEvent};
 use skydive_platform::speech::{
-    FRAME_SAMPLES, RecognitionRequest, SpeechEvent, SpeechStream, Transcript,
+    FRAME_MS, FRAME_SAMPLES, RecognitionQueue, SpeechEvent, SpeechStream, Transcript,
 };
 use skydive_platform::{
     LocalSttClient, STT_SAMPLE_RATE_16K, SttBackend, current_unix_ms, redact_secrets,
@@ -48,7 +48,9 @@ impl Microphone {
         if let Some(tx) = stop.as_ref()
             && !tx.is_closed()
         {
-            tasks.invalidate_speech();
+            if let Some(event) = tasks.end_listening() {
+                let _ = app.emit(UI_EVENT_NAME, event);
+            }
             tx.send_replace(true);
             return Ok(());
         }
@@ -106,6 +108,9 @@ impl Microphone {
                     DesktopUiEvent::VoiceModeToggled { listening: false },
                 );
                 if let Err(message) = result {
+                    if let Some(event) = app.state::<DesktopTasks>().end_listening() {
+                        let _ = app.emit(UI_EVENT_NAME, event);
+                    }
                     let _ = app.emit(UI_EVENT_NAME, DesktopUiEvent::VoiceError { message });
                 }
             })
@@ -257,13 +262,9 @@ async fn listen(
     stop: &mut watch::Receiver<bool>,
 ) -> Result<(), String> {
     let mut speech = SpeechStream::default();
-    let mut jobs: JoinSet<(
-        skydive_platform::speech::SpeechRevision,
-        Result<String, skydive_platform::PlatformError>,
-    )> = JoinSet::new();
+    let mut recognition = RecognitionQueue::default();
     let mut prewarm = JoinSet::new();
     let mut anchors = JoinSet::new();
-    let mut pending: Option<RecognitionRequest> = None;
     let mut target = None;
     let mut clock = current_unix_ms();
     loop {
@@ -274,12 +275,11 @@ async fn listen(
             packet = packets.recv() => {
                 let pcm = packet.ok_or("Microphone stopped sending audio")?;
                 let event = speech.feed(&pcm, clock)?;
-                clock += 20;
+                clock += FRAME_MS;
                 match event {
                     Some(SpeechEvent::Onset { start_ms, .. }) => {
-                        jobs.abort_all();
+                        recognition.clear();
                         anchors = JoinSet::new();
-                        pending = None;
                         target = tasks.speech_onset(start_ms)?;
                         if client.is_some() && target.is_some() && tasks.active_id().is_none() {
                             anchors.spawn(capture_anchor());
@@ -289,51 +289,40 @@ async fn listen(
                         }
                     }
                     Some(SpeechEvent::Recognize(request)) if target.is_some() => {
-                        if request.key.speech_end_ms.is_some() {
-                            jobs.abort_all();
-                        }
-                        pending = Some(request);
+                        recognition.submit(&stt, request);
                     }
                     Some(SpeechEvent::Noise) => {
-                        jobs.abort_all();
+                        recognition.clear();
                         anchors = JoinSet::new();
-                        pending = None;
                         if let Some(t) = target.take() {
                             tasks.finish_speech(t, None)?;
+                            emit(DesktopUiEvent::VoicePreview { text: String::new() });
                         }
                     }
                     _ => {}
                 }
             }
-            Some(result) = jobs.join_next(), if !jobs.is_empty() => {
-                match result {
-                    Err(e) if e.is_cancelled() => {}
-                    Err(e) => return Err(format!("Speech worker failed: {e}")),
-                    Ok((key, result)) => {
-                        if let Some(t) = &target && tasks.speech_is_current(t) {
-                            let text: String = result.map_err(|e: skydive_platform::PlatformError| e.to_string())?;
-                            if let Some(transcript) = speech.resolve(key, &text) {
-                                match transcript {
-                                    Transcript::Preview(text) => {
-                                        let text = redact_secrets(&text).chars().take(160).collect();
-                                        emit(DesktopUiEvent::VoicePreview { text });
-                                    }
-                                    Transcript::Final { text, end_ms } => {
-                                        if let Some(mut t) = target.take() {
-                                            t.onset = take_anchor(&mut anchors);
-                                            anchors = JoinSet::new();
-                                            tasks.finish_speech(t, Some((text, end_ms)))?;
-                                        }
-                                    }
-                                    Transcript::Noise => {
-                                        anchors = JoinSet::new();
-                                        if let Some(t) = target.take() {
-                                            tasks.finish_speech(t, None)?;
-                                        }
-                                    }
-                                }
-                            }
-                        }
+            result = recognition.receive(), if !recognition.is_empty() => {
+                if !target.as_ref().is_some_and(|t| tasks.speech_is_current(t)) {
+                    recognition.clear();
+                    target = None;
+                    continue;
+                }
+                let (key, text) = result?;
+                if let Some(transcript) = speech.resolve(key, &text) {
+                    if let Transcript::Preview(text) = transcript {
+                        let text = redact_secrets(&text).chars().take(160).collect();
+                        emit(DesktopUiEvent::VoicePreview { text });
+                    } else if let Some(mut t) = target.take() {
+                        let input = if let Transcript::Final { text, end_ms } = transcript {
+                            t.onset = take_anchor(&mut anchors);
+                            Some((text, end_ms))
+                        } else {
+                            None
+                        };
+                        anchors = JoinSet::new();
+                        tasks.finish_speech(t, input)?;
+                        emit(DesktopUiEvent::VoicePreview { text: String::new() });
                     }
                 }
             }
@@ -342,15 +331,6 @@ async fn listen(
                     tracing::warn!("Speech prewarm unavailable; normal request transport will retry");
                 }
             }
-        }
-        if jobs.is_empty()
-            && let Some(request) = pending.take()
-        {
-            let recognizer = stt.clone();
-            jobs.spawn(async move {
-                let result = recognizer.transcribe_pcm16(&request.samples).await;
-                (request.key, result)
-            });
         }
     }
 }

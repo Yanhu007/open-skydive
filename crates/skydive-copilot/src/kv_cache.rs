@@ -158,6 +158,13 @@ impl ConversationPrefix {
         self.effort
     }
 
+    /// Apply to a per-request clone only; never reduce deliberate recovery effort.
+    pub const fn prefer_fast_action(&mut self) {
+        if matches!(self.effort, ReasoningEffort::Low) {
+            self.effort = ReasoningEffort::Minimal;
+        }
+    }
+
     /// Escalates reasoning effort on `nack`, `inspect`, or parse failure (`Low -> Medium`).
     pub const fn escalate_effort(&mut self) {
         self.effort = match self.effort {

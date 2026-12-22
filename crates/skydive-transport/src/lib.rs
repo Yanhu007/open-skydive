@@ -35,6 +35,23 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn steering_backpressure_cannot_drop_the_hard_stop() {
+        let controls = TaskControls::default();
+        let lease = controls.claim("a".into(), ExecutionMode::Act).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        lease.connect(tx);
+        controls.steer("a", "Use the other tab".into()).unwrap();
+        assert!(controls.steer("a", "More".into()).is_err());
+        assert!(controls.interrupt(true).unwrap());
+        assert!(controls.active_id().is_none());
+        assert!(matches!(
+            rx.recv().await,
+            Some(ClientEvent::InputTextAppend { .. })
+        ));
+        assert_eq!(rx.recv().await, Some(ClientEvent::SessionStop));
+    }
+
+    #[tokio::test]
     async fn newest_frame_slot_drops_stale_frames_while_control_events_stay_ordered() {
         let (mut client, mut server) = in_memory_pair(16);
 
@@ -56,6 +73,7 @@ mod tests {
                 steer: true,
                 partial: false,
                 target_os: None,
+                desktop_state: None,
             })
             .await
             .unwrap();

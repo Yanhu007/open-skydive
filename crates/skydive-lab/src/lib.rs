@@ -2,6 +2,7 @@
 
 pub mod bench_speed;
 pub mod grounding;
+pub mod realtime;
 pub mod safety_eval;
 pub mod waa_eval;
 
@@ -233,6 +234,7 @@ pub async fn run_local_sidecar_ttfa_benchmark() -> Duration {
             steer: false,
             partial: false,
             target_os: None,
+            desktop_state: None,
         })
         .await
         .expect("send goal");
@@ -437,10 +439,14 @@ mod tests {
         struct RecordingInjector {
             events: Mutex<Vec<String>>,
             released: Mutex<usize>,
+            pointer: Option<(f32, f32)>,
         }
         impl InputInjector for RecordingInjector {
             fn event_tag(&self) -> SyntheticEventTag {
                 SyntheticEventTag::from_nonce(1)
+            }
+            fn cursor_position(&self) -> Result<Option<(f32, f32)>, PlatformError> {
+                Ok(self.pointer)
             }
             fn move_cursor(&self, x: f32, y: f32) -> Result<(), PlatformError> {
                 self.events
@@ -741,7 +747,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn moving_target_requires_a_new_decision_before_click() {
+        async fn moving_target_requires_a_new_decision_before_click_at_native_cursor() {
             struct MovingTarget;
             impl ScreenCaptureProvider for MovingTarget {
                 fn capture_display(
@@ -755,21 +761,25 @@ mod tests {
                     display_id: u16,
                 ) -> Result<CapturedRgbaFrame, PlatformError> {
                     let mut frame = self.capture_display(display_id)?;
-                    frame.rgba.fill(250);
+                    let center = (32 * 64 + 32) * 4;
+                    frame.rgba[center..center + 4].fill(250);
                     Ok(frame)
                 }
             }
             let runner = ScriptedTurnRunner::new(vec![
                 vec![CommandBody::Click {
                     button: MouseButton::Left,
-                    point: Some(Point::new(500.0, 500.0)),
+                    point: None,
                 }],
                 vec![CommandBody::Press { key: "Tab".into() }],
                 vec![CommandBody::Done {
                     summary: "Replanned".into(),
                 }],
             ]);
-            let injector = Arc::new(RecordingInjector::default());
+            let injector = Arc::new(RecordingInjector {
+                pointer: Some((959.5, 539.5)),
+                ..RecordingInjector::default()
+            });
             let mut executor = ClientExecutor::new(
                 ExecutorConfig::default(),
                 mapper(),
@@ -794,6 +804,56 @@ mod tests {
             assert_eq!(*injector.events.lock().unwrap(), ["press(Tab)"]);
             drop(client);
             let _ = task.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn unconfirmed_click_cannot_repeat_with_a_different_coordinate_spelling() {
+            let click = |point| CommandBody::Click {
+                button: MouseButton::Left,
+                point,
+            };
+            let runner = ScriptedTurnRunner::new(vec![
+                vec![click(Some(Point::new(500.0, 500.0)))],
+                vec![click(None)],
+                vec![CommandBody::Done {
+                    summary: "Checked".into(),
+                }],
+            ]);
+            let (mut client, server) = in_memory_pair(8);
+            let actor = SessionActor::new(
+                SessionConfig::sidecar("toggle").with_instant_router(false),
+                server,
+                Arc::new(runner),
+            );
+            let task = tokio::spawn(actor.run());
+            let injector = Arc::new(RecordingInjector::default());
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig {
+                    max_settle_wait_ms: 20,
+                    ..ExecutorConfig::default()
+                },
+                mapper(),
+                injector.clone(),
+                None,
+                Some(Arc::new(StaticCapture)),
+            )
+            .with_isolated_desktop();
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(2),
+                executor.run_goal(&mut client, "Toggle once", ExecutionMode::Act, 5),
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome.status, ExecutorStatus::Completed);
+            assert_eq!(injector.events.lock().unwrap().len(), 1);
+            assert!(
+                outcome
+                    .trace
+                    .iter()
+                    .any(|line| line.contains("not yet confirmed"))
+            );
+            drop(client);
+            task.await.unwrap().unwrap();
         }
 
         #[tokio::test]
@@ -849,6 +909,7 @@ mod tests {
                         steer: true,
                         partial: false,
                         target_os: None,
+                        desktop_state: None,
                     })
                     .unwrap();
             }));
