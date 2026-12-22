@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use skydive_proto::{
-    ClientEvent, CursorCropPayload, ScreenFramePayload, ServerEvent, SharedMemoryDescriptorPayload,
+    ClientEvent, ContextFrame, CursorCropPayload, MAX_CONTEXT_FRAMES, ScreenFramePayload,
+    ServerEvent, SharedMemoryDescriptorPayload,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -14,6 +15,13 @@ use crate::latest_slot::LatestFrameSlot;
 
 /// Default bounded capacity for ordered lossless control-plane event channels.
 pub const DEFAULT_CONTROL_CAPACITY: usize = 256;
+
+/// Replaced as one value under backpressure: a preview never outruns its grounding frame.
+#[derive(Debug)]
+pub struct ScreenObservation {
+    pub current: ScreenFramePayload,
+    pub context: Vec<ContextFrame>,
+}
 
 /// Client-side handle for the `SkyLink v1` realtime transport.
 ///
@@ -24,7 +32,7 @@ pub struct ClientTransport {
     control_tx: mpsc::Sender<ClientEvent>,
     control_rx: mpsc::Receiver<ServerEvent>,
     cancelled_through: watch::Receiver<u64>,
-    screen_slot: LatestFrameSlot<ScreenFramePayload>,
+    screen_slot: LatestFrameSlot<ScreenObservation>,
     crop_slot: LatestFrameSlot<CursorCropPayload>,
 }
 
@@ -34,7 +42,7 @@ pub struct ServerTransport {
     control_tx: mpsc::Sender<ServerEvent>,
     control_rx: mpsc::Receiver<ClientEvent>,
     cancelled_through: watch::Sender<u64>,
-    screen_slot: LatestFrameSlot<ScreenFramePayload>,
+    screen_slot: LatestFrameSlot<ScreenObservation>,
     crop_slot: LatestFrameSlot<CursorCropPayload>,
 }
 
@@ -102,7 +110,28 @@ impl ClientTransport {
 
     /// Publishes a new screen frame, replacing any stale unconsumed frame.
     pub fn push_screen_frame(&self, frame: ScreenFramePayload) -> bool {
-        self.screen_slot.push(frame)
+        self.push_observation(frame, Vec::new())
+    }
+
+    pub fn push_observation(
+        &self,
+        current: ScreenFramePayload,
+        mut context: Vec<ContextFrame>,
+    ) -> bool {
+        context.retain(|sample| {
+            let frame = &sample.frame;
+            frame.display_id == current.display_id
+                && frame.frame_generation == current.frame_generation
+                && frame.capture_ntp_ms < current.capture_ntp_ms
+                && !frame.webp_bytes.is_empty()
+                && frame.width <= 320
+                && frame.height <= 320
+        });
+        context.sort_by_key(|sample| sample.frame.capture_ntp_ms);
+        context.dedup_by_key(|sample| sample.frame.capture_ntp_ms);
+        context.truncate(MAX_CONTEXT_FRAMES);
+        self.screen_slot
+            .push(ScreenObservation { current, context })
     }
 
     /// Publishes a new 2x cursor crop frame, replacing any stale unconsumed crop.
@@ -159,18 +188,22 @@ impl ServerTransport {
     }
 
     /// Returns a cloned handle to the newest-frame screen slot for concurrent `select!` loops.
-    pub fn screen_slot(&self) -> LatestFrameSlot<ScreenFramePayload> {
+    pub fn screen_slot(&self) -> LatestFrameSlot<ScreenObservation> {
         self.screen_slot.clone()
+    }
+
+    pub fn try_take_observation(&self) -> Option<ScreenObservation> {
+        self.screen_slot.try_take()
     }
 
     /// Takes the latest screen frame without waiting, if available.
     pub fn try_take_screen_frame(&self) -> Option<ScreenFramePayload> {
-        self.screen_slot.try_take()
+        self.try_take_observation().map(|obs| obs.current)
     }
 
     /// Waits for the latest screen frame.
     pub async fn recv_screen_frame(&self) -> Option<ScreenFramePayload> {
-        self.screen_slot.recv().await
+        self.screen_slot.recv().await.map(|obs| obs.current)
     }
 
     /// Takes the latest 2x cursor crop without waiting, if available.

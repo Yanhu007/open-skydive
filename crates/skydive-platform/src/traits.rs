@@ -16,6 +16,8 @@ pub enum PlatformError {
     /// Screen capture failed or permission was denied (e.g. macOS TCC).
     #[error("screen capture failed: {0}")]
     Capture(String),
+    #[error("desktop target changed or its previous activation is not yet confirmed")]
+    StaleTarget,
     /// Accessibility / `UIAutomation` query failed.
     #[error("accessibility query failed: {0}")]
     Accessibility(String),
@@ -126,4 +128,9 @@ pub trait DisplayTopologyProvider: Send + Sync {
 pub trait ScreenCaptureProvider: Send + Sync {
     /// Captures a single RGBA8 frame for `display_id` (`0` = primary display).
     fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError>;
+
+    /// Request a new sensor sample, bypassing any streaming cache on timeout.
+    fn capture_fresh(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+        self.capture_display(display_id)
+    }
 }

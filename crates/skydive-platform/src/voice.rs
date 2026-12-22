@@ -613,8 +613,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let _ = sock.read(&mut buf).await;
+            let mut buf = Vec::new();
+            sock.read_to_end(&mut buf).await.unwrap();
             let body = r#"{"text":"open notepad and type hello"}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -638,8 +638,8 @@ mod tests {
         let addr2 = listener2.local_addr().unwrap();
         let server2 = tokio::spawn(async move {
             let (mut sock, _) = listener2.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let _ = sock.read(&mut buf).await;
+            let mut buf = Vec::new();
+            sock.read_to_end(&mut buf).await.unwrap();
             let resp = "HTTP/1.1 302 Found\r\nLocation: https://evil.example/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             let _ = sock.write_all(resp.as_bytes()).await;
         });

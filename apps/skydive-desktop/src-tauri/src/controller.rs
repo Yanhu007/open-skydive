@@ -116,12 +116,14 @@ pub struct DesktopTasks {
 pub struct DesktopGoal {
     pub lease: TaskLease,
     pub text: String,
+    pub onset: Option<skydive_proto::ContextFrame>,
 }
 
 #[derive(Debug)]
 pub struct SpeechTarget {
     epoch: u64,
     task_id: Option<String>,
+    pub onset: Option<skydive_proto::ContextFrame>,
 }
 
 impl DesktopTasks {
@@ -187,7 +189,11 @@ impl DesktopTasks {
                 },
             )?;
         }
-        Ok(Some(SpeechTarget { epoch, task_id }))
+        Ok(Some(SpeechTarget {
+            epoch,
+            task_id,
+            onset: None,
+        }))
     }
 
     pub fn speech_is_current(&self, target: &SpeechTarget) -> bool {
@@ -226,7 +232,7 @@ impl DesktopTasks {
         if let Some(id) = target.task_id {
             self.controls.steer(&id, text)?;
         } else {
-            self.start(text)?;
+            self.start(text, target.onset)?;
         }
         Ok(())
     }
@@ -249,15 +255,19 @@ impl DesktopTasks {
             self.resume(id)?;
             return Ok(id.to_owned());
         }
-        self.start(text)
+        self.start(text, None)
     }
 
-    fn start(&self, text: String) -> Result<String, String> {
+    fn start(
+        &self,
+        text: String,
+        onset: Option<skydive_proto::ContextFrame>,
+    ) -> Result<String, String> {
         let id = format!("desktop-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let lease = self.controls.claim(id.clone(), ExecutionMode::Act)?;
         self.interrupted.store(false, Ordering::Release);
         self.jobs
-            .try_send(DesktopGoal { lease, text })
+            .try_send(DesktopGoal { lease, text, onset })
             .map_err(|_| "Desktop worker is unavailable".to_owned())?;
         Ok(id)
     }

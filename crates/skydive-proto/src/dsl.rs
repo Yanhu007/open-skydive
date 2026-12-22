@@ -10,6 +10,27 @@ use crate::types::{InkTool, MouseButton, Point, Rect, is_valid_hex_color};
 /// Maximum permitted duration for a `sleep` command in milliseconds.
 pub const MAX_SLEEP_MS: u32 = 5_000;
 
+impl CommandBody {
+    /// Commands that need fresh desktop evidence, not just presentation feedback.
+    pub const fn mutates_desktop(&self) -> bool {
+        matches!(
+            self,
+            Self::Click { .. }
+                | Self::ClickElement { .. }
+                | Self::Drag { .. }
+                | Self::Scroll { .. }
+                | Self::Text { .. }
+                | Self::TextElement { .. }
+                | Self::FocusElement { .. }
+                | Self::Press { .. }
+                | Self::Hotkey { .. }
+                | Self::OpenApp { .. }
+                | Self::FocusApp { .. }
+                | Self::OpenUri { .. }
+        )
+    }
+}
+
 /// Structured AST for a single line-streamed DSL command.
 ///
 /// Every variant maps 1-to-1 losslessly to a single DSL line.

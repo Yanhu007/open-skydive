@@ -649,13 +649,15 @@ impl SessionActor {
 
     #[allow(clippy::too_many_lines)]
     async fn execute_streaming_turn(&mut self) -> Result<(), TransportError> {
-        let frame = self.transport.try_take_screen_frame();
+        let observation = self.transport.try_take_observation();
+        let frame = observation.as_ref().map(|obs| &obs.current);
         let capture_ntp_ms = frame.as_ref().map_or(0, |f| f.capture_ntp_ms);
         let frame_generation = frame.as_ref().map_or(0, |f| f.frame_generation);
         let curr_webp = frame
             .as_ref()
             .map_or_else(Bytes::new, |f| f.webp_bytes.clone());
         let crop_webp = self.transport.try_take_cursor_crop().map(|c| c.webp_bytes);
+        let context_frames = observation.map(|obs| obs.context).unwrap_or_default();
 
         let prev_webp = self.prev_keyframe_webp.clone();
         if !curr_webp.is_empty() {
@@ -681,6 +683,7 @@ impl SessionActor {
             self.last_turn_dsl.clear();
             self.last_turn_truncated_count = 0;
             let tail = TemporalVisionBundle {
+                context_frames: context_frames.clone(),
                 prev_keyframe_webp: prev_webp.clone(),
                 curr_screen_webp: curr_webp.clone(),
                 cursor_crop_2x_webp: crop_webp.clone(),
@@ -832,21 +835,7 @@ impl SessionActor {
                                 last_hotkey = None;
                             }
                         }
-                        let is_mutating = matches!(
-                            cmd,
-                            CommandBody::Click { .. }
-                                | CommandBody::ClickElement { .. }
-                                | CommandBody::Drag { .. }
-                                | CommandBody::Scroll { .. }
-                                | CommandBody::Text { .. }
-                                | CommandBody::TextElement { .. }
-                                | CommandBody::FocusElement { .. }
-                                | CommandBody::Press { .. }
-                                | CommandBody::Hotkey { .. }
-                                | CommandBody::OpenApp { .. }
-                                | CommandBody::FocusApp { .. }
-                                | CommandBody::OpenUri { .. }
-                        );
+                        let is_mutating = cmd.mutates_desktop();
                         let mut text_truncated_here = false;
                         if is_mutating {
                             if mutating_action_count >= MAX_MUTATING_ACTIONS_PER_TURN {

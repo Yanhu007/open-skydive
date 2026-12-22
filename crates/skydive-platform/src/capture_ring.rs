@@ -10,6 +10,7 @@ use crate::traits::{PlatformError, ScreenCaptureProvider};
 
 /// Background 30 fps capture ring serving instant (`0–4 ms`) latest frames without cold-start delay.
 pub struct PersistentCaptureRing {
+    source: Arc<dyn ScreenCaptureProvider>,
     display_id: u16,
     latest: Arc<RwLock<Option<CapturedRgbaFrame>>>,
     frames_captured: Arc<AtomicU64>,
@@ -50,6 +51,7 @@ impl PersistentCaptureRing {
         }
 
         let latest_bg = Arc::clone(&latest);
+        let source = Arc::clone(&provider);
         let counter_bg = Arc::clone(&frames_captured);
         let stop_bg = Arc::clone(&stop_flag);
 
@@ -73,6 +75,7 @@ impl PersistentCaptureRing {
             .map_err(|e| PlatformError::Capture(format!("failed to spawn capture ring: {e}")))?;
 
         Ok(Self {
+            source,
             display_id,
             latest,
             frames_captured,
@@ -93,9 +96,16 @@ impl PersistentCaptureRing {
 }
 
 impl ScreenCaptureProvider for PersistentCaptureRing {
-    fn capture_display(&self, _display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+    fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+        if display_id != self.display_id {
+            return self.source.capture_display(display_id);
+        }
         self.latest_frame()
             .ok_or_else(|| PlatformError::Capture("capture ring has no frame yet".to_owned()))
+    }
+
+    fn capture_fresh(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+        self.source.capture_fresh(display_id)
     }
 }
 

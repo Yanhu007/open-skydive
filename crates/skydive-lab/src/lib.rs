@@ -477,7 +477,7 @@ mod tests {
         impl ScreenCaptureProvider for StaticCapture {
             fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
                 Ok(CapturedRgbaFrame {
-                    capture_ntp_ms: 42,
+                    capture_ntp_ms: skydive_platform::current_unix_ms(),
                     display_id,
                     width: 64,
                     height: 64,
@@ -636,6 +636,164 @@ mod tests {
             assert_eq!(outcome.summary, "Current");
             assert_eq!(outcome.steps_executed, 1);
             assert_eq!(*injector.events.lock().unwrap(), ["press(Tab)"]);
+        }
+
+        struct CachedCapture(Notify);
+        impl ScreenCaptureProvider for CachedCapture {
+            fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+                self.0.notify_one();
+                Ok(CapturedRgbaFrame {
+                    display_id,
+                    width: 32,
+                    height: 32,
+                    rgba: vec![60; 32 * 32 * 4],
+                    capture_ntp_ms: 1,
+                })
+            }
+            fn capture_fresh(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+                let mut frame = self.capture_display(display_id)?;
+                frame.capture_ntp_ms = skydive_platform::current_unix_ms();
+                Ok(frame)
+            }
+        }
+        #[tokio::test]
+        async fn observation_starts_before_turn_end_and_rejects_blind_repeat() {
+            use skydive_proto::{CommandUpdate, CommandUpdateOp, NackReason};
+            let source = Arc::new(CachedCapture(Notify::new()));
+            let injector = Arc::new(RecordingInjector::default());
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig {
+                    initial_settle_wait_ms: 1,
+                    settle_poll_interval_ms: 1,
+                    max_settle_wait_ms: 30,
+                    ..ExecutorConfig::default()
+                },
+                mapper(),
+                injector.clone(),
+                None,
+                Some(source.clone()),
+            );
+            let (mut client, mut server) = in_memory_pair(8);
+            let commands = |batch_seq| ServerEvent::ComputerCommands {
+                batch_seq,
+                updates: vec![CommandUpdate {
+                    op: CommandUpdateOp::Ready,
+                    id: format!("cmd-{batch_seq}"),
+                    input_video_capture_ntp_ms: 1,
+                    frame_generation: 1,
+                    command: Some(CommandBody::Press {
+                        key: "Space".into(),
+                    }),
+                }],
+            };
+            let producer = async {
+                let _ = server.recv_event().await;
+                source.0.notified().await;
+                let _ = server.try_take_screen_frame();
+                server.send_event(commands(1)).await.unwrap();
+                // Do not finish generating until the executor starts observing.
+                source.0.notified().await;
+                assert_eq!(*injector.events.lock().unwrap(), ["press(Space)"]);
+                server
+                    .send_event(ServerEvent::TelemetryFrame {
+                        frame_id: 1,
+                        capture_to_first_action_ms: 0,
+                        ttft_ms: 0,
+                        cached_input_tokens: 0,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        stage_timings: None,
+                    })
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    server.recv_event().await,
+                    Some(ClientEvent::ComputerCommandResults { batch_seq: 1, .. })
+                ));
+                assert!(server.try_take_screen_frame().unwrap().capture_ntp_ms > 1);
+                server.send_event(commands(2)).await.unwrap();
+                assert!(matches!(
+                    server.recv_event().await,
+                    Some(ClientEvent::ComputerInputNack {
+                        reason: NackReason::StaleFrame,
+                        ..
+                    })
+                ));
+                server
+                    .send_event(ServerEvent::SessionClosed {
+                        code: "stop".into(),
+                        reason: "user".into(),
+                        message: "End".into(),
+                    })
+                    .await
+                    .unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let (outcome, ()) = tokio::join!(
+                    executor.run_goal(&mut client, "Activate once", ExecutionMode::Act, 5),
+                    producer,
+                );
+                assert_eq!(outcome.status, ExecutorStatus::PausedByUser);
+            })
+            .await
+            .unwrap();
+            assert_eq!(*injector.events.lock().unwrap(), ["press(Space)"]);
+        }
+
+        #[tokio::test]
+        async fn moving_target_requires_a_new_decision_before_click() {
+            struct MovingTarget;
+            impl ScreenCaptureProvider for MovingTarget {
+                fn capture_display(
+                    &self,
+                    display_id: u16,
+                ) -> Result<CapturedRgbaFrame, PlatformError> {
+                    StaticCapture.capture_display(display_id)
+                }
+                fn capture_fresh(
+                    &self,
+                    display_id: u16,
+                ) -> Result<CapturedRgbaFrame, PlatformError> {
+                    let mut frame = self.capture_display(display_id)?;
+                    frame.rgba.fill(250);
+                    Ok(frame)
+                }
+            }
+            let runner = ScriptedTurnRunner::new(vec![
+                vec![CommandBody::Click {
+                    button: MouseButton::Left,
+                    point: Some(Point::new(500.0, 500.0)),
+                }],
+                vec![CommandBody::Press { key: "Tab".into() }],
+                vec![CommandBody::Done {
+                    summary: "Replanned".into(),
+                }],
+            ]);
+            let injector = Arc::new(RecordingInjector::default());
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig::default(),
+                mapper(),
+                injector.clone(),
+                None,
+                Some(Arc::new(MovingTarget)),
+            );
+            let (mut client, server) = in_memory_pair(8);
+            let actor = SessionActor::new(
+                SessionConfig::sidecar("moved").with_instant_router(false),
+                server,
+                Arc::new(runner),
+            );
+            let task = tokio::spawn(actor.run());
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(2),
+                executor.run_goal(&mut client, "Select", ExecutionMode::Act, 5),
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome.status, ExecutorStatus::Completed);
+            assert_eq!(*injector.events.lock().unwrap(), ["press(Tab)"]);
+            drop(client);
+            let _ = task.await.unwrap();
         }
 
         #[tokio::test]

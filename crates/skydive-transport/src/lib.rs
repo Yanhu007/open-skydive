@@ -12,7 +12,8 @@ pub mod webrtc_compat;
 pub mod ws_client;
 
 pub use channel::{
-    ClientTransport, DEFAULT_CONTROL_CAPACITY, ServerTransport, SharedFrameRing, in_memory_pair,
+    ClientTransport, DEFAULT_CONTROL_CAPACITY, ScreenObservation, ServerTransport, SharedFrameRing,
+    in_memory_pair,
 };
 pub use error::TransportError;
 pub use latest_slot::LatestFrameSlot;
@@ -78,6 +79,46 @@ mod tests {
             client.recv_event().await,
             Some(ServerEvent::SessionCreated { .. })
         ));
+    }
+
+    #[test]
+    fn temporal_evidence_replaces_as_a_unit_and_drops_unrelated_frames() {
+        use skydive_proto::ContextFrame;
+        let (client, server) = in_memory_pair(4);
+        let sample = |ts| ContextFrame {
+            frame: make_frame(ts),
+            speech_onset: ts == 1,
+        };
+        let mut other_display = sample(2);
+        other_display.frame.display_id = 3;
+        let mut old_generation = sample(3);
+        old_generation.frame.frame_generation = 100;
+        let mut context = vec![
+            sample(9),
+            sample(7),
+            sample(1),
+            sample(7),
+            sample(15),
+            other_display,
+            old_generation,
+        ];
+        for item in &mut context {
+            item.frame.width = 128;
+            item.frame.height = 80;
+        }
+        client.push_observation(make_frame(11), context);
+        let obs = server.try_take_observation().unwrap();
+        assert!(obs.context[0].speech_onset);
+        assert_eq!(
+            obs.context
+                .iter()
+                .map(|c| c.frame.capture_ntp_ms)
+                .collect::<Vec<_>>(),
+            [1, 7, 9]
+        );
+        client.push_observation(make_frame(11), obs.context);
+        client.push_screen_frame(make_frame(12));
+        assert!(server.try_take_observation().unwrap().context.is_empty());
     }
 
     #[test]

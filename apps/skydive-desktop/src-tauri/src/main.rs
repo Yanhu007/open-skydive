@@ -470,6 +470,7 @@ fn main() {
                             )
                             .with_human_interrupt_flag(tasks.interrupt_flag())
                             .with_speech_clock(tasks.speech_clock())
+                            .with_speech_onset(job.onset)
                             .with_interactive_pause()
                             .with_click_pacing_observer(Arc::new(
                                 move |point, label, duration_ms| {

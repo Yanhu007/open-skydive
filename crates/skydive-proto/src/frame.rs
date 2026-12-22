@@ -47,6 +47,8 @@ pub enum FrameType {
     SharedMemoryDescriptor = 0x04,
     /// Reserved Phase 2 48 kHz Opus voice packet.
     AudioOpusFrame = 0x05,
+    /// Bounded temporal preview preceding its current screen; never a grounding frame.
+    ContextFrameWebP = 0x06,
 }
 
 impl TryFrom<u8> for FrameType {
@@ -59,6 +61,7 @@ impl TryFrom<u8> for FrameType {
             0x03 => Ok(Self::CursorCropWebP),
             0x04 => Ok(Self::SharedMemoryDescriptor),
             0x05 => Ok(Self::AudioOpusFrame),
+            0x06 => Ok(Self::ContextFrameWebP),
             other => Err(FrameCodecError::UnknownFrameType(other)),
         }
     }
@@ -77,6 +80,8 @@ impl FrameFlags {
     pub const PRIORITY: Self = Self(0x02);
     /// Indicates a `ScreenFrameWebP` payload carries an 8-byte `frame_generation` prefix after `dirty_grid_256bit`.
     pub const HAS_FRAME_GENERATION: Self = Self(0x04);
+    /// `ContextFrameWebP` recorded when the current utterance began.
+    pub const SPEECH_ONSET: Self = Self(0x08);
 
     /// Wraps a raw byte.
     pub const fn from_bits(bits: u8) -> Self {
@@ -211,6 +216,15 @@ pub struct ScreenFramePayload {
     pub frame_generation: u64,
     /// Encoded WebP image bytes.
     pub webp_bytes: Bytes,
+}
+
+/// One onset anchor and up to two intermediate motion samples per observation.
+pub const MAX_CONTEXT_FRAMES: usize = 3;
+
+#[derive(Debug, Clone)]
+pub struct ContextFrame {
+    pub frame: ScreenFramePayload,
+    pub speech_onset: bool,
 }
 
 impl ScreenFramePayload {
@@ -431,6 +445,7 @@ pub enum FrameCodecError {
 fn validate_payload_len(frame_type: FrameType, len: usize) -> Result<(), FrameCodecError> {
     let limit = match frame_type {
         FrameType::ControlJson => MAX_CONTROL_JSON_LEN,
+        FrameType::ContextFrameWebP => 1024 * 1024,
         _ => MAX_PAYLOAD_LEN,
     };
     if len > limit {
@@ -555,6 +570,7 @@ mod tests {
                 Just(FrameType::CursorCropWebP),
                 Just(FrameType::SharedMemoryDescriptor),
                 Just(FrameType::AudioOpusFrame),
+                Just(FrameType::ContextFrameWebP),
             ],
             flags in any::<u8>(),
             payload in proptest::collection::vec(any::<u8>(), 0..=2048),

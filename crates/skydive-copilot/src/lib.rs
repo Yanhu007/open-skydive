@@ -48,6 +48,7 @@ mod tests {
             ExecutionMode::Act,
         );
         let bundle = TemporalVisionBundle {
+            context_frames: vec![],
             prev_keyframe_webp: Some(Bytes::from_static(b"prev")),
             curr_screen_webp: Bytes::from_static(b"curr"),
             cursor_crop_2x_webp: Some(Bytes::from_static(b"crop")),
@@ -84,6 +85,7 @@ mod tests {
 
         // Empty image buffers must never produce invalid `data:image/webp;base64,` URLs.
         let empty_bundle = TemporalVisionBundle {
+            context_frames: vec![],
             prev_keyframe_webp: Some(Bytes::new()),
             curr_screen_webp: Bytes::new(),
             cursor_crop_2x_webp: None,
@@ -118,6 +120,47 @@ mod tests {
                 .unwrap()
                 .contains("input_image")
         );
+    }
+
+    #[test]
+    fn motion_and_onset_previews_only_live_in_the_current_observation() {
+        use skydive_proto::{ContextFrame, ScreenFramePayload};
+        let mut prefix = ConversationPrefix::new(
+            DEFAULT_COPILOT_MODEL,
+            "Follow the target",
+            ExecutionMode::Act,
+        );
+        let tail = TemporalVisionBundle {
+            curr_screen_webp: Bytes::from_static(b"current"),
+            context_frames: vec![ContextFrame {
+                speech_onset: true,
+                frame: ScreenFramePayload {
+                    capture_ntp_ms: 92,
+                    display_id: 0,
+                    width: 32,
+                    height: 32,
+                    dirty_grid_256bit: [0; 32],
+                    frame_generation: 1,
+                    webp_bytes: Bytes::from_static(b"onset"),
+                },
+            }],
+            ..TemporalVisionBundle::default()
+        };
+        let (first, vision) = prefix.build_responses_payload(&tail);
+        assert!(vision);
+        let parts = &first["input"][2]["content"];
+        assert!(
+            parts[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Speech onset preview at 92")
+        );
+        assert_eq!(parts[1]["detail"], "low");
+        assert_eq!(parts[3]["detail"], "high");
+        prefix.append_completed_step("Editor", "Tab", 23);
+        let (next, _) = prefix.build_responses_payload(&TemporalVisionBundle::default());
+        assert!(!next.to_string().contains("Speech onset preview"));
+        assert!(!next.to_string().contains("input_image"));
     }
 
     #[test]
@@ -264,12 +307,7 @@ mod tests {
         assert!(client.is_ws_warm().await);
 
         let prefix = ConversationPrefix::new(DEFAULT_COPILOT_MODEL, "Move", ExecutionMode::Act);
-        let bundle = TemporalVisionBundle {
-            prev_keyframe_webp: None,
-            curr_screen_webp: Bytes::new(),
-            cursor_crop_2x_webp: None,
-            inspect_summary: None,
-        };
+        let bundle = TemporalVisionBundle::default();
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         client.stream_turn(&prefix, &bundle, tx).await.unwrap();
 
@@ -341,12 +379,7 @@ mod tests {
                 .unwrap();
         });
         let prefix = ConversationPrefix::new(DEFAULT_COPILOT_MODEL, "Move", ExecutionMode::Act);
-        let bundle = TemporalVisionBundle {
-            prev_keyframe_webp: None,
-            curr_screen_webp: Bytes::new(),
-            cursor_crop_2x_webp: None,
-            inspect_summary: None,
-        };
+        let bundle = TemporalVisionBundle::default();
         tokio::time::timeout(Duration::from_secs(3), async {
             let (tx, mut rx) = tokio::sync::mpsc::channel(4);
             tokio::select! {

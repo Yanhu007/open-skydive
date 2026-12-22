@@ -1,4 +1,4 @@
-//! Append-only KV-cache-friendly conversation prefix engine and 3-image tail temporal vision bundler.
+//! Append-only KV-cache-friendly conversation prefix and bounded temporal observation tail.
 //!
 //! Enforces CLAUDE.md Invariant #5:
 //! - Never mutates or re-serializes prior turn items in `input[]`.
@@ -9,7 +9,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use serde_json::{Value, json};
-use skydive_proto::{ExecutionMode, ReasoningEffort};
+use skydive_proto::{ContextFrame, ExecutionMode, ReasoningEffort};
 
 /// Default periodic compaction cadence (`K = 48` turns) to avoid KV-cache thrashing on 50-step tasks.
 pub const DEFAULT_COMPACTION_INTERVAL: usize = 48;
@@ -89,9 +89,11 @@ pub fn system_prompt_for_os(target_os: Option<&str>) -> &'static str {
     }
 }
 
-/// Three-image temporal vision bundle attached ONLY to the active tail observation turn.
-#[derive(Debug, Clone)]
+/// Temporal vision bundle attached ONLY to the active tail observation turn.
+#[derive(Debug, Clone, Default)]
 pub struct TemporalVisionBundle {
+    /// Earlier, scoped previews; never use these for current pointer coordinates.
+    pub context_frames: Vec<ContextFrame>,
     /// Low-detail keyframe immediately preceding the last action batch.
     pub prev_keyframe_webp: Option<Bytes>,
     /// High-detail current full desktop WebP frame.
@@ -243,7 +245,7 @@ impl ConversationPrefix {
         true
     }
 
-    /// Builds a `POST /responses` JSON request body with the immutable prefix + active 3-image tail.
+    /// Builds a `POST /responses` JSON request body with the immutable prefix + active tail.
     ///
     /// Returns `(payload_json, has_vision_images)`.
     pub fn build_responses_payload(&self, tail: &TemporalVisionBundle) -> (Value, bool) {
@@ -255,7 +257,25 @@ impl ConversationPrefix {
         {
             tail_content.push(image_part(prev, "low"));
         }
+        for sample in &tail.context_frames {
+            let kind = if sample.speech_onset {
+                "Speech onset"
+            } else {
+                "Motion"
+            };
+            tail_content.push(json!({
+                "type": "input_text",
+                "text": format!("{kind} preview at {} ms. Historical only.", sample.frame.capture_ntp_ms)
+            }));
+            tail_content.push(image_part(&sample.frame.webp_bytes, "low"));
+        }
         if !tail.curr_screen_webp.is_empty() {
+            if !tail.context_frames.is_empty() {
+                tail_content.push(json!({
+                    "type": "input_text",
+                    "text": "Current screen. Ground actions on this image, not earlier previews."
+                }));
+            }
             tail_content.push(image_part(&tail.curr_screen_webp, "high"));
         }
         if let Some(crop) = &tail.cursor_crop_2x_webp

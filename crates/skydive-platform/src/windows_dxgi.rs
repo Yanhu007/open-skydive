@@ -140,9 +140,8 @@ impl DxgiD3d11Capture {
         };
         if let Err(err) = acquire {
             if err.code() == DXGI_ERROR_WAIT_TIMEOUT
-                && let Some(prev) = last_frame.as_mut()
+                && let Some(prev) = last_frame.as_ref()
             {
-                prev.capture_ntp_ms = current_unix_ms();
                 return Ok(prev.clone());
             }
             return Err(err);
@@ -151,8 +150,7 @@ impl DxgiD3d11Capture {
         let result = (|| -> Result<CapturedRgbaFrame, windows::core::Error> {
             // `LastPresentTime == 0` means DXGI only delivered cursor/metadata without a desktop image.
             if frame_info.LastPresentTime == 0 {
-                if let Some(prev) = last_frame.as_mut() {
-                    prev.capture_ntp_ms = current_unix_ms();
+                if let Some(prev) = last_frame.as_ref() {
                     return Ok(prev.clone());
                 }
                 return Err(windows::core::Error::from(DXGI_ERROR_WAIT_TIMEOUT));
@@ -317,6 +315,10 @@ impl ScreenCaptureProvider for DxgiD3d11Capture {
         }
 
         drop(guard);
+        self.fallback.capture_display(display_id)
+    }
+
+    fn capture_fresh(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
         self.fallback.capture_display(display_id)
     }
 }

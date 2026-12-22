@@ -21,9 +21,10 @@ pub use events::{
     SessionCapabilities, StageTimings,
 };
 pub use frame::{
-    AudioOpusPayload, CursorCropPayload, ENVELOPE_HEADER_LEN, Envelope, FrameCodecError,
-    FrameFlags, FrameType, MAX_CONTROL_JSON_LEN, MAX_PAYLOAD_LEN, SKYLINK_MAGIC, SKYLINK_VERSION,
-    ScreenFramePayload, SharedMemoryDescriptorPayload,
+    AudioOpusPayload, ContextFrame, CursorCropPayload, ENVELOPE_HEADER_LEN, Envelope,
+    FrameCodecError, FrameFlags, FrameType, MAX_CONTEXT_FRAMES, MAX_CONTROL_JSON_LEN,
+    MAX_PAYLOAD_LEN, SKYLINK_MAGIC, SKYLINK_VERSION, ScreenFramePayload,
+    SharedMemoryDescriptorPayload,
 };
 pub use host_rpc::{
     HostAuthLease, HostRpcNotification, HostRpcRequest, HostRpcResponse, HostSettingsSchema,

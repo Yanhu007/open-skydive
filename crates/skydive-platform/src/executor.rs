@@ -8,17 +8,18 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use skydive_proto::{
-    ClientEvent, CommandBody, CommandExecutionResult, CommandTiming, CommandUpdateOp, CoordMode,
-    ExecutionMode, NackReason, Point, SafetyOutcome, ServerEvent,
+    ClientEvent, CommandBody, CommandExecutionResult, CommandTiming, CommandUpdateOp, ContextFrame,
+    CoordMode, ExecutionMode, NackReason, Point, SafetyOutcome, ServerEvent,
 };
 use skydive_transport::ClientTransport;
 use tokio::sync::Notify;
 
 use crate::capture::{
     CapturedRgbaFrame, ComposedHit, MultiDisplayLayout, build_cursor_crop_payload,
-    build_multi_display_frame_payload, current_unix_ms, diff_rgba_frame,
+    build_multi_display_frame_payload, current_unix_ms,
 };
 use crate::coordinates::{CoordinateMapper, DisplayFrameFence, magnetic_snap_logical};
+use crate::observation::{CaptureScope, Observation, preview, target_changed, thumbnail};
 use crate::settlement::SettlementDetector;
 use crate::trace_log::{SessionTraceLogger, TraceRecord, sanitize_command_for_log};
 use crate::traits::{AccessibilityProvider, InputInjector, PlatformError, ScreenCaptureProvider};
@@ -137,6 +138,9 @@ pub struct ClientExecutor {
     accessibility: Option<Arc<dyn AccessibilityProvider>>,
     capture: Option<Arc<dyn ScreenCaptureProvider>>,
     settlement: SettlementDetector,
+    decision_frame: Option<CapturedRgbaFrame>,
+    onset: Option<ContextFrame>,
+    unconfirmed: Option<CommandBody>,
     human_interrupted: Arc<AtomicBool>,
     interactive_pause: bool,
     speech_end_ms: Option<Arc<AtomicU64>>,
@@ -181,6 +185,9 @@ impl ClientExecutor {
             accessibility,
             capture,
             settlement: SettlementDetector::default(),
+            decision_frame: None,
+            onset: None,
+            unconfirmed: None,
             human_interrupted: Arc::new(AtomicBool::new(false)),
             interactive_pause: false,
             speech_end_ms: None,
@@ -265,6 +272,12 @@ impl ClientExecutor {
         self
     }
 
+    #[must_use]
+    pub fn with_speech_onset(mut self, onset: Option<ContextFrame>) -> Self {
+        self.onset = onset;
+        self
+    }
+
     /// Returns a notifier that AX/UIA focus or value-change listeners can signal to wake
     /// adaptive visual settlement early.
     pub fn ax_wakeup_handle(&self) -> Arc<Notify> {
@@ -316,8 +329,21 @@ impl ClientExecutor {
         }
 
         transport.drain_stale_events();
+        self.decision_frame = None;
+        self.unconfirmed = None;
         let mut observed_cutoff = transport.cancelled_through();
         let mut latest_webp = self.capture_and_push_frame(transport);
+        if self.capture.is_some() && latest_webp.is_none() {
+            return self.finish_outcome(
+                ExecutorStatus::Failed,
+                "No authorized initial screen observation".into(),
+                0,
+                started,
+                None,
+                Vec::new(),
+                Vec::new(),
+            );
+        }
         let initial_text = self.enrich_goal_with_desktop_state(goal);
         if let Err(err) = transport
             .send_event(ClientEvent::InputTextAppend {
@@ -353,6 +379,7 @@ impl ClientExecutor {
         let mut overlay_commands = Vec::new();
         let mut trace = Vec::new();
         let mut speech_to_action = None;
+        let mut observation: Option<Observation> = None;
 
         while let Some(event) = transport.recv_event().await {
             if let Some(batch_seq) = event.cancelled_batch() {
@@ -374,6 +401,21 @@ impl ClientExecutor {
                     );
                 }
                 batch_results.clear();
+                observation = None;
+                self.onset = None;
+                if let ServerEvent::ComputerCommands { updates, .. } = &event
+                    && updates.iter().any(|u| u.input_video_capture_ntp_ms > 0)
+                    && let Some(scope) = self.capture_scope(self.config.display_id)
+                {
+                    match scope
+                        .sample(true)
+                        .await
+                        .and_then(|f| preview(&thumbnail(&f), scope.generation, true))
+                    {
+                        Ok(anchor) => self.onset = Some(anchor),
+                        Err(err) => tracing::warn!(%err, "speech onset preview unavailable"),
+                    }
+                }
                 speech_to_action = None;
                 nacked_batch_seq = None;
                 current_batch_seq = batch_seq;
@@ -437,6 +479,9 @@ impl ClientExecutor {
                         let Some(cmd) = upd.command else {
                             continue;
                         };
+                        if matches!(cmd, CommandBody::Sleep { .. }) && observation.is_none() {
+                            observation = self.observe(true);
+                        }
                         if let CommandBody::Done { summary } = cmd {
                             latest_webp = self.capture_and_push_frame(transport);
                             if batch_seq <= transport.cancelled_through() {
@@ -471,6 +516,7 @@ impl ClientExecutor {
                         }
 
                         if let Err(stale_reason) = self.frame_fence.validate(upd.frame_generation) {
+                            observation = None;
                             nacked_batch_seq = Some(batch_seq);
                             batch_results.clear();
                             let _ = self.injector.release_all();
@@ -508,6 +554,7 @@ impl ClientExecutor {
                         }
 
                         if let Some(nack_reason) = self.check_speculative_guards() {
+                            observation = None;
                             nacked_batch_seq = Some(batch_seq);
                             batch_results.clear();
                             let _ = self.injector.release_all();
@@ -548,7 +595,13 @@ impl ClientExecutor {
                         let frontmost_app = self.observe_frontmost_app();
                         let focused_pw = self.is_focused_password();
                         let dsl_line = sanitize_command_for_log(&cmd, focused_pw);
-                        let res = if mode == ExecutionMode::DryRun {
+                        let res = if self
+                            .unconfirmed
+                            .as_ref()
+                            .is_some_and(|prev| repeats_activation(prev, &cmd))
+                        {
+                            Err(PlatformError::StaleTarget)
+                        } else if mode == ExecutionMode::DryRun {
                             match &cmd {
                                 CommandBody::Inspect => {
                                     self.send_inspect_result(&upd.id, transport).await;
@@ -577,6 +630,7 @@ impl ClientExecutor {
                                     &cmd,
                                     transport,
                                     &mut overlay_commands,
+                                    observation.as_ref(),
                                 ) => result,
                             }
                         };
@@ -600,29 +654,23 @@ impl ClientExecutor {
                         };
                         match res {
                             Ok(snapped_point) => {
-                                if mode == ExecutionMode::Act
-                                    && matches!(
+                                if mode == ExecutionMode::Act && cmd.mutates_desktop() {
+                                    let activation = matches!(
                                         cmd,
                                         CommandBody::Click { .. }
                                             | CommandBody::ClickElement { .. }
-                                            | CommandBody::Text { .. }
-                                            | CommandBody::TextElement { .. }
-                                            | CommandBody::Drag { .. }
-                                            | CommandBody::Press { .. }
-                                            | CommandBody::Hotkey { .. }
-                                            | CommandBody::Scroll { .. }
-                                            | CommandBody::OpenApp { .. }
-                                            | CommandBody::OpenUri { .. }
-                                            | CommandBody::FocusApp { .. }
-                                            | CommandBody::FocusElement { .. }
-                                    )
-                                    && let Some(clock) = &self.speech_end_ms
-                                    && let end @ 1.. = clock.swap(0, Ordering::AcqRel)
-                                {
-                                    speech_to_action = i64::try_from(
-                                        i128::from(command_start_ms) - i128::from(end),
-                                    )
-                                    .ok();
+                                    ) || matches!(&cmd, CommandBody::Press { key } if key.eq_ignore_ascii_case("space"));
+                                    observation = self.observe(activation);
+                                    self.unconfirmed =
+                                        (activation && observation.is_some()).then(|| cmd.clone());
+                                    if let Some(clock) = &self.speech_end_ms
+                                        && let end @ 1.. = clock.swap(0, Ordering::AcqRel)
+                                    {
+                                        speech_to_action = i64::try_from(
+                                            i128::from(command_start_ms) - i128::from(end),
+                                        )
+                                        .ok();
+                                    }
                                 }
                                 trace.push(format!("{dsl_line} -> ok ({exec_ms}ms)"));
                                 if let Some(logger) = &self.trace_logger {
@@ -657,6 +705,23 @@ impl ClientExecutor {
                             Err(err) => {
                                 let err_str = err.to_string();
                                 trace.push(format!("{dsl_line} -> ERR: {err_str}"));
+                                if matches!(err, PlatformError::StaleTarget) {
+                                    nacked_batch_seq = Some(batch_seq);
+                                    batch_results.clear();
+                                    observation = None;
+                                    let _ = self.injector.release_all();
+                                    if let Err(err) = transport
+                                        .send_event(ClientEvent::ComputerInputNack {
+                                            batch_seq,
+                                            aborted_from_command_id: upd.id,
+                                            reason: NackReason::StaleFrame,
+                                        })
+                                        .await
+                                    {
+                                        tracing::warn!(%err, "target invalidation was not delivered");
+                                    }
+                                    break;
+                                }
                                 if let Some(logger) = &self.trace_logger {
                                     logger.write_record(TraceRecord {
                                         ts_unix_ms: current_unix_ms(),
@@ -778,10 +843,25 @@ impl ClientExecutor {
                     let batch_wait_ms: u32 = batch_results
                         .iter()
                         .fold(0u32, |acc, r| acc.saturating_add(r.timing.queued_ms));
-                    let (settled_ms, webp) = tokio::select! {
+                    let settled = tokio::select! {
                         biased;
                         () = transport.batch_cancelled(frame_id) => continue,
-                        result = self.wait_for_settlement(transport) => result,
+                        result = self.finish_observation(transport, observation.take()) => result,
+                    };
+                    let (settled_ms, webp) = match settled {
+                        Ok(value) => value,
+                        Err(err) => {
+                            let _ = self.injector.release_all();
+                            return self.finish_outcome(
+                                ExecutorStatus::Failed,
+                                err.to_string(),
+                                total_steps,
+                                started,
+                                latest_webp,
+                                overlay_commands,
+                                trace,
+                            );
+                        }
                     };
                     if let Some(logger) = &self.trace_logger {
                         let mut timings = stage_timings.unwrap_or_default();
@@ -896,6 +976,7 @@ impl ClientExecutor {
         cmd: &CommandBody,
         transport: &ClientTransport,
         overlay_commands: &mut Vec<CommandBody>,
+        observation: Option<&Observation>,
     ) -> Result<Option<Point>, PlatformError> {
         // Synchronous accessibility calls can outlast a cancellation on another thread.
         // Recheck at the commit point, not just when the command was dequeued.
@@ -999,6 +1080,8 @@ impl ClientExecutor {
                     }
                 }
 
+                self.check_target(final_logical.unwrap_or(self.last_cursor_logical))
+                    .await?;
                 check_batch()?;
                 if self.config.background_first_dispatch
                     && *button == skydive_proto::MouseButton::Left
@@ -1018,6 +1101,7 @@ impl ClientExecutor {
                 let cx = (node.bounds.x as f32) + (node.bounds.width as f32) * 0.5;
                 let cy = (node.bounds.y as f32) + (node.bounds.height as f32) * 0.5;
                 self.last_cursor_logical = (cx, cy);
+                self.check_target((cx, cy)).await?;
                 check_batch()?;
                 if *button == skydive_proto::MouseButton::Left
                     && let Some(a11y) = &self.accessibility
@@ -1038,6 +1122,7 @@ impl ClientExecutor {
                 let cx = (node.bounds.x as f32) + (node.bounds.width as f32) * 0.5;
                 let cy = (node.bounds.y as f32) + (node.bounds.height as f32) * 0.5;
                 self.last_cursor_logical = (cx, cy);
+                self.check_target((cx, cy)).await?;
                 check_batch()?;
                 self.injector
                     .click(skydive_proto::MouseButton::Left, Some((cx, cy)))?;
@@ -1059,6 +1144,7 @@ impl ClientExecutor {
                 let cx = (node.bounds.x as f32) + (node.bounds.width as f32) * 0.5;
                 let cy = (node.bounds.y as f32) + (node.bounds.height as f32) * 0.5;
                 self.last_cursor_logical = (cx, cy);
+                self.check_target((cx, cy)).await?;
                 check_batch()?;
                 self.injector
                     .click(skydive_proto::MouseButton::Left, Some((cx, cy)))?;
@@ -1077,6 +1163,8 @@ impl ClientExecutor {
             CommandBody::Drag { from, to } => {
                 let (fx, fy) = self.map_point(*from)?;
                 let (tx, ty) = self.map_point(*to)?;
+                self.check_target((fx, fy)).await?;
+                check_batch()?;
                 self.injector.move_cursor(fx, fy)?;
                 check_batch()?;
                 self.injector.move_cursor(tx, ty)?;
@@ -1184,9 +1272,11 @@ impl ClientExecutor {
                 Ok(None)
             }
             CommandBody::Sleep { ms } => {
-                let capped = u64::from((*ms).min(350));
-                if capped > 0 {
-                    tokio::time::sleep(Duration::from_millis(capped)).await;
+                let wait = Duration::from_millis(u64::from((*ms).min(350)));
+                if let Some(job) = observation {
+                    let _ = tokio::time::timeout(wait, job.changed.notified()).await;
+                } else {
+                    tokio::time::sleep(wait).await;
                 }
                 Ok(None)
             }
@@ -1311,99 +1401,134 @@ impl ClientExecutor {
             })
     }
 
-    fn collect_secondary_frames(&self, cap: &dyn ScreenCaptureProvider) -> Vec<CapturedRgbaFrame> {
-        if !self.config.multi_display_composition || self.mapper.display_count() <= 1 {
+    fn capture_scope(&self, display_id: u16) -> Option<CaptureScope> {
+        Some(CaptureScope {
+            source: self.capture.clone()?,
+            accessibility: self.accessibility.clone(),
+            display_id,
+            display: self.mapper.display(display_id).copied(),
+            generation: self.frame_fence.current_generation(),
+            policy: crate::secure_mask::PrivacyMaskPolicy {
+                secure_field_mask: self.config.secure_field_mask,
+                fail_closed_on_a11y_error: self.config.secure_field_mask
+                    && self.accessibility.is_some(),
+                private_target_app: self
+                    .config
+                    .private_mode
+                    .then(|| self.config.expected_app.clone().unwrap_or_default()),
+            },
+        })
+    }
+
+    fn collect_secondary_frames(&self) -> Vec<CapturedRgbaFrame> {
+        if !self.config.multi_display_composition
+            || self.config.private_mode
+            || self.mapper.display_count() <= 1
+        {
             return Vec::new();
         }
         self.mapper
             .displays()
             .iter()
             .filter(|d| d.id != self.config.display_id)
-            .filter_map(|d| cap.capture_display(d.id).ok())
+            .filter_map(|d| {
+                self.capture_scope(d.id)?
+                    .read(false)
+                    .inspect_err(|err| {
+                        tracing::warn!(%err, "secondary display unavailable");
+                    })
+                    .ok()
+            })
             .collect()
     }
 
-    fn sanitize_captured_frame(&self, frame: &mut CapturedRgbaFrame) -> bool {
-        let policy = crate::secure_mask::PrivacyMaskPolicy {
-            secure_field_mask: self.config.secure_field_mask,
-            fail_closed_on_a11y_error: false,
-            private_target_app: if self.config.private_mode {
-                self.config.expected_app.clone()
-            } else {
-                None
-            },
+    async fn check_target(&self, (x, y): (f32, f32)) -> Result<(), PlatformError> {
+        let Some(scope) = self.capture_scope(self.config.display_id) else {
+            return Ok(());
         };
-        match crate::secure_mask::evaluate_frame_privacy(&policy, self.accessibility.as_deref()) {
-            crate::secure_mask::FramePrivacyVerdict::Allow {
-                mask_rects,
-                private_keep_rect,
-            } => {
-                let disp = self.mapper.display(frame.display_id).copied();
-                crate::secure_mask::apply_privacy_masks_rgba(
-                    frame,
-                    disp,
-                    &mask_rects,
-                    private_keep_rect,
-                );
-                true
-            }
-            crate::secure_mask::FramePrivacyVerdict::Hold(reason) => {
-                tracing::warn!(reason = ?reason, "holding captured frame under SecureFieldMask / Private Mode");
-                false
-            }
+        let reference = self
+            .decision_frame
+            .as_ref()
+            .ok_or(PlatformError::StaleTarget)?;
+        let point = self
+            .mapper
+            .from_global_logical(scope.display_id, x, y)
+            .ok_or(PlatformError::StaleTarget)?;
+        let current = scope.sample(true).await?;
+        if current.capture_ntp_ms < reference.capture_ntp_ms
+            || scope.generation != self.frame_fence.current_generation()
+            || target_changed(reference, &thumbnail(&current), point)
+        {
+            return Err(PlatformError::StaleTarget);
         }
+        if self.human_interrupted.load(Ordering::Acquire) {
+            return Err(PlatformError::InputInjection(
+                "physical input before dispatch".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn capture_and_push_frame(&mut self, transport: &ClientTransport) -> Option<Bytes> {
-        let cap = self.capture.as_ref().map(Arc::clone)?;
+        let scope = self.capture_scope(self.config.display_id)?;
         let cap_start = Instant::now();
-        let mut raw = cap.capture_display(self.config.display_id).ok()?;
-        if !self.sanitize_captured_frame(&mut raw) {
-            return None;
-        }
-        let secondary = self.collect_secondary_frames(cap.as_ref());
+        let raw = scope
+            .read(false)
+            .inspect_err(|err| tracing::warn!(%err, "screen unavailable"))
+            .ok()?;
         self.last_capture_ms = u32::try_from(cap_start.elapsed().as_millis()).unwrap_or(u32::MAX);
-        let generation = self.frame_fence.current_generation();
+        self.publish_frame(transport, &raw, scope.generation, Vec::new())
+            .inspect_err(|err| tracing::warn!(%err, "screen held"))
+            .ok()
+    }
+
+    fn publish_frame(
+        &mut self,
+        transport: &ClientTransport,
+        raw: &CapturedRgbaFrame,
+        generation: u64,
+        mut motion: Vec<ContextFrame>,
+    ) -> Result<Bytes, PlatformError> {
+        let secondary = self.collect_secondary_frames();
         let enc_start = Instant::now();
         let (payload, _, layout) = build_multi_display_frame_payload(
-            &raw,
+            raw,
             &secondary,
             &mut self.settlement,
             self.config.max_frame_width,
             generation,
-        )
-        .ok()?;
+        )?;
+        if self.frame_fence.current_generation() != generation
+            || raw.display_id != self.config.display_id
+        {
+            return Err(PlatformError::StaleTarget);
+        }
         self.last_encode_ms = u32::try_from(enc_start.elapsed().as_millis()).unwrap_or(u32::MAX);
         self.multi_display_layout = layout;
+        self.decision_frame = Some(thumbnail(raw));
         let webp = payload.webp_bytes.clone();
-        transport.push_screen_frame(payload);
-        Some(webp)
+        if let Some(onset) = self.onset.take() {
+            motion.insert(0, onset);
+        }
+        transport.push_observation(payload, motion);
+        Ok(webp)
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     async fn send_inspect_result(&mut self, id: &str, transport: &ClientTransport) {
-        if let Some(cap) = self.capture.as_ref().map(Arc::clone)
-            && let Ok(mut raw) = cap.capture_display(self.config.display_id)
-            && self.sanitize_captured_frame(&mut raw)
+        if let Some(scope) = self.capture_scope(self.config.display_id)
+            && let Ok(raw) = scope
+                .sample(true)
+                .await
+                .inspect_err(|err| tracing::warn!(%err, "inspect frame held"))
         {
-            let secondary = self.collect_secondary_frames(cap.as_ref());
-            let generation = self.frame_fence.current_generation();
-            // Push a fresh full-screen frame alongside the 2x crop so the server never
-            // reasons over a stale screenshot after `inspect`.
-            if let Ok((screen_payload, _, layout)) = build_multi_display_frame_payload(
-                &raw,
-                &secondary,
-                &mut self.settlement,
-                self.config.max_frame_width,
-                generation,
-            ) {
-                self.multi_display_layout = layout;
-                transport.push_screen_frame(screen_payload);
-            }
             let cx = self.last_cursor_logical.0.max(0.0) as u32;
             let cy = self.last_cursor_logical.1.max(0.0) as u32;
             if let Ok(crop) = build_cursor_crop_payload(&raw, cx, cy, 256) {
                 transport.push_cursor_crop(crop);
+            }
+            if let Err(err) = self.publish_frame(transport, &raw, scope.generation, Vec::new()) {
+                tracing::warn!(%err, "inspect frame not published");
             }
         }
         let snap = self
@@ -1425,65 +1550,50 @@ impl ClientExecutor {
             .await;
     }
 
-    async fn wait_for_settlement(&mut self, transport: &ClientTransport) -> (u32, Option<Bytes>) {
-        if self.capture.is_none() {
-            return (0, None);
-        }
-        self.settlement.reset_wait();
-        let started = Instant::now();
+    fn observe(&self, wait_for_change: bool) -> Option<Observation> {
+        Some(Observation::start(
+            self.capture_scope(self.config.display_id)?,
+            self.decision_frame.clone(),
+            self.ax_wakeup.clone(),
+            &self.config,
+            wait_for_change,
+        ))
+    }
 
-        // Wait up to `initial_settle_wait_ms` unless an AX/UIA change event wakes us early.
-        if self.config.initial_settle_wait_ms > 0 {
-            let _ = tokio::time::timeout(
-                Duration::from_millis(self.config.initial_settle_wait_ms),
-                self.ax_wakeup.notified(),
-            )
-            .await;
-        }
-
-        let mut latest_raw: Option<CapturedRgbaFrame> = None;
-        let max_dur = Duration::from_millis(self.config.max_settle_wait_ms);
-        let poll_dur = Duration::from_millis(self.config.settle_poll_interval_ms.max(1));
-
-        while started.elapsed() < max_dur {
-            if let Some(cap) = &self.capture
-                && let Ok(raw) = cap.capture_display(self.config.display_id)
-            {
-                let diff = diff_rgba_frame(&raw, &mut self.settlement);
-                latest_raw = Some(raw);
-                if diff.settled {
-                    break;
+    async fn finish_observation(
+        &mut self,
+        transport: &ClientTransport,
+        job: Option<Observation>,
+    ) -> Result<(u32, Option<Bytes>), PlatformError> {
+        let Some(job) = job.or_else(|| self.observe(false)) else {
+            return Ok((0, None));
+        };
+        let generation = job.generation;
+        let started = job.started;
+        let evidence = job.finish().await?;
+        let changed = self.decision_frame.as_ref().is_some_and(|reference| {
+            let current = thumbnail(&evidence.current);
+            let point = self.mapper.from_global_logical(
+                self.config.display_id,
+                self.last_cursor_logical.0,
+                self.last_cursor_logical.1,
+            );
+            match (&self.unconfirmed, point) {
+                (Some(CommandBody::Click { .. } | CommandBody::ClickElement { .. }), Some(p)) => {
+                    target_changed(reference, &current, p)
                 }
+                _ => reference.rgba != current.rgba,
             }
-            tokio::time::sleep(poll_dur).await;
-        }
-
-        let cap_opt = self.capture.as_ref().map(Arc::clone);
-        let latest_webp = latest_raw.and_then(|mut raw| {
-            if !self.sanitize_captured_frame(&mut raw) {
-                return None;
-            }
-            let secondary = cap_opt
-                .as_deref()
-                .map(|c| self.collect_secondary_frames(c))
-                .unwrap_or_default();
-            let generation = self.frame_fence.current_generation();
-            let (payload, _, layout) = build_multi_display_frame_payload(
-                &raw,
-                &secondary,
-                &mut self.settlement,
-                self.config.max_frame_width,
-                generation,
-            )
-            .ok()?;
-            self.multi_display_layout = layout;
-            let webp = payload.webp_bytes.clone();
-            transport.push_screen_frame(payload);
-            Some(webp)
         });
-
-        let elapsed_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
-        (elapsed_ms, latest_webp)
+        if changed {
+            self.unconfirmed = None;
+        }
+        self.last_capture_ms = evidence.capture_ms;
+        let webp = self.publish_frame(transport, &evidence.current, generation, evidence.motion)?;
+        Ok((
+            u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX),
+            Some(webp),
+        ))
     }
 
     async fn wait_for_window_and_focus(&self, title_hint: &str, max_wait_ms: u64) -> bool {
@@ -1644,6 +1754,16 @@ impl ClientExecutor {
             trace,
             trace_log_path,
         }
+    }
+}
+
+fn repeats_activation(previous: &CommandBody, next: &CommandBody) -> bool {
+    match (previous, next) {
+        (CommandBody::Click { point: Some(a), .. }, CommandBody::Click { point: Some(b), .. }) => {
+            (a.x - b.x).abs() <= 8.0 && (a.y - b.y).abs() <= 8.0
+        }
+        (CommandBody::Press { key: a }, CommandBody::Press { key: b }) => a.eq_ignore_ascii_case(b),
+        _ => previous == next,
     }
 }
 

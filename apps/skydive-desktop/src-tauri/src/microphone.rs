@@ -224,6 +224,29 @@ impl Mono16k {
     }
 }
 
+async fn capture_anchor() -> Result<skydive_proto::ContextFrame, &'static str> {
+    let tag = skydive_platform::SyntheticEventTag::for_current_process();
+    let (capture, a11y, _, mapper) =
+        super::build_native_executor_deps(tag).ok_or("no native display")?;
+    let display = mapper.display(0).copied().ok_or("no primary display")?;
+    skydive_platform::speech_onset_preview(capture, a11y, display)
+        .await
+        .map_err(|_| "onset capture unavailable")
+}
+
+type Anchors = JoinSet<Result<skydive_proto::ContextFrame, &'static str>>;
+
+fn take_anchor(anchors: &mut Anchors) -> Option<skydive_proto::ContextFrame> {
+    match anchors.try_join_next() {
+        Some(Ok(Ok(frame))) => Some(frame),
+        Some(_) => {
+            tracing::warn!("speech onset frame unavailable");
+            None
+        }
+        None => None,
+    }
+}
+
 async fn listen(
     tasks: &DesktopTasks,
     emit: impl Fn(DesktopUiEvent),
@@ -239,6 +262,7 @@ async fn listen(
         Result<String, skydive_platform::PlatformError>,
     )> = JoinSet::new();
     let mut prewarm = JoinSet::new();
+    let mut anchors = JoinSet::new();
     let mut pending: Option<RecognitionRequest> = None;
     let mut target = None;
     let mut clock = current_unix_ms();
@@ -254,8 +278,12 @@ async fn listen(
                 match event {
                     Some(SpeechEvent::Onset { start_ms, .. }) => {
                         jobs.abort_all();
+                        anchors = JoinSet::new();
                         pending = None;
                         target = tasks.speech_onset(start_ms)?;
+                        if client.is_some() && target.is_some() && tasks.active_id().is_none() {
+                            anchors.spawn(capture_anchor());
+                        }
                         if let Some(client) = client.clone() && prewarm.is_empty() {
                             prewarm.spawn(async move { client.prewarm_ws().await });
                         }
@@ -268,6 +296,7 @@ async fn listen(
                     }
                     Some(SpeechEvent::Noise) => {
                         jobs.abort_all();
+                        anchors = JoinSet::new();
                         pending = None;
                         if let Some(t) = target.take() {
                             tasks.finish_speech(t, None)?;
@@ -290,11 +319,14 @@ async fn listen(
                                         emit(DesktopUiEvent::VoicePreview { text });
                                     }
                                     Transcript::Final { text, end_ms } => {
-                                        if let Some(t) = target.take() {
+                                        if let Some(mut t) = target.take() {
+                                            t.onset = take_anchor(&mut anchors);
+                                            anchors = JoinSet::new();
                                             tasks.finish_speech(t, Some((text, end_ms)))?;
                                         }
                                     }
                                     Transcript::Noise => {
+                                        anchors = JoinSet::new();
                                         if let Some(t) = target.take() {
                                             tasks.finish_speech(t, None)?;
                                         }
@@ -316,10 +348,8 @@ async fn listen(
         {
             let recognizer = stt.clone();
             jobs.spawn(async move {
-                (
-                    request.key,
-                    recognizer.transcribe_pcm16(&request.samples).await,
-                )
+                let result = recognizer.transcribe_pcm16(&request.samples).await;
+                (request.key, result)
             });
         }
     }

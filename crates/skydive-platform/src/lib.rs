@@ -19,6 +19,7 @@ pub mod macos_capture;
 #[cfg(target_os = "macos")]
 pub mod macos_hook;
 pub mod magic_tag;
+mod observation;
 pub mod permissions_guide;
 pub mod recorder;
 pub mod remote_executor;
@@ -66,6 +67,7 @@ pub use input_guards::{
 pub use magic_tag::{
     BASE_MAGIC_TAG, DOUBLE_ESC_WINDOW, RawInputEvent, SyntheticEventTag, YieldAction, YieldDetector,
 };
+pub use observation::speech_onset_preview;
 pub use permissions_guide::{
     PermissionGuideCallout, PermissionStep, SystemSettingsPage, build_permission_guide,
     detect_system_settings_page,
