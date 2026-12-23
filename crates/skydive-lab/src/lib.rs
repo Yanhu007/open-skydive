@@ -427,7 +427,8 @@ mod tests {
 
         use skydive_platform::{
             AccessibilityProvider, AccessibilitySnapshot, CapturedRgbaFrame, ClientExecutor,
-            ExecutorConfig, ExecutorStatus, InputInjector, PlatformError, ScreenCaptureProvider,
+            DragPhase, ExecutorConfig, ExecutorStatus, InputInjector, PlatformError,
+            ScreenCaptureProvider,
         };
         use skydive_proto::MouseButton;
         use skydive_transport::ServerTransport;
@@ -440,6 +441,9 @@ mod tests {
             events: Mutex<Vec<String>>,
             released: Mutex<usize>,
             pointer: Option<(f32, f32)>,
+            drag: Mutex<Vec<(DragPhase, (f32, f32))>>,
+            moved: Notify,
+            fail_motion: bool,
         }
         impl InputInjector for RecordingInjector {
             fn event_tag(&self) -> SyntheticEventTag {
@@ -457,6 +461,16 @@ mod tests {
             }
             fn click(&self, _b: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError> {
                 self.events.lock().unwrap().push(format!("click({at:?})"));
+                Ok(())
+            }
+            fn drag_event(&self, phase: DragPhase, at: (f32, f32)) -> Result<(), PlatformError> {
+                if phase == DragPhase::Move {
+                    self.moved.notify_one();
+                    if self.fail_motion {
+                        return Err(PlatformError::InputInjection("drag motion failed".into()));
+                    }
+                }
+                self.drag.lock().unwrap().push((phase, at));
                 Ok(())
             }
             fn scroll(&self, _dy: i32, _dx: i32) -> Result<(), PlatformError> {
@@ -533,6 +547,124 @@ mod tests {
                 scale_factor: 1.0,
                 is_primary: true,
             }])
+        }
+
+        async fn drag_trial(
+            injector: &Arc<RecordingInjector>,
+            mode: ExecutionMode,
+            interrupt: bool,
+        ) -> skydive_platform::ExecutorOutcome {
+            let mut commands = vec![CommandBody::Drag {
+                from: Point::new(0.0, 0.0),
+                to: Point::new(1000.0, 1000.0),
+            }];
+            if interrupt || injector.fail_motion {
+                commands.push(CommandBody::Press {
+                    key: "Enter".into(),
+                });
+            }
+            let runner = ScriptedTurnRunner::new(vec![
+                commands,
+                vec![CommandBody::Done {
+                    summary: "Observed".into(),
+                }],
+            ]);
+            let (mut client, server) = in_memory_pair(16);
+            let actor = SessionActor::new(
+                SessionConfig::sidecar("drag").with_instant_router(false),
+                server,
+                Arc::new(runner),
+            );
+            let task = tokio::spawn(actor.run());
+            let controls = client.control_sender();
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig::default(),
+                mapper(),
+                injector.clone(),
+                None,
+                Some(Arc::new(StaticCapture)),
+            )
+            .with_isolated_desktop();
+            let result = tokio::time::timeout(Duration::from_secs(3), async {
+                let goal = executor.run_goal(&mut client, "Draw a diagonal", mode, 4);
+                let stop = async {
+                    if interrupt {
+                        injector.moved.notified().await;
+                        controls.send(ClientEvent::SessionStop).await.unwrap();
+                    }
+                };
+                tokio::join!(goal, stop).0
+            })
+            .await
+            .unwrap();
+            drop(client);
+            task.await.unwrap().unwrap();
+            result
+        }
+
+        #[tokio::test]
+        async fn drag_holds_over_intermediate_points_and_releases_at_the_mapped_destination() {
+            let injector = Arc::new(RecordingInjector::default());
+            let result = drag_trial(&injector, ExecutionMode::Act, false).await;
+            assert_eq!(result.status, ExecutorStatus::Completed);
+            let events = injector.drag.lock().unwrap();
+            assert_eq!(events.first(), Some(&(DragPhase::Down, (0.0, 0.0))));
+            assert!(events.len() > 3);
+            let motion = &events[1..events.len() - 1];
+            assert!(motion.iter().all(|(phase, _)| *phase == DragPhase::Move));
+            assert!(motion.windows(2).all(|pair| {
+                let [(_, (x1, y1)), (_, (x2, y2))] = pair else {
+                    unreachable!()
+                };
+                x1 < x2 && y1 < y2
+            }));
+            assert_eq!(motion.last(), Some(&(DragPhase::Move, (1919.0, 1079.0))));
+            assert_eq!(events.last(), Some(&(DragPhase::Up, (1919.0, 1079.0))));
+            assert!(injector.events.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn stopping_a_drag_releases_in_place_and_skips_later_input() {
+            let injector = Arc::new(RecordingInjector::default());
+            let result = drag_trial(&injector, ExecutionMode::Act, true).await;
+            assert_eq!(result.status, ExecutorStatus::PausedByUser);
+            let events = injector.drag.lock().unwrap();
+            let last_move = events[events.len() - 2];
+            assert_eq!(last_move.0, DragPhase::Move);
+            assert!(last_move.1.0 < 1919.0);
+            assert_eq!(events.last(), Some(&(DragPhase::Up, last_move.1)));
+            assert!(injector.events.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn failed_drag_motion_releases_without_clicking_or_typing() {
+            let injector = Arc::new(RecordingInjector {
+                fail_motion: true,
+                ..Default::default()
+            });
+            let result = drag_trial(&injector, ExecutionMode::Act, false).await;
+            assert!(
+                result
+                    .trace
+                    .iter()
+                    .any(|s| s.contains("drag motion failed"))
+            );
+            assert_eq!(
+                *injector.drag.lock().unwrap(),
+                [(DragPhase::Down, (0.0, 0.0)), (DragPhase::Up, (0.0, 0.0)),]
+            );
+            assert!(injector.events.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn preview_modes_never_press_a_drag_button() {
+            for mode in [ExecutionMode::DryRun, ExecutionMode::Guide] {
+                let injector = Arc::new(RecordingInjector::default());
+                let outcome = drag_trial(&injector, mode, false).await;
+                assert_eq!(outcome.status, ExecutorStatus::Completed);
+                assert!(injector.drag.lock().unwrap().is_empty());
+                assert!(injector.events.lock().unwrap().is_empty());
+            }
         }
 
         struct CancelDuringHitTest {

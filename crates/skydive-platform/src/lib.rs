@@ -6,6 +6,7 @@ pub mod app_notes;
 pub mod capture;
 pub mod capture_ring;
 pub mod coordinates;
+mod drag;
 pub mod executor;
 pub mod hotkey;
 pub mod ink_tracking;
@@ -91,8 +92,8 @@ pub use trace_log::{
     DEFAULT_TRACE_DIR, SessionTraceLogger, TraceRecord, redact_secrets, sanitize_command_for_log,
 };
 pub use traits::{
-    AccessibilityProvider, AccessibilitySnapshot, DisplayTopologyProvider, InputInjector,
-    PlatformError, ScreenCaptureProvider,
+    AccessibilityProvider, AccessibilitySnapshot, DisplayTopologyProvider, DragPhase,
+    InputInjector, PlatformError, ScreenCaptureProvider,
 };
 pub use voice::{
     AUDIO_SAMPLE_RATE_48K, LocalSttClient, LoopbackTarget, NoiseEscapingVad, OnnxSttModel,

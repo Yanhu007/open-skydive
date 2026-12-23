@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use skydive_proto::MouseButton;
 
 use crate::magic_tag::SyntheticEventTag;
-use crate::traits::{InputInjector, PlatformError};
+use crate::traits::{DragPhase, InputInjector, PlatformError};
 
 /// Computes the canonical uppercase colon-hex SHA-256 fingerprint of a DER-encoded X.509 certificate.
 pub fn compute_cert_sha256_fingerprint(cert_der: &[u8]) -> String {
@@ -99,6 +99,10 @@ pub enum RemoteControlAction {
         button: MouseButton,
         /// Optional target coordinate.
         at: Option<(f32, f32)>,
+    },
+    Drag {
+        phase: DragPhase,
+        at: (f32, f32),
     },
     /// Scroll wheel delta `(dy, dx)`.
     Scroll {
@@ -203,6 +207,11 @@ impl InputInjector for RemoteInputExecutor {
             .send_action(RemoteControlAction::Click { button, at })
     }
 
+    fn drag_event(&self, phase: DragPhase, at: (f32, f32)) -> Result<(), PlatformError> {
+        self.transport
+            .send_action(RemoteControlAction::Drag { phase, at })
+    }
+
     fn scroll(&self, dy: i32, dx: i32) -> Result<(), PlatformError> {
         self.transport
             .send_action(RemoteControlAction::Scroll { dy, dx })
@@ -241,6 +250,7 @@ pub fn dispatch_remote_action(
     match action {
         RemoteControlAction::MoveCursor { x, y } => local_injector.move_cursor(*x, *y),
         RemoteControlAction::Click { button, at } => local_injector.click(*button, *at),
+        RemoteControlAction::Drag { phase, at } => local_injector.drag_event(*phase, *at),
         RemoteControlAction::Scroll { dy, dx } => local_injector.scroll(*dy, *dx),
         RemoteControlAction::UnicodeText { text } => local_injector.inject_unicode_text(text),
         RemoteControlAction::PressKey { key } => local_injector.press_key(key),
@@ -287,6 +297,13 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("click({btn:?},{at:?})"));
+            Ok(())
+        }
+        fn drag_event(&self, phase: DragPhase, at: (f32, f32)) -> Result<(), PlatformError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("drag({phase:?},{at:?})"));
             Ok(())
         }
         fn scroll(&self, dy: i32, dx: i32) -> Result<(), PlatformError> {
@@ -363,6 +380,9 @@ mod tests {
         remote
             .click(MouseButton::Left, Some((120.0, 240.0)))
             .unwrap();
+        remote.drag_event(DragPhase::Down, (10.0, 20.0)).unwrap();
+        remote.drag_event(DragPhase::Move, (30.0, 40.0)).unwrap();
+        remote.drag_event(DragPhase::Up, (30.0, 40.0)).unwrap();
         remote.inject_unicode_text("hello remote").unwrap();
         remote.release_all().unwrap();
 
@@ -375,6 +395,9 @@ mod tests {
             vec![
                 "move(120,240)",
                 "click(Left,Some((120.0, 240.0)))",
+                "drag(Down,(10.0, 20.0))",
+                "drag(Move,(30.0, 40.0))",
+                "drag(Up,(30.0, 40.0))",
                 "text(hello remote)",
                 "release"
             ]

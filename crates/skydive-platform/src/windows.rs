@@ -30,7 +30,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::magic_tag::SyntheticEventTag;
-use crate::traits::{InputInjector, PlatformError};
+use crate::traits::{DragPhase, InputInjector, PlatformError};
 
 /// Enables `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` for the current process.
 pub fn enable_per_monitor_dpi_v2() -> bool {
@@ -249,17 +249,22 @@ impl InputInjector for Win32InputInjector {
         Ok(Some((point.x as f32, point.y as f32)))
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
     fn move_cursor(&self, x: f32, y: f32) -> Result<(), PlatformError> {
-        let (abs_x, abs_y) = logical_to_win32_virtual_desktop(x, y);
-        let input = make_mouse_input(
-            abs_x,
-            abs_y,
-            0,
-            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-            self.tag.as_usize(),
-        );
-        Self::dispatch(&[input])
+        Self::dispatch(&[absolute_move(x, y, self.tag)])
+    }
+
+    fn drag_event(&self, phase: DragPhase, (x, y): (f32, f32)) -> Result<(), PlatformError> {
+        let extra = self.tag.as_usize();
+        match phase {
+            DragPhase::Down => Self::dispatch(&[
+                absolute_move(x, y, self.tag),
+                make_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTDOWN, extra),
+            ]),
+            DragPhase::Move => self.move_cursor(x, y),
+            DragPhase::Up => {
+                Self::dispatch(&[make_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP, extra)])
+            }
+        }
     }
 
     fn click(&self, button: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError> {
@@ -380,6 +385,17 @@ fn logical_to_win32_virtual_desktop(x: f32, y: f32) -> (i32, i32) {
         .clamp(0.0, 65_535.0)
         .round() as i32;
     (abs_x, abs_y)
+}
+
+fn absolute_move(x: f32, y: f32, tag: SyntheticEventTag) -> INPUT {
+    let (abs_x, abs_y) = logical_to_win32_virtual_desktop(x, y);
+    make_mouse_input(
+        abs_x,
+        abs_y,
+        0,
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        tag.as_usize(),
+    )
 }
 
 fn make_mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: u32, extra: usize) -> INPUT {

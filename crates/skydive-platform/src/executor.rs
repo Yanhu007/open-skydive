@@ -704,7 +704,10 @@ impl ClientExecutor {
                             && matches!(&cmd, CommandBody::Press { key } if key.eq_ignore_ascii_case("space"))
                         {
                             Err(PlatformError::StaleTarget)
-                        } else if mode == ExecutionMode::DryRun {
+                        } else if mode == ExecutionMode::DryRun
+                            || (mode == ExecutionMode::Guide
+                                && matches!(cmd, CommandBody::Drag { .. }))
+                        {
                             match &cmd {
                                 CommandBody::Inspect => self
                                     .send_inspect_result(&upd.id, transport, false)
@@ -1313,14 +1316,30 @@ impl ClientExecutor {
                 Ok(None)
             }
             CommandBody::Drag { from, to } => {
-                let (fx, fy) = self.map_point(*from)?;
-                let (tx, ty) = self.map_point(*to)?;
-                self.check_target((fx, fy), None).await?;
-                check_batch()?;
-                self.injector.move_cursor(fx, fy)?;
-                check_batch()?;
-                self.injector.move_cursor(tx, ty)?;
-                self.last_cursor_logical = (tx, ty);
+                if self.config.coord_mode == CoordMode::Normalized1000
+                    && let Some(layout) = &self.multi_display_layout
+                    && (from.x >= layout.active_norm_x1 || to.x >= layout.active_norm_x1)
+                {
+                    return Err(PlatformError::StaleTarget);
+                }
+                let generation = self.frame_fence.current_generation();
+                let start = self.map_point(*from)?;
+                let end = self.map_point(*to)?;
+                self.check_target(start, None).await?;
+                crate::drag::execute(
+                    self.injector.as_ref(),
+                    start,
+                    end,
+                    &mut self.last_cursor_logical,
+                    || {
+                        check_batch()?;
+                        if self.frame_fence.current_generation() != generation {
+                            return Err(PlatformError::StaleTarget);
+                        }
+                        Ok(())
+                    },
+                )
+                .await?;
                 Ok(None)
             }
             CommandBody::Scroll { dy, dx } => {

@@ -94,6 +94,14 @@ mod tests {
             button: MouseButton::Left,
             point: Some(Point::new(820.0, 120.0)),
         };
+        let drag = CommandBody::Drag {
+            from: Point::new(820.0, 120.0),
+            to: Point::new(100.0, 100.0),
+        };
+        assert_eq!(
+            Tier1Policy::new().evaluate(&drag, &mail_ctx).outcome,
+            SafetyOutcome::ConfirmRequired
+        );
 
         let (d_send, chk_send) = engine.evaluate_and_register(&click_send, &mail_ctx);
         assert_eq!(d_send.outcome, SafetyOutcome::ConfirmRequired);

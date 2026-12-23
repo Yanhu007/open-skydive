@@ -28,6 +28,7 @@ struct ActiveHookState {
     on_action: YieldCallback,
     last_physical_pt: Option<(i32, i32)>,
     last_injected_mouse_at: Option<Instant>,
+    injected_left_down: bool,
     consecutive_physical_moves: u8,
     last_physical_move_at: Option<Instant>,
 }
@@ -70,6 +71,7 @@ impl Win32PhysicalInputMonitor {
                 on_action: Arc::new(on_action),
                 last_physical_pt: None,
                 last_injected_mouse_at: None,
+                injected_left_down: false,
                 consecutive_physical_moves: 0,
                 last_physical_move_at: None,
             });
@@ -158,6 +160,7 @@ const LLKHF_INJECTED: u32 = 0x0000_0010;
 const PHYSICAL_MOVE_DEADZONE_PX: i32 = 24;
 
 const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONDOWN: u32 = 0x0204;
 const WM_MBUTTONDOWN: u32 = 0x0207;
 const WM_MOUSEWHEEL: u32 = 0x020A;
@@ -172,7 +175,7 @@ unsafe extern "system" fn low_level_mouse_proc(
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
         let msg = u32::try_from(wparam).unwrap_or(0);
         if (info.flags & LLMHF_INJECTED) != 0 {
-            sync_injected_pointer_position(info.pt.x, info.pt.y);
+            sync_injected_pointer_position(msg, info.pt.x, info.pt.y);
         } else {
             let should_yield = match msg {
                 WM_MOUSEMOVE => check_physical_move_exceeds_deadzone(info.pt.x, info.pt.y),
@@ -190,11 +193,16 @@ unsafe extern "system" fn low_level_mouse_proc(
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
 }
 
-fn sync_injected_pointer_position(x: i32, y: i32) {
+fn sync_injected_pointer_position(msg: u32, x: i32, y: i32) {
     let mut guard = hook_state_cell()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(state) = guard.as_mut() {
+        match msg {
+            WM_LBUTTONDOWN => state.injected_left_down = true,
+            WM_LBUTTONUP => state.injected_left_down = false,
+            _ => {}
+        }
         state.last_physical_pt = Some((x, y));
         state.last_injected_mouse_at = Some(Instant::now());
         state.consecutive_physical_moves = 0;
@@ -208,6 +216,11 @@ fn check_physical_move_exceeds_deadzone(x: i32, y: i32) -> bool {
     let Some(state) = guard.as_mut() else {
         return false;
     };
+    // During a drag every step refreshes the rebound timer. Do not mask a
+    // physical takeover for the entire gesture.
+    if state.injected_left_down {
+        return true;
+    }
     let now = Instant::now();
     // Ignore isolated cursor-sync rebounds emitted by remote/virtual display drivers right after
     // synthetic mouse injection.

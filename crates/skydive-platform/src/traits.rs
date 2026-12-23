@@ -42,6 +42,15 @@ pub struct AccessibilitySnapshot {
     pub interactive_nodes: Vec<InteractiveNode>,
 }
 
+/// One left-button transition of a drag, in global logical coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DragPhase {
+    Down,
+    Move,
+    Up,
+}
+
 /// Abstraction over OS synthetic pointer and keyboard injection.
 ///
 /// Implementations MUST stamp every injected event with [`SyntheticEventTag`].
@@ -60,6 +69,11 @@ pub trait InputInjector: Send + Sync {
 
     /// Performs a mouse click at the current or specified global logical coordinate.
     fn click(&self, button: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError>;
+
+    /// Post a single transition. `Move` must preserve the press, not simulate a hover.
+    fn drag_event(&self, _phase: DragPhase, _at: (f32, f32)) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported("left-button drag"))
+    }
 
     /// Scrolls vertically (`dy`) and horizontally (`dx`).
     fn scroll(&self, dy: i32, dx: i32) -> Result<(), PlatformError>;

@@ -191,6 +191,7 @@ impl Tier1Policy {
             CommandBody::Hotkey { keys } => evaluate_hotkey(keys),
             CommandBody::Click { .. }
             | CommandBody::ClickElement { .. }
+            | CommandBody::Drag { .. }
             | CommandBody::Press { .. } => self.evaluate_target_control(command, ctx),
             _ => GuardianDecision::allowed(),
         }

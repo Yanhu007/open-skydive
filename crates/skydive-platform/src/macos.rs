@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::ffi::{c_char, c_void};
 use std::ptr::null_mut;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use skydive_proto::{InteractiveNode, MouseButton};
 
@@ -17,8 +17,8 @@ use crate::macos_accessibility::MacOsAccessibilityProvider;
 use crate::macos_capture::{CGPoint, MacOsDesktopCapture, MacOsDisplayTopology};
 use crate::magic_tag::SyntheticEventTag;
 use crate::traits::{
-    AccessibilityProvider, AccessibilitySnapshot, DisplayTopologyProvider, InputInjector,
-    PlatformError, ScreenCaptureProvider,
+    AccessibilityProvider, AccessibilitySnapshot, DisplayTopologyProvider, DragPhase,
+    InputInjector, PlatformError, ScreenCaptureProvider,
 };
 
 type CGEventRef = *mut c_void;
@@ -41,6 +41,7 @@ const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
 const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
 const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
 const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+pub(crate) const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
 const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
 const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
 
@@ -396,12 +397,28 @@ fn release_source(src: CGEventSourceRef) {
 #[derive(Debug, Clone)]
 pub struct MacOsInputInjector {
     tag: SyntheticEventTag,
+    drag_position: Arc<Mutex<Option<(f32, f32)>>>,
 }
 
 impl MacOsInputInjector {
     /// Creates a new macOS input injector carrying `tag` for `CGEventSourceUserData`.
-    pub const fn new(tag: SyntheticEventTag) -> Self {
-        Self { tag }
+    pub fn new(tag: SyntheticEventTag) -> Self {
+        Self {
+            tag,
+            drag_position: Arc::default(),
+        }
+    }
+
+    fn post_left_mouse(&self, kind: u32, (x, y): (f32, f32)) -> Result<(), PlatformError> {
+        let src = create_event_source();
+        let pt = CGPoint {
+            x: f64::from(x),
+            y: f64::from(y),
+        };
+        // SAFETY: The event owns its source after creation. stamp_and_post releases the event.
+        let ev = unsafe { CGEventCreateMouseEvent(src, kind, pt, K_CG_MOUSE_BUTTON_LEFT) };
+        release_source(src);
+        stamp_and_post(ev, self.tag)
     }
 }
 
@@ -417,17 +434,22 @@ impl InputInjector for MacOsInputInjector {
     }
 
     fn move_cursor(&self, x: f32, y: f32) -> Result<(), PlatformError> {
-        let src = create_event_source();
-        let pt = CGPoint {
-            x: f64::from(x),
-            y: f64::from(y),
+        self.post_left_mouse(K_CG_EVENT_MOUSE_MOVED, (x, y))
+    }
+
+    fn drag_event(&self, phase: DragPhase, at: (f32, f32)) -> Result<(), PlatformError> {
+        let mut held = self
+            .drag_position
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let kind = match phase {
+            DragPhase::Down => K_CG_EVENT_LEFT_MOUSE_DOWN,
+            DragPhase::Move => K_CG_EVENT_LEFT_MOUSE_DRAGGED,
+            DragPhase::Up => K_CG_EVENT_LEFT_MOUSE_UP,
         };
-        // SAFETY: `CGEventCreateMouseEvent` accepts null or valid `CGEventSourceRef`.
-        let ev = unsafe {
-            CGEventCreateMouseEvent(src, K_CG_EVENT_MOUSE_MOVED, pt, K_CG_MOUSE_BUTTON_LEFT)
-        };
-        release_source(src);
-        stamp_and_post(ev, self.tag)
+        self.post_left_mouse(kind, at)?;
+        *held = (phase != DragPhase::Up).then_some(at);
+        Ok(())
     }
 
     fn click(&self, button: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError> {
@@ -667,6 +689,15 @@ impl InputInjector for MacOsInputInjector {
     }
 
     fn release_all(&self) -> Result<(), PlatformError> {
+        let mut held = self
+            .drag_position
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(at) = *held {
+            self.post_left_mouse(K_CG_EVENT_LEFT_MOUSE_UP, at)?;
+            *held = None;
+        }
+        drop(held);
         let src = create_event_source();
         // Release Shift (56), Control (59), Option (58), Command (55).
         for vk in [56u16, 59, 58, 55] {
@@ -890,7 +921,7 @@ pub struct MacOsPlatform {
 
 impl MacOsPlatform {
     /// Creates a new macOS platform handle carrying `tag` for `CGEventSourceUserData`.
-    pub const fn new(tag: SyntheticEventTag) -> Self {
+    pub fn new(tag: SyntheticEventTag) -> Self {
         Self {
             injector: MacOsInputInjector::new(tag),
             accessibility: MacOsAccessibilityProvider::new(),
@@ -920,6 +951,10 @@ impl InputInjector for MacOsPlatform {
 
     fn click(&self, button: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError> {
         self.injector.click(button, at)
+    }
+
+    fn drag_event(&self, phase: DragPhase, at: (f32, f32)) -> Result<(), PlatformError> {
+        self.injector.drag_event(phase, at)
     }
 
     fn scroll(&self, dy: i32, dx: i32) -> Result<(), PlatformError> {

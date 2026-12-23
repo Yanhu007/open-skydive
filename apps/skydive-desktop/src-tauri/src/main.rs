@@ -485,7 +485,7 @@ fn main() {
                                     ov.set_action(sanitized);
                                 }
                                 match cmd {
-                                    CommandBody::Move { point } => {
+                                    CommandBody::Move { point } | CommandBody::Drag { to: point, .. } => {
                                         if let Some(ov) = &rec_overlay {
                                             ov.set_cursor(*point);
                                         }

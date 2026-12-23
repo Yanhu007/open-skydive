@@ -12,7 +12,7 @@ To minimize Time-to-First-Action (TTFA) on Copilot `ws:/responses` (and HTTP/2 `
 | --- | --- | --- |
 | `move <x>,<y>` | Glide virtual/target cursor to normalized `(x, y)` in `[0, 1000]` | Animates at configured `Deliberate` / `Balanced` / `Fast` speed |
 | `click [left\|right\|middle\|double] [<x>,<y>\|#<id>]` | Click at current point, normalized `(x, y)`, or compacted AX/UIA node `#<id>` *(Stage 11.4)* | Applies `< 1 ms` AX/UIA magnetic sub-pixel snap (`<= 160×64 px`) or background-first semantic invoke on `#<id>` |
-| `drag <x1>,<y1> <x2>,<y2>` | Smooth press-drag-release gesture | Automatically releases on physical user interruption or abort |
+| `drag <x1>,<y1> <x2>,<y2>` | One left-button press, interpolated held motion, then release | Both points must be on the active display. Interruption, display changes or errors release in place. Guide and dry-run modes never press the button. |
 | `scroll <dy>[,<dx>]` | Pixel/wheel scroll at current cursor location (`negative=down`, `positive=up`) | Auto-centers cursor inside foreground window before scrolling; uses smooth wheel deltas |
 | `text [#<id>] <json_or_raw_string>` | Instant IME-immune Unicode text entry (focused element or AX/UIA node `#<id>` *(Stage 11.4)*) | Blocked automatically if focused element is a secure password field or macOS Secure Input is active |
 | `focus #<id>` *(Stage 11.4)* | Focus compacted AX/UIA element `#<id>` semantically | Enables reliable background-first field targeting without cursor warping |
@@ -27,6 +27,14 @@ To minimize Time-to-First-Action (TTFA) on Copilot `ws:/responses` (and HTTP/2 `
 | `inspect` | Request immediate AX/UIA interactive element tree + `2×` crop | Escalates next turn reasoning effort if previous action failed; deduplicated per turn & guarded after 2 consecutive inspect-only turns |
 | `confirm "<reason>"` | Pause and surface `GuardianCard` / Host approval before next action | Required before irreversible external sends, deletions, or purchases |
 | `done "<summary>"` | Mark current user/host goal complete with concise outcome summary | Blocked in same turn as mutating actions unless preceded by `verify_uia`; flushes final verification frame |
+
+`drag` remains one guarded DSL action. `ClientExecutor` validates the path before
+pressing, then rechecks human takeover, the batch cutoff and display generation
+between points. `InputInjector::drag_event` maps `down`, `move` and `up` to tagged
+native events or ordered `RemoteControlAction::Drag` messages. Custom injectors
+without drag support return an explicit error instead of reporting a hover as a
+successful drag. A remote peer must support all three phases and release held
+buttons if its connection closes.
 
 ### 1.2 Screen Overlay, Teaching & Ink Grammar
 
