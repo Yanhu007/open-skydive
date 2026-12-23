@@ -8,6 +8,7 @@ pub mod capture_ring;
 pub mod coordinates;
 mod drag;
 pub mod executor;
+mod held_key;
 pub mod hotkey;
 pub mod ink_tracking;
 pub mod input_guards;

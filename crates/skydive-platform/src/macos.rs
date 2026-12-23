@@ -13,6 +13,7 @@ use skydive_proto::{InteractiveNode, MouseButton};
 
 use crate::capture::CapturedRgbaFrame;
 use crate::coordinates::DisplayInfo;
+use crate::held_key::KeyLatch;
 use crate::macos_accessibility::MacOsAccessibilityProvider;
 use crate::macos_capture::{CGPoint, MacOsDesktopCapture, MacOsDisplayTopology};
 use crate::magic_tag::SyntheticEventTag;
@@ -60,6 +61,7 @@ const MAX_UNICODE_CHUNK: usize = 20;
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGEventSourceCreate(state_id: u32) -> CGEventSourceRef;
+    fn CGEventSourceKeyState(state_id: u32, virtual_key: u16) -> bool;
     fn CGEventCreateMouseEvent(
         source: CGEventSourceRef,
         mouse_type: u32,
@@ -398,6 +400,7 @@ fn release_source(src: CGEventSourceRef) {
 pub struct MacOsInputInjector {
     tag: SyntheticEventTag,
     drag_position: Arc<Mutex<Option<(f32, f32)>>>,
+    held_key: KeyLatch,
 }
 
 impl MacOsInputInjector {
@@ -406,6 +409,7 @@ impl MacOsInputInjector {
         Self {
             tag,
             drag_position: Arc::default(),
+            held_key: KeyLatch::default(),
         }
     }
 
@@ -418,6 +422,18 @@ impl MacOsInputInjector {
         // SAFETY: The event owns its source after creation. stamp_and_post releases the event.
         let ev = unsafe { CGEventCreateMouseEvent(src, kind, pt, K_CG_MOUSE_BUTTON_LEFT) };
         release_source(src);
+        stamp_and_post(ev, self.tag)
+    }
+
+    fn post_key(&self, vk: u16, down: bool, flags: u64) -> Result<(), PlatformError> {
+        let src = create_event_source();
+        // SAFETY: The event retains its source. stamp_and_post handles null and releases it.
+        let ev = unsafe { CGEventCreateKeyboardEvent(src, vk, down) };
+        release_source(src);
+        if !ev.is_null() {
+            // SAFETY: The event is valid and owned until it is posted.
+            unsafe { CGEventSetFlags(ev, flags) };
+        }
         stamp_and_post(ev, self.tag)
     }
 }
@@ -624,21 +640,26 @@ impl InputInjector for MacOsInputInjector {
         let vk = map_key_to_macos_vk(key).ok_or_else(|| {
             PlatformError::InputInjection(format!("unsupported macOS key `{key}`"))
         })?;
-        let src = create_event_source();
-        // SAFETY: Valid virtual keycode for `CGEventCreateKeyboardEvent`.
-        let down = unsafe { CGEventCreateKeyboardEvent(src, vk, true) };
-        let up = unsafe { CGEventCreateKeyboardEvent(src, vk, false) };
-        release_source(src);
-        if !down.is_null() {
-            // SAFETY: Clear stale modifier flags so e.g. Return never becomes Shift+Return.
-            unsafe { CGEventSetFlags(down, 0) };
+        self.post_key(vk, true, 0)?;
+        self.post_key(vk, false, 0)
+    }
+
+    fn hold_key(&self, key: &str) -> Result<(), PlatformError> {
+        if crate::input_guards::is_os_secure_input_enabled() {
+            return Err(PlatformError::InputInjection(
+                "blocked key hold while macOS Secure Input is active".into(),
+            ));
         }
-        if !up.is_null() {
-            // SAFETY: Same for key-up.
-            unsafe { CGEventSetFlags(up, 0) };
-        }
-        stamp_and_post(down, self.tag)?;
-        stamp_and_post(up, self.tag)
+        let vk = map_key_to_macos_vk(key).ok_or_else(|| {
+            PlatformError::InputInjection(format!("unsupported macOS key `{key}`"))
+        })?;
+        self.held_key.press(vk, || {
+            // SAFETY: Read-only query; never take ownership of a physical press.
+            if unsafe { CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID, vk) } {
+                return Err(PlatformError::InputInjection("key already down".into()));
+            }
+            self.post_key(vk, true, modifier_flag_for_key(key).unwrap_or(0))
+        })
     }
 
     fn hotkey(&self, keys: &[String]) -> Result<(), PlatformError> {
@@ -689,6 +710,7 @@ impl InputInjector for MacOsInputInjector {
     }
 
     fn release_all(&self) -> Result<(), PlatformError> {
+        let released = self.held_key.release(|vk| self.post_key(vk, false, 0))?;
         let mut held = self
             .drag_position
             .lock()
@@ -698,6 +720,9 @@ impl InputInjector for MacOsInputInjector {
             *held = None;
         }
         drop(held);
+        if released {
+            return Ok(());
+        }
         let src = create_event_source();
         // Release Shift (56), Control (59), Option (58), Command (55).
         for vk in [56u16, 59, 58, 55] {
@@ -967,6 +992,10 @@ impl InputInjector for MacOsPlatform {
 
     fn press_key(&self, key: &str) -> Result<(), PlatformError> {
         self.injector.press_key(key)
+    }
+
+    fn hold_key(&self, key: &str) -> Result<(), PlatformError> {
+        self.injector.hold_key(key)
     }
 
     fn hotkey(&self, keys: &[String]) -> Result<(), PlatformError> {

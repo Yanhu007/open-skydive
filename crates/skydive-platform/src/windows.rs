@@ -11,14 +11,15 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VK_ADD, VK_BACK, VK_CONTROL,
-    VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4,
-    VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_F12, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU,
-    VK_MULTIPLY, VK_NEXT, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR,
-    VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VK_ADD,
+    VK_BACK, VK_CONTROL, VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1,
+    VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_F12, VK_HOME,
+    VK_LEFT, VK_LWIN, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD,
+    VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB,
+    VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW,
@@ -29,6 +30,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT,
 };
 
+use crate::held_key::KeyLatch;
 use crate::magic_tag::SyntheticEventTag;
 use crate::traits::{DragPhase, InputInjector, PlatformError};
 
@@ -204,12 +206,16 @@ const fn ascii_digit_or_math_vk(code_unit: u16) -> Option<u16> {
 #[derive(Debug, Clone)]
 pub struct Win32InputInjector {
     tag: SyntheticEventTag,
+    held_key: KeyLatch,
 }
 
 impl Win32InputInjector {
     /// Creates a new Win32 input injector using `tag`.
-    pub const fn new(tag: SyntheticEventTag) -> Self {
-        Self { tag }
+    pub fn new(tag: SyntheticEventTag) -> Self {
+        Self {
+            tag,
+            held_key: KeyLatch::default(),
+        }
     }
 
     fn dispatch(inputs: &[INPUT]) -> Result<(), PlatformError> {
@@ -335,6 +341,18 @@ impl InputInjector for Win32InputInjector {
         )))
     }
 
+    fn hold_key(&self, key: &str) -> Result<(), PlatformError> {
+        let vk = map_key_name_to_vk(key)
+            .ok_or_else(|| PlatformError::InputInjection(format!("unmapped key `{key}`")))?;
+        self.held_key.press(vk, || {
+            // SAFETY: The high bit reports a currently pressed virtual key.
+            if unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
+                return Err(PlatformError::InputInjection("key already down".into()));
+            }
+            Self::dispatch(&[make_vk_input(vk, false, self.tag.as_usize())])
+        })
+    }
+
     fn hotkey(&self, keys: &[String]) -> Result<(), PlatformError> {
         let mut vks = Vec::with_capacity(keys.len());
         for k in keys {
@@ -355,6 +373,12 @@ impl InputInjector for Win32InputInjector {
 
     fn release_all(&self) -> Result<(), PlatformError> {
         let extra = self.tag.as_usize();
+        if self
+            .held_key
+            .release(|vk| Self::dispatch(&[make_vk_input(vk, true, extra)]))?
+        {
+            return Ok(());
+        }
         let inputs = [
             make_vk_input(VK_SHIFT, true, extra),
             make_vk_input(VK_CONTROL, true, extra),

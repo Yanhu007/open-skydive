@@ -67,6 +67,13 @@ mod tests {
         );
         assert_eq!(d2.outcome, SafetyOutcome::Blocked);
         assert_eq!(d2.rule_id, "deny.password_field");
+        let hold = CommandBody::Hold { target: "S".into() };
+        assert_eq!(
+            policy.evaluate(&hold, &pw_ctx).outcome,
+            SafetyOutcome::Blocked
+        );
+        let cleanup = policy.evaluate(&CommandBody::Release, &self_ctx);
+        assert_eq!(cleanup.outcome, SafetyOutcome::Allowed);
     }
 
     #[test]
@@ -100,6 +107,21 @@ mod tests {
         };
         assert_eq!(
             Tier1Policy::new().evaluate(&drag, &mail_ctx).outcome,
+            SafetyOutcome::ConfirmRequired
+        );
+        let focused_send = ActionContext {
+            focused_element: mail_ctx.target_element.clone(),
+            ..ActionContext::default()
+        };
+        assert_eq!(
+            Tier1Policy::new()
+                .evaluate(
+                    &CommandBody::Hold {
+                        target: "Return".into()
+                    },
+                    &focused_send
+                )
+                .outcome,
             SafetyOutcome::ConfirmRequired
         );
 

@@ -121,6 +121,10 @@ pub enum RemoteControlAction {
         /// Key name.
         key: String,
     },
+    /// Hold one key on the peer until `ReleaseAll` or peer disconnect.
+    HoldKey {
+        key: String,
+    },
     /// Dispatch shortcut chord.
     Hotkey {
         /// Ordered chord key names.
@@ -230,6 +234,12 @@ impl InputInjector for RemoteInputExecutor {
         })
     }
 
+    fn hold_key(&self, key: &str) -> Result<(), PlatformError> {
+        self.transport.send_action(RemoteControlAction::HoldKey {
+            key: key.to_owned(),
+        })
+    }
+
     fn hotkey(&self, keys: &[String]) -> Result<(), PlatformError> {
         self.transport.send_action(RemoteControlAction::Hotkey {
             keys: keys.to_vec(),
@@ -254,6 +264,7 @@ pub fn dispatch_remote_action(
         RemoteControlAction::Scroll { dy, dx } => local_injector.scroll(*dy, *dx),
         RemoteControlAction::UnicodeText { text } => local_injector.inject_unicode_text(text),
         RemoteControlAction::PressKey { key } => local_injector.press_key(key),
+        RemoteControlAction::HoldKey { key } => local_injector.hold_key(key),
         RemoteControlAction::Hotkey { keys } => local_injector.hotkey(keys),
         RemoteControlAction::ReleaseAll => local_injector.release_all(),
     }
@@ -316,6 +327,10 @@ mod tests {
         }
         fn press_key(&self, key: &str) -> Result<(), PlatformError> {
             self.0.lock().unwrap().push(format!("press({key})"));
+            Ok(())
+        }
+        fn hold_key(&self, key: &str) -> Result<(), PlatformError> {
+            self.0.lock().unwrap().push(format!("hold({key})"));
             Ok(())
         }
         fn hotkey(&self, keys: &[String]) -> Result<(), PlatformError> {
@@ -384,6 +399,7 @@ mod tests {
         remote.drag_event(DragPhase::Move, (30.0, 40.0)).unwrap();
         remote.drag_event(DragPhase::Up, (30.0, 40.0)).unwrap();
         remote.inject_unicode_text("hello remote").unwrap();
+        remote.hold_key("S").unwrap();
         remote.release_all().unwrap();
 
         let recorder = LocalRecorder(Mutex::new(Vec::new()));
@@ -399,6 +415,7 @@ mod tests {
                 "drag(Move,(30.0, 40.0))",
                 "drag(Up,(30.0, 40.0))",
                 "text(hello remote)",
+                "hold(S)",
                 "release"
             ]
         );

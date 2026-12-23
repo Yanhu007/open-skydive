@@ -84,6 +84,12 @@ pub trait InputInjector: Send + Sync {
     /// Taps a single normalized key (e.g. `Return`, `Tab`, `Escape`).
     fn press_key(&self, key: &str) -> Result<(), PlatformError>;
 
+    /// Send a single tagged key-down and retain ownership until `release_all`.
+    /// Unsupported backends must not simulate a tap or acknowledge a no-op.
+    fn hold_key(&self, _key: &str) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported("sustained keyboard input"))
+    }
+
     /// Dispatches a keyboard shortcut chord (e.g. `["ctrl", "shift", "p"]`).
     fn hotkey(&self, keys: &[String]) -> Result<(), PlatformError>;
 

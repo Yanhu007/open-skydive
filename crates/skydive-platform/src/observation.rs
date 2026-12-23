@@ -1,6 +1,8 @@
 //! Task-scoped, post-input observation. No screen history is written to disk.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use skydive_proto::{ContextFrame, MAX_CONTEXT_FRAMES, Point};
@@ -10,7 +12,7 @@ use tokio::task::JoinSet;
 use crate::capture::{
     CapturedRgbaFrame, build_screen_frame_payload, current_unix_ms, downscale_rgba_if_needed,
 };
-use crate::coordinates::DisplayInfo;
+use crate::coordinates::{DisplayFrameFence, DisplayInfo};
 use crate::secure_mask::{
     FramePrivacyVerdict, PrivacyMaskPolicy, apply_privacy_masks_rgba, evaluate_frame_privacy,
 };
@@ -19,6 +21,8 @@ use crate::traits::{AccessibilityProvider, PlatformError, ScreenCaptureProvider}
 
 const PREVIEW_EDGE: u32 = 320;
 const PULL_TIMEOUT: Duration = Duration::from_secs(1);
+const MOTION_POLL: Duration = Duration::from_millis(200);
+const MOTION_HORIZON_MS: u64 = 3_000;
 
 #[derive(Clone)]
 pub(crate) struct CaptureScope {
@@ -171,8 +175,120 @@ pub(crate) fn target_changed(
 
 pub(crate) struct Evidence {
     pub current: CapturedRgbaFrame,
-    pub motion: Vec<ContextFrame>,
+    pub motion: Vec<CapturedRgbaFrame>,
+    pub track_motion: bool,
     pub capture_ms: u32,
+}
+
+/// Sample the gap between decisions, not just the few polls after injection.
+/// This window is polled only while the executor awaits the next command.
+pub(crate) struct MotionWindow {
+    scope: CaptureScope,
+    detector: SettlementDetector,
+    after: u64,
+    next: tokio::time::Instant,
+    samples: VecDeque<CapturedRgbaFrame>,
+}
+
+impl MotionWindow {
+    pub fn new(scope: CaptureScope, reference: &CapturedRgbaFrame) -> Self {
+        let mut detector = SettlementDetector::default();
+        detector.push_rgba_frame(
+            reference.width as usize,
+            reference.height as usize,
+            &reference.rgba,
+        );
+        Self {
+            scope,
+            detector,
+            after: reference.capture_ntp_ms,
+            next: tokio::time::Instant::now() + MOTION_POLL,
+            samples: VecDeque::new(),
+        }
+    }
+
+    pub async fn sample(
+        &mut self,
+        fence: &DisplayFrameFence,
+        human: &AtomicBool,
+    ) -> Result<(), PlatformError> {
+        tokio::time::sleep_until(self.next).await;
+        if human.load(Ordering::Acquire) || self.scope.generation != fence.current_generation() {
+            return Err(PlatformError::StaleTarget);
+        }
+        let frame = self.scope.sample(false).await?;
+        let now = current_unix_ms();
+        self.samples
+            .retain(|sample| now.saturating_sub(sample.capture_ntp_ms) <= MOTION_HORIZON_MS);
+        self.next = tokio::time::Instant::now() + MOTION_POLL * 2;
+        if frame.capture_ntp_ms <= self.after
+            || now.saturating_sub(frame.capture_ntp_ms) > MOTION_HORIZON_MS
+        {
+            return Ok(());
+        }
+        self.after = frame.capture_ntp_ms;
+        let small = thumbnail(&frame);
+        // Persistent animation counts here even when the settlement detector
+        // has stopped treating it as a reason to block the next command.
+        let diff =
+            self.detector
+                .push_rgba_frame(small.width as usize, small.height as usize, &small.rgba);
+        if diff.dirty_tiles > 1 {
+            self.next = tokio::time::Instant::now() + MOTION_POLL;
+            if self.samples.len() == 12 {
+                self.samples.pop_front();
+            }
+            self.samples.push_back(small);
+        }
+        Ok(())
+    }
+
+    pub fn into_samples(self, generation: u64) -> VecDeque<CapturedRgbaFrame> {
+        if self.scope.generation == generation {
+            self.samples
+        } else {
+            VecDeque::new()
+        }
+    }
+}
+
+/// Keep at most one representative from each half of the interval. With the
+/// previous and current endpoints, thirds approximate evenly spaced evidence.
+pub(crate) fn motion_previews(
+    prior: &CapturedRgbaFrame,
+    current: &CapturedRgbaFrame,
+    generation: u64,
+    samples: &[CapturedRgbaFrame],
+) -> Result<Vec<ContextFrame>, PlatformError> {
+    let end = current.capture_ntp_ms;
+    let start = prior
+        .capture_ntp_ms
+        .max(end.saturating_sub(MOTION_HORIZON_MS));
+    let span = end.saturating_sub(start);
+    let mut chosen: Vec<&CapturedRgbaFrame> = Vec::new();
+    for (first_half, target) in [(true, start + span / 3), (false, end - span / 3)] {
+        let best = samples
+            .iter()
+            .filter(|sample| {
+                let t = sample.capture_ntp_ms;
+                t > start
+                    && t < end
+                    && (t <= start + span / 2) == first_half
+                    && (sample.display_id, sample.width, sample.height)
+                        == (current.display_id, current.width, current.height)
+                    && sample.rgba != current.rgba
+                    && sample.rgba != prior.rgba
+                    && !chosen.iter().any(|old| old.rgba == sample.rgba)
+            })
+            .min_by_key(|sample| sample.capture_ntp_ms.abs_diff(target));
+        if let Some(sample) = best {
+            chosen.push(sample);
+        }
+    }
+    chosen
+        .into_iter()
+        .map(|sample| preview(sample, generation, false))
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -268,10 +384,8 @@ impl Observation {
                     }
                     return Ok(Evidence {
                         current: frame,
-                        motion: motion
-                            .iter()
-                            .map(|f| preview(f, capture.generation, false))
-                            .collect::<Result<_, _>>()?,
+                        motion,
+                        track_motion: saw_change || matches!(until, ObserveUntil::IdleWait(_)),
                         capture_ms,
                     });
                 }
@@ -316,11 +430,54 @@ impl Observation {
                 if observed.motion.len() >= MAX_CONTEXT_FRAMES - 1 {
                     observed.motion.remove(0);
                 }
-                observed.motion.push(preview(&old, self.generation, false)?);
+                observed.motion.push(old);
+                observed.track_motion = true;
             }
             observed.capture_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
             observed.current = latest;
         }
         Ok(observed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn motion_uses_distinct_time_slices_not_the_last_two_polls() {
+        let frame = |capture_ntp_ms, shade| CapturedRgbaFrame {
+            display_id: 1,
+            capture_ntp_ms,
+            width: 8,
+            height: 8,
+            rgba: vec![shade; 8 * 8 * 4],
+        };
+        let prior = frame(100, 0);
+        let current = frame(6_000, 255);
+        let samples = [
+            frame(2_999, 1),
+            frame(4_000, 0),
+            frame(4_030, 2),
+            frame(4_999, 2),
+            frame(5_000, 255),
+            CapturedRgbaFrame {
+                display_id: 2,
+                ..frame(5_000, 3)
+            },
+            frame(5_100, 4),
+            frame(5_960, 5),
+            frame(5_990, 6),
+            frame(6_001, 7),
+        ];
+        let selected = motion_previews(&prior, &current, 8, &samples).unwrap();
+        assert_eq!(
+            selected
+                .iter()
+                .map(|s| s.frame.capture_ntp_ms)
+                .collect::<Vec<_>>(),
+            [4_030, 5_100],
+        );
+        assert!(selected.iter().all(|s| s.frame.frame_generation == 8));
     }
 }

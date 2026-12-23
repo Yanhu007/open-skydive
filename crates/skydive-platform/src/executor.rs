@@ -19,8 +19,10 @@ use crate::capture::{
     build_multi_display_frame_payload, current_unix_ms,
 };
 use crate::coordinates::{CoordinateMapper, DisplayFrameFence, magnetic_snap_logical};
+use crate::held_key::HeldKey;
 use crate::observation::{
-    CaptureScope, Observation, ObserveUntil, preview, sleep_budget, target_changed, thumbnail,
+    CaptureScope, MotionWindow, Observation, ObserveUntil, motion_previews, preview, sleep_budget,
+    target_changed, thumbnail,
 };
 use crate::settlement::SettlementDetector;
 use crate::trace_log::{SessionTraceLogger, TraceRecord, sanitize_command_for_log};
@@ -422,8 +424,58 @@ impl ClientExecutor {
         let mut trace = Vec::new();
         let mut speech_to_action = None;
         let mut observation: Option<Observation> = None;
+        let mut motion: Option<MotionWindow> = None;
+        let mut held: Option<HeldKey> = None;
+        let human = self.human_interrupt_flag();
+        let fence = self.frame_fence();
+        let mut cancellations = transport.cancellation_watch();
 
-        while let Some(event) = transport.recv_event().await {
+        let hold_error = 'events: loop {
+            let event = if let Some(key) = &held {
+                tokio::select! {
+                    biased;
+                    _ = cancellations.wait_for(|&last| last >= current_batch_seq) => {
+                        drop(held.take());
+                        continue;
+                    }
+                    err = key.limit.interrupted(&human, &fence) => break 'events Some(err),
+                    event = transport.recv_event() => event,
+                }
+            } else if batch_results.is_empty()
+                && let Some(window) = &mut motion
+            {
+                tokio::select! {
+                    biased;
+                    event = transport.recv_event() => event,
+                    sample = window.sample(&fence, &human) => {
+                        if let Err(err) = sample {
+                            tracing::warn!(%err, "discarding in-flight motion samples");
+                            motion = None;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                transport.recv_event().await
+            };
+            let Some(event) = event else { break None };
+            if !matches!(
+                event,
+                ServerEvent::ComputerCommands { .. } | ServerEvent::TelemetryFrame { .. }
+            ) || event.cancelled_batch().is_some()
+            {
+                motion = None;
+            }
+            // A hold never survives a batch, approval prompt, or inspection.
+            if !matches!(&event, ServerEvent::ComputerCommands { batch_seq, .. }
+                if *batch_seq == current_batch_seq && event.cancelled_batch().is_none())
+                && let Some(key) = held.take()
+            {
+                if let Err(err) = key.release() {
+                    break Some(err);
+                }
+                observation = None;
+            }
             if let Some(batch_seq) = event.cancelled_batch() {
                 observed_cutoff = observed_cutoff.max(batch_seq);
                 if batch_seq < current_batch_seq {
@@ -551,6 +603,18 @@ impl ClientExecutor {
                         let Some(cmd) = upd.command else {
                             continue;
                         };
+                        if matches!(
+                            cmd,
+                            CommandBody::Done { .. }
+                                | CommandBody::Fail { .. }
+                                | CommandBody::Inspect
+                        ) && let Some(key) = held.take()
+                        {
+                            if let Err(err) = key.release() {
+                                break 'events Some(err);
+                            }
+                            observation = self.observe(ObserveUntil::Settled);
+                        }
                         if let CommandBody::Sleep { ms } = &cmd
                             && observation.is_none()
                         {
@@ -565,10 +629,10 @@ impl ClientExecutor {
                                 let settled = tokio::select! {
                                     biased;
                                     () = transport.batch_cancelled(batch_seq) => break,
-                                    result = self.finish_observation(transport, Some(job)) => result,
+                                    result = self.finish_observation(transport, Some(job), None) => result,
                                 };
                                 match settled {
-                                    Ok((_, webp)) => latest_webp = webp,
+                                    Ok((_, webp, _)) => latest_webp = webp,
                                     Err(err) => {
                                         let _ = self.injector.release_all();
                                         return self.finish_outcome(
@@ -629,6 +693,8 @@ impl ClientExecutor {
 
                         if let Err(stale_reason) = self.frame_fence.validate(upd.frame_generation) {
                             observation = None;
+                            motion = None;
+                            drop(held.take());
                             nacked_batch_seq = Some(batch_seq);
                             batch_results.clear();
                             let _ = self.injector.release_all();
@@ -667,6 +733,8 @@ impl ClientExecutor {
 
                         if let Some(nack_reason) = self.check_speculative_guards() {
                             observation = None;
+                            motion = None;
+                            drop(held.take());
                             nacked_batch_seq = Some(batch_seq);
                             batch_results.clear();
                             let _ = self.injector.release_all();
@@ -706,13 +774,19 @@ impl ClientExecutor {
                         let frontmost_app = self.observe_frontmost_app();
                         let focused_pw = self.is_focused_password();
                         let dsl_line = sanitize_command_for_log(&cmd, focused_pw);
+                        let hold_limit = held.as_ref().map(|key| key.limit);
                         let res = if matches!(self.unconfirmed, Some(Activation::Space))
-                            && matches!(&cmd, CommandBody::Press { key } if key.eq_ignore_ascii_case("space"))
+                            && matches!(&cmd, CommandBody::Press { key } | CommandBody::Hold { target: key } if key.eq_ignore_ascii_case("space"))
                         {
                             Err(PlatformError::StaleTarget)
                         } else if mode == ExecutionMode::DryRun
                             || (mode == ExecutionMode::Guide
-                                && matches!(cmd, CommandBody::Drag { .. }))
+                                && matches!(
+                                    cmd,
+                                    CommandBody::Drag { .. }
+                                        | CommandBody::Hold { .. }
+                                        | CommandBody::Release
+                                ))
                         {
                             match &cmd {
                                 CommandBody::Inspect => self
@@ -735,7 +809,12 @@ impl ClientExecutor {
                         } else {
                             tokio::select! {
                                 biased;
-                                () = transport.batch_cancelled(batch_seq) => break,
+                                () = transport.batch_cancelled(batch_seq) => {
+                                    drop(held.take());
+                                    break;
+                                },
+                                err = async { hold_limit.expect("active key").interrupted(&human, &fence).await },
+                                    if hold_limit.is_some() => break 'events Some(err),
                                 result = self.execute_single_command(
                                     batch_seq,
                                     &upd.id,
@@ -743,9 +822,16 @@ impl ClientExecutor {
                                     transport,
                                     &mut overlay_commands,
                                     observation.as_ref(),
+                                    &mut held,
                                 ) => result,
                             }
                         };
+                        if res.is_err()
+                            && let Some(key) = held.take()
+                            && let Err(err) = key.release()
+                        {
+                            break 'events Some(err);
+                        }
                         if res.is_err() && batch_seq <= transport.cancelled_through() {
                             tracing::debug!(
                                 batch_seq,
@@ -766,7 +852,11 @@ impl ClientExecutor {
                         };
                         match res {
                             Ok(snapped_point) => {
-                                if mode == ExecutionMode::Act && cmd.mutates_desktop() {
+                                if mode == ExecutionMode::Act
+                                    && (cmd.mutates_desktop()
+                                        || (matches!(cmd, CommandBody::Release)
+                                            && hold_limit.is_some()))
+                                {
                                     let applied_ms = current_unix_ms();
                                     if let Some(observer) = &self.event_observer {
                                         observer(ExecutorEvent::Applied(&cmd));
@@ -782,10 +872,12 @@ impl ClientExecutor {
                                             )
                                             .map(|p| Activation::Click(*button, p)),
                                         CommandBody::Press { key }
+                                        | CommandBody::Hold { target: key }
                                             if key.eq_ignore_ascii_case("space") =>
                                         {
                                             Some(Activation::Space)
                                         }
+                                        CommandBody::Release => self.unconfirmed,
                                         _ => None,
                                     };
                                     observation = self.observe(if activation.is_some() {
@@ -839,6 +931,7 @@ impl ClientExecutor {
                                     nacked_batch_seq = Some(batch_seq);
                                     batch_results.clear();
                                     observation = None;
+                                    motion = None;
                                     let _ = self.injector.release_all();
                                     if let Err(err) = transport
                                         .send_event(ClientEvent::ComputerInputNack {
@@ -993,9 +1086,9 @@ impl ClientExecutor {
                     let settled = tokio::select! {
                         biased;
                         () = transport.batch_cancelled(frame_id) => continue,
-                        result = self.finish_observation(transport, observation.take()) => result,
+                        result = self.finish_observation(transport, observation.take(), motion.take()) => result,
                     };
-                    let (settled_ms, webp) = match settled {
+                    let (settled_ms, webp, track_motion) = match settled {
                         Ok(value) => value,
                         Err(err) => {
                             let _ = self.injector.release_all();
@@ -1048,7 +1141,14 @@ impl ClientExecutor {
                         .await
                         .is_err()
                     {
-                        break;
+                        break None;
+                    }
+                    if track_motion
+                        && let Some(reference) = self.decision_frame.as_ref()
+                        && let Some(scope) = self.capture_scope(self.config.display_id)
+                        && self.decision_generation == scope.generation
+                    {
+                        motion = Some(MotionWindow::new(scope, reference));
                     }
                 }
                 ServerEvent::Error { message, .. } => {
@@ -1088,12 +1188,25 @@ impl ClientExecutor {
                 }
                 _ => {}
             }
-        }
+        };
 
-        let _ = self.injector.release_all();
+        if let Some(key) = held {
+            if let Err(err) = key.release() {
+                tracing::error!(%err, "key release failed while terminating goal");
+            }
+        } else if let Err(err) = self.injector.release_all() {
+            tracing::error!(%err, "input cleanup failed while terminating goal");
+        }
         self.finish_outcome(
-            ExecutorStatus::Failed,
-            "transport closed before completion".to_owned(),
+            if hold_error.is_some() && human.load(Ordering::Acquire) {
+                ExecutorStatus::PausedByUser
+            } else {
+                ExecutorStatus::Failed
+            },
+            hold_error.map_or_else(
+                || "transport closed before completion".into(),
+                |err| err.to_string(),
+            ),
             total_steps,
             started,
             latest_webp,
@@ -1115,7 +1228,11 @@ impl ClientExecutor {
         None
     }
 
-    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+    #[allow(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        clippy::cast_precision_loss
+    )]
     async fn execute_single_command(
         &mut self,
         batch_seq: u64,
@@ -1124,6 +1241,7 @@ impl ClientExecutor {
         transport: &ClientTransport,
         overlay_commands: &mut Vec<CommandBody>,
         observation: Option<&Observation>,
+        held: &mut Option<HeldKey>,
     ) -> Result<Option<Point>, PlatformError> {
         // Synchronous accessibility calls can outlast a cancellation on another thread.
         // Recheck at the commit point, not just when the command was dequeued.
@@ -1141,6 +1259,11 @@ impl ClientExecutor {
             }
             Ok(())
         };
+        if held.is_some() && !HeldKey::permits(cmd) {
+            return Err(PlatformError::InputInjection(
+                "release the held key first; use hotkey for keyboard chords".into(),
+            ));
+        }
         if self.isolated
             && matches!(
                 cmd,
@@ -1251,6 +1374,7 @@ impl ClientExecutor {
                 .await?;
                 check_batch()?;
                 if self.config.background_first_dispatch
+                    && held.is_none()
                     && *button == MouseButton::Left
                     && let Some((gx, gy)) = final_logical
                     && let Some(a11y) = &self.accessibility
@@ -1270,7 +1394,8 @@ impl ClientExecutor {
                 self.last_cursor_logical = (cx, cy);
                 self.check_target((cx, cy), Some(*button)).await?;
                 check_batch()?;
-                if *button == MouseButton::Left
+                if held.is_none()
+                    && *button == MouseButton::Left
                     && let Some(a11y) = &self.accessibility
                     && a11y.try_background_invoke(cx, cy).unwrap_or(false)
                 {
@@ -1449,17 +1574,37 @@ impl ClientExecutor {
                 }
                 Ok(None)
             }
-            CommandBody::Hold { .. }
-            | CommandBody::Confirm { .. }
-            | CommandBody::Done { .. }
-            | CommandBody::Fail { .. } => Ok(None),
+            CommandBody::Hold { target } => {
+                let generation = self.frame_fence.current_generation();
+                if self.is_secure_input_active() {
+                    return Err(PlatformError::InputInjection(
+                        "blocked key hold: secure input or password field is active".into(),
+                    ));
+                }
+                check_batch()?;
+                if self.frame_fence.current_generation() != generation {
+                    return Err(PlatformError::StaleTarget);
+                }
+                *held = Some(HeldKey::press(&self.injector, target, generation)?);
+                Ok(None)
+            }
+            CommandBody::Confirm { .. } | CommandBody::Done { .. } | CommandBody::Fail { .. } => {
+                Ok(None)
+            }
             CommandBody::Release => {
-                self.injector.release_all()?;
+                if let Some(key) = held.take() {
+                    key.release()?;
+                } else {
+                    self.injector.release_all()?;
+                }
                 Ok(None)
             }
             CommandBody::Sleep { ms } => {
                 let wait = sleep_budget(*ms);
-                if let Some(job) = observation {
+                if held.is_some() {
+                    // A moving scene is the expected result of a sustained key.
+                    tokio::time::sleep(Duration::from_millis(u64::from(*ms))).await;
+                } else if let Some(job) = observation {
                     let _ = tokio::time::timeout(wait, job.changed.notified()).await;
                 } else {
                     tokio::time::sleep(wait).await;
@@ -1682,7 +1827,7 @@ impl ClientExecutor {
             .inspect_err(|err| tracing::warn!(%err, "screen unavailable"))
             .ok()?;
         self.last_capture_ms = u32::try_from(cap_start.elapsed().as_millis()).unwrap_or(u32::MAX);
-        self.publish_frame(transport, &raw, scope.generation, Vec::new())
+        self.publish_frame(transport, &raw, scope.generation, &[])
             .inspect_err(|err| tracing::warn!(%err, "screen held"))
             .ok()
     }
@@ -1693,7 +1838,7 @@ impl ClientExecutor {
         transport: &ClientTransport,
         raw: &CapturedRgbaFrame,
         generation: u64,
-        mut motion: Vec<ContextFrame>,
+        samples: &[CapturedRgbaFrame],
     ) -> Result<Bytes, PlatformError> {
         let secondary = self.collect_secondary_frames();
         let enc_start = Instant::now();
@@ -1712,6 +1857,14 @@ impl ClientExecutor {
         self.last_encode_ms = u32::try_from(enc_start.elapsed().as_millis()).unwrap_or(u32::MAX);
         self.multi_display_layout = layout;
         let current = thumbnail(raw);
+        let mut motion = if !samples.is_empty()
+            && let Some(prior) = self.decision_frame.as_ref()
+            && self.decision_generation == generation
+        {
+            motion_previews(prior, &current, generation, samples)?
+        } else {
+            Vec::new()
+        };
         if let (Some(activation), Some(reference)) = (self.unconfirmed, &self.decision_frame) {
             let changed = match activation {
                 Activation::Click(_, point) => target_changed(reference, &current, point),
@@ -1756,7 +1909,7 @@ impl ClientExecutor {
             self.request_crop = true;
             if start_turn {
                 let raw = scope.sample(true).await?;
-                self.publish_frame(transport, &raw, scope.generation, Vec::new())?;
+                self.publish_frame(transport, &raw, scope.generation, &[])?;
             }
         }
         let snap = self
@@ -1793,18 +1946,24 @@ impl ClientExecutor {
         &mut self,
         transport: &ClientTransport,
         job: Option<Observation>,
-    ) -> Result<(u32, Option<Bytes>), PlatformError> {
+        window: Option<MotionWindow>,
+    ) -> Result<(u32, Option<Bytes>, bool), PlatformError> {
         let Some(job) = job.or_else(|| self.observe(ObserveUntil::Settled)) else {
-            return Ok((0, None));
+            return Ok((0, None, false));
         };
         let generation = job.generation;
         let started = job.started;
-        let evidence = job.finish().await?;
+        let mut evidence = job.finish().await?;
         self.last_capture_ms = evidence.capture_ms;
-        let webp = self.publish_frame(transport, &evidence.current, generation, evidence.motion)?;
+        if let Some(window) = window {
+            evidence.motion.extend(window.into_samples(generation));
+        }
+        let webp =
+            self.publish_frame(transport, &evidence.current, generation, &evidence.motion)?;
         Ok((
             u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX),
             Some(webp),
+            evidence.track_motion,
         ))
     }
 

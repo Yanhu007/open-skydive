@@ -53,6 +53,7 @@ mod tests {
             curr_screen_webp: Bytes::from_static(b"curr"),
             cursor_crop_2x_webp: Some(Bytes::from_static(b"crop")),
             inspect_summary: None,
+            ..TemporalVisionBundle::default()
         };
 
         let (p1, has_vision1) = prefix.build_responses_payload(&bundle);
@@ -90,6 +91,7 @@ mod tests {
             curr_screen_webp: Bytes::new(),
             cursor_crop_2x_webp: None,
             inspect_summary: None,
+            ..TemporalVisionBundle::default()
         };
         let (p_empty, has_vision_empty) = prefix.build_responses_payload(&empty_bundle);
         assert!(!has_vision_empty);
@@ -131,6 +133,9 @@ mod tests {
             ExecutionMode::Act,
         );
         let tail = TemporalVisionBundle {
+            capture_ntp_ms: 1_092,
+            prev_capture_ntp_ms: Some(12),
+            prev_keyframe_webp: Some(Bytes::from_static(b"prior")),
             curr_screen_webp: Bytes::from_static(b"current"),
             context_frames: vec![ContextFrame {
                 speech_onset: true,
@@ -153,10 +158,23 @@ mod tests {
             parts[0]["text"]
                 .as_str()
                 .unwrap()
-                .contains("Speech onset preview at 92")
+                .contains("Previous screen preview (1080 ms before current)")
         );
         assert_eq!(parts[1]["detail"], "low");
-        assert_eq!(parts[3]["detail"], "high");
+        assert!(
+            parts[2]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Speech onset preview (1000 ms before current)")
+        );
+        assert_eq!(parts[3]["detail"], "low");
+        assert!(
+            parts[4]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Current screen (0 ms)")
+        );
+        assert_eq!(parts[5]["detail"], "high");
         prefix.append_completed_step("Editor", "Tab", 23);
         let (next, _) = prefix.build_responses_payload(&TemporalVisionBundle::default());
         assert!(!next.to_string().contains("Speech onset preview"));

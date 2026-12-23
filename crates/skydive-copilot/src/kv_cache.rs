@@ -92,6 +92,10 @@ pub fn system_prompt_for_os(target_os: Option<&str>) -> &'static str {
 /// Temporal vision bundle attached ONLY to the active tail observation turn.
 #[derive(Debug, Clone, Default)]
 pub struct TemporalVisionBundle {
+    /// Sensor time of the image used for grounding (zero for untimed inputs).
+    pub capture_ntp_ms: u64,
+    /// Sensor time of the preceding keyframe when it is included.
+    pub prev_capture_ntp_ms: Option<u64>,
     /// Earlier, scoped previews; never use these for current pointer coordinates.
     pub context_frames: Vec<ContextFrame>,
     /// Low-detail keyframe immediately preceding the last action batch.
@@ -258,10 +262,15 @@ impl ConversationPrefix {
     pub fn build_responses_payload(&self, tail: &TemporalVisionBundle) -> (Value, bool) {
         let mut input = self.prefix_items.clone();
 
-        let mut tail_content = Vec::with_capacity(4);
+        let mut tail_content = Vec::with_capacity(6 + 2 * tail.context_frames.len());
         if let Some(prev) = &tail.prev_keyframe_webp
             && !prev.is_empty()
         {
+            tail_content.push(history_label(
+                "Previous screen",
+                tail.prev_capture_ntp_ms,
+                tail.capture_ntp_ms,
+            ));
             tail_content.push(image_part(prev, "low"));
         }
         for sample in &tail.context_frames {
@@ -270,17 +279,18 @@ impl ConversationPrefix {
             } else {
                 "Motion"
             };
-            tail_content.push(json!({
-                "type": "input_text",
-                "text": format!("{kind} preview at {} ms. Historical only.", sample.frame.capture_ntp_ms)
-            }));
+            tail_content.push(history_label(
+                kind,
+                Some(sample.frame.capture_ntp_ms),
+                tail.capture_ntp_ms,
+            ));
             tail_content.push(image_part(&sample.frame.webp_bytes, "low"));
         }
         if !tail.curr_screen_webp.is_empty() {
-            if !tail.context_frames.is_empty() {
+            if !tail_content.is_empty() {
                 tail_content.push(json!({
                     "type": "input_text",
-                    "text": "Current screen. Ground actions on this image, not earlier previews."
+                    "text": "Current screen (0 ms). Use earlier images to follow changes in time, but ground all actions on this screen."
                 }));
             }
             tail_content.push(image_part(&tail.curr_screen_webp, "high"));
@@ -288,6 +298,7 @@ impl ConversationPrefix {
         if let Some(crop) = &tail.cursor_crop_2x_webp
             && !crop.is_empty()
         {
+            tail_content.push(json!({"type":"input_text", "text":"Cursor crop of the current screen, not a later frame."}));
             tail_content.push(image_part(crop, "high"));
         }
         let has_vision = !tail_content.is_empty();
@@ -296,7 +307,7 @@ impl ConversationPrefix {
             None => "Current desktop observation. Emit next atomic DSL lines.".to_owned(),
         };
         prompt_text.push_str(
-            "\nThis is a single snapshot. End your response after inspect. If waiting for a change, emit one sleep and stop. New pixels arrive only on the next turn.",
+            "\nEnd your response after inspect. If waiting for a change, emit one sleep and stop. For a sustained key, emit hold, sleep, release in one response. Use hotkey for chords. New pixels arrive only on the next turn.",
         );
         tail_content.push(json!({ "type": "input_text", "text": prompt_text }));
 
@@ -323,6 +334,15 @@ impl ConversationPrefix {
 
         (payload, has_vision)
     }
+}
+
+fn history_label(kind: &str, captured: Option<u64>, current: u64) -> Value {
+    let time = captured
+        .filter(|&t| t != 0 && t < current)
+        .map_or_else(String::new, |t| {
+            format!(" ({} ms before current)", current - t)
+        });
+    json!({"type":"input_text", "text":format!("{kind} preview{time}. Historical only.")})
 }
 
 fn image_part(webp_bytes: &[u8], detail: &str) -> Value {

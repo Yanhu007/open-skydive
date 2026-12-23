@@ -778,17 +778,21 @@ impl SessionActor {
             .try_take_cursor_crop()
             .filter(|c| frame.is_some() && c.capture_ntp_ms == capture_ntp_ms)
             .map(|c| c.webp_bytes);
-        let prev_webp = self
+        let first_preview = observation
+            .as_ref()
+            .and_then(|o| o.context.first())
+            .map_or(capture_ntp_ms, |sample| sample.frame.capture_ntp_ms);
+        let previous = self
             .prev_keyframe
             .as_ref()
             .zip(frame)
             .filter(|(old, current)| {
                 old.frame_generation == current.frame_generation
                     && old.display_id == current.display_id
-                    && old.capture_ntp_ms < current.capture_ntp_ms
+                    && old.capture_ntp_ms < first_preview
                     && old.webp_bytes != current.webp_bytes
             })
-            .map(|(old, _)| old.webp_bytes.clone());
+            .map(|(old, _)| (old.capture_ntp_ms, old.webp_bytes.clone()));
         if let Some(current) = frame
             && !curr_webp.is_empty()
         {
@@ -841,17 +845,16 @@ impl SessionActor {
                 };
             self.last_turn_dsl.clear();
             self.last_turn_truncated_count = 0;
+            let prev = previous.as_ref().filter(|_| !single_frame);
             let tail = TemporalVisionBundle {
+                capture_ntp_ms,
+                prev_capture_ntp_ms: prev.map(|(ts, _)| *ts),
                 context_frames: if single_frame {
                     Vec::new()
                 } else {
                     context_frames.clone()
                 },
-                prev_keyframe_webp: if single_frame {
-                    None
-                } else {
-                    prev_webp.clone()
-                },
+                prev_keyframe_webp: prev.map(|(_, image)| image.clone()),
                 curr_screen_webp: curr_webp.clone(),
                 cursor_crop_2x_webp: crop_webp.clone(),
                 inspect_summary: self.pending_inspect_summary.take(),
@@ -1350,6 +1353,7 @@ impl SessionActor {
                 | CommandBody::Text { .. }
                 | CommandBody::TextElement { .. }
                 | CommandBody::Press { .. }
+                | CommandBody::Hold { .. }
                 | CommandBody::Hotkey { .. }
                 | CommandBody::Drag { .. }
         ) {

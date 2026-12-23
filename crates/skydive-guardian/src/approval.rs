@@ -65,6 +65,7 @@ impl GuardianEngine {
             && !matches!(
                 command,
                 CommandBody::Move { .. }
+                    | CommandBody::Release
                     | CommandBody::Sleep { .. }
                     | CommandBody::VerifyUia { .. }
                     | CommandBody::Inspect

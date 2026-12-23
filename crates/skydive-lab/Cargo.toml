@@ -21,5 +21,8 @@ skydive-server.workspace = true
 skydive-transport.workspace = true
 tokio.workspace = true
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true

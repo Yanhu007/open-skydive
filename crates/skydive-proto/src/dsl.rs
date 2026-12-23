@@ -23,6 +23,7 @@ impl CommandBody {
                 | Self::TextElement { .. }
                 | Self::FocusElement { .. }
                 | Self::Press { .. }
+                | Self::Hold { .. }
                 | Self::Hotkey { .. }
                 | Self::OpenApp { .. }
                 | Self::FocusApp { .. }
@@ -97,9 +98,9 @@ pub enum CommandBody {
         /// Ordered chord components.
         keys: Vec<String>,
     },
-    /// Hold a key or mouse button across subsequent commands.
+    /// Hold one keyboard key across subsequent commands in this batch.
     Hold {
-        /// Key or button identifier to hold.
+        /// Key identifier to hold.
         target: String,
     },
     /// Release all currently held keys and buttons.
