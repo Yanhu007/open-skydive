@@ -56,7 +56,8 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
   - [x] Consume `ServerEvent::ComputerCommands` (`begin` / `delta` / `ready` / `cancelled`).
   - [x] Map normalized `[0, 1000]` / `LogicalPx` coordinates through `CoordinateMapper`.
   - [x] Apply `< 1 ms` AX/UIA magnetic click snapping (`element_at_point` + `magnetic_snap_logical`) prior to `click`.
-  - [x] Execute all pointer/keyboard/control commands (`move`, `click`, `drag`, `scroll`, `text`, `press`, `hotkey`, `hold`, `release`, `sleep`).
+  - [x] Execute `move`, `click`, cancellable `drag`, `scroll`, `text`, `press`, `hotkey`, `release` and `sleep`.
+  - [ ] Support sustained `hold` input across commands; the [E4 trial](../research/miniskydive-realtime-comparison.md#supplementary-tasks) found that parsing the command did not press the key.
   - [x] Respond to `CommandBody::Inspect` with `ClientEvent::ComputerInspectResult` + `2x` cursor crop.
   - [x] Flush a final verification frame and terminate cleanly upon `CommandBody::Done`.
 - [x] **5.2 Guarded Speculative Micro-Batches & Fast `nack`**
@@ -220,6 +221,7 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
   - [x] **P1.1** Connect opt-in native microphone capture, periodic VAD hypotheses and bounded loopback STT. Retire the current batch at onset; accept only a current final transcript.
   - [x] **P1.2** Overlap post-input observation with generation, pair scoped motion/onset previews with the current frame, recheck changed targets and suppress unconfirmed repeated activations.
   - [x] **P2** Implement six matched profiles, timed reference and recorded PCM tracks, and separate cold, warm and zero-model results. [Offline measurements](../research/miniskydive-realtime-comparison.md#matched-replay-in-open-skydive) do not justify changing the production defaults.
+  - [x] Compare [live text instructions on Skydive-Arena](../research/miniskydive-realtime-comparison.md#text-instruction-trials-on-skydive-arena) against `main`, separating official success from time to a results screen.
   - [ ] **Release evidence**: Repeat with a live model and actual local speech recognition, then verify microphone, capture exclusion, focus, human takeover and recorded GUI tasks on macOS and Windows. See [acceptance criteria](implementation-roadmap.md#realtime-control-plan).
 
 ### Stage 12 — CI/CD, Security Audit, Signed Installers & Ecosystem Distribution

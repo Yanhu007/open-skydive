@@ -143,7 +143,8 @@ Offline cold/warm labels denote order, not network connections.
   including failures. Token cost is `null` without complete provider usage; interrupted
   calls are not assumed free. Zero-model calls have zero model cost.
 
-See [the recorded comparison](../research/miniskydive-realtime-comparison.md#matched-replay-in-open-skydive).
+See [the recorded replay](../research/miniskydive-realtime-comparison.md#matched-replay-in-open-skydive)
+and [live text trials on the original Skydive-Arena](../research/miniskydive-realtime-comparison.md#text-instruction-trials-on-skydive-arena).
 These fixtures do not replace real-device video, trace and behavior checks.
 
 ---

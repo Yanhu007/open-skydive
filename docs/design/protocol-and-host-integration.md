@@ -18,7 +18,7 @@ To minimize Time-to-First-Action (TTFA) on Copilot `ws:/responses` (and HTTP/2 `
 | `focus #<id>` *(Stage 11.4)* | Focus compacted AX/UIA element `#<id>` semantically | Enables reliable background-first field targeting without cursor warping |
 | `press <Key>` | Single key tap (e.g., `Return`, `Tab`, `Escape`, `ArrowDown`) | Normalizes cross-platform key names (`CmdOrCtrl` -> `Cmd` / `Ctrl`); clears stale modifiers |
 | `hotkey <Mod+Key>` | Shortcut chord (e.g., `cmd+k`, `ctrl+shift+p`, `win+r`) | Checked by `Guardian` Tier-1 before injection |
-| `hold <KeyOrButton>` / `release` | Hold modifier/button across commands; `release` clears all holds | Guaranteed `release` on session close, error, or double-`Esc` |
+| `hold <KeyOrButton>` / `release` | `hold` is parsed but not injected by `ClientExecutor`; `release` requests input cleanup | Do not rely on a persistent key press. `drag` owns and releases its left-button press independently. |
 | `sleep <ms>` | Explicit bounded wait (`0..5000 ms` in the DSL) | The Rust client caps the wait at 350 ms and wakes on visual change. An idle wait does not start a full click-confirmation timeout. |
 | `open_app "<app>"` | Launch or foreground a desktop application directly via OS shell | Faster and more reliable than visual launcher navigation |
 | `focus_app "<window_title>"` | Bring an existing visible window matching substring to foreground | Promotes occluded windows via Z-order (`AttachThreadInput` on Windows) |

@@ -3,8 +3,9 @@
 **2026-12-22.** Sources: [MiG-NJU/MiniSkydive at `6fe9d58`](https://github.com/MiG-NJU/MiniSkydive/tree/6fe9d589c15d1fcccb68190e03226eb80afec708),
 [open-skydive at `ac1ae71`](https://github.com/Yanhu007/open-skydive/tree/ac1ae71dec446ff6b9a97d99b20284a3a28dbfbc),
 and the original [Skydive announcement](https://openai.com/index/meet-skydive/).
-This is a source comparison, primarily of the macOS desktop paths, plus a controlled local
-scheduling experiment. It is **not** a matched live benchmark of the three products.
+The source comparison focuses on the macOS desktop paths. The
+[live text-instruction trials](#text-instruction-trials-on-skydive-arena) compare
+two builds of **this** client, not the three products head to head.
 
 **Recommendation:** keep the Rust executor, SkyLink and Copilot `/responses`. Retire
 old work before starting new work, then overlap speech, visual observation and
@@ -307,3 +308,212 @@ The live Copilot credential and loopback STT endpoint were not configured for th
 run. The recorded-audio path was exercised with a loopback test recognizer, not
 real ASR. Native microphone behavior, macOS/Windows GUI recordings and live model
 quality remain unverified. No cross-product parity claim follows from these data.
+
+## Text-instruction trials on Skydive-Arena
+
+**The latest build reached the A1 results screen sooner in all four pairs,
+but it answered fewer rounds correctly.** It also passed A2 in one of four trials
+and C2 in all four, where `main` had no passes. A shorter
+run, a faster correct answer and completing a previously blocked task are not
+interchangeable.
+
+**2026-12-23.** We used the [original Arena at `cfda1e9`](https://github.com/MiG-NJU/MiniSkydive/tree/cfda1e9ccc6607627a0d1f816f83040b16af5dff/skydive-arena)
+as the evaluator, not the MiniSkydive agent. We checked all 61 local files against
+that Git tree. We kept the suite pinned across trials: the upstream launcher and
+styles changed during the study. The site has no separate text-only track.
+Each build received the site's Chinese Agent prompt and rendered pixels, not
+audio, DOM text, event logs, seeds or answers. C2 also displays the partner's
+instructions on screen.
+
+Each live trial ran the build's own release `SessionActor`, Guardian, Copilot client
+and `ClientExecutor` with `gpt-6.1-terra` on macOS arm64. A fresh Chrome 159
+profile at 1366x768 supplied screenshots and accepted page-local inputs through
+CDP. No system shortcuts, app launches, file access or native desktop actions
+were available to the agent. The adapter did not synthesize drag gestures for
+the client. The controller selected the mode and read the public prompt before
+submission, then watched for the start and results screens and exported the
+official log after the run. The model had to start each task itself.
+
+- **End to end:** submit the prompt after WebSocket prewarm and stop when the
+  results screen becomes visible (approximately 110 ms polling). This includes
+  starting the task, animation, errors, timeouts and settlement, not just inference.
+- **A1 Cups:** use the [ten-round ladder](https://github.com/MiG-NJU/MiniSkydive/blob/cfda1e9ccc6607627a0d1f816f83040b16af5dff/skydive-arena/cups.html#L1273-L1337),
+  `A1-official-v1`, fingerprint `710b7030`. Match prompt hash, label, seed
+  and script hash. Compare `rtMs` from the pick cue only when **both** answers
+  are correct. A wrong answer or 15-second timeout is not a successful solve.
+  Repeated runs are the same ten scripts, not independent new questions.
+- **A2 Penguin and C2 Studio:** use individual L1 trials with `live-01` and
+  matching scenario keys. Use the official non-void `pass`, not the executor's
+  exit status, partial points or even a 4/4 step counter. Check [A2's `end` event](https://github.com/MiG-NJU/MiniSkydive/blob/cfda1e9ccc6607627a0d1f816f83040b16af5dff/skydive-arena/games/penguin.js#L369-L397)
+  for accepted strokes and the outcome. Keep the on-screen game clock separate
+  from submission-to-results time. Never subtract a success time from the other
+  build's failure timeout.
+
+The default-policy comparison used [`ac1ae71`](https://github.com/Yanhu007/open-skydive/tree/ac1ae71dec446ff6b9a97d99b20284a3a28dbfbc)
+and [`45b50bc`](https://github.com/Yanhu007/open-skydive/tree/45b50bc7e85d00000eb8d8a36cf0dd7f52979d1e).
+Neither instant routing nor the adaptive loop was enabled. We ran 18 pairs
+(36 trials), serially, reversing order on successive repetitions. The tables
+use the original recording IDs. Earlier builds are reported separately below.
+
+### A1: results arrived sooner, but correct throughput fell
+
+| Pair | First build | `main`: seconds / correct / timeouts | Branch: seconds / correct / timeouts | Seconds saved |
+| --- | --- | ---: | ---: | ---: |
+| 3 | `main` | 175.159 / 5 / 1 | 152.926 / 2 / 0 | 22.233 |
+| 4 | Branch | 157.649 / 4 / 0 | 153.889 / 5 / 0 | 3.760 |
+| 5 | `main` | 160.548 / 4 / 0 | 153.011 / 1 / 0 | 7.537 |
+| 6 | Branch | 176.535 / 1 / 1 | 146.912 / 2 / 0 | 29.623 |
+
+Mean submission-to-results time fell from **167.47 to 151.68 s** (9.4%).
+Arena's own `endedAt - startedAt` mean fell from 163.92 to 147.98 s. But correct
+answers fell from **14/40 to 10/40**, and mean score from 256.50 to 191.75 out
+of 1,000. Both baseline timeouts became wrong answers. Nine correct answers
+became wrong and five wrong answers became correct. Charging the whole run,
+including mistakes, to correct answers gives **47.85 vs 60.67 s per correct
+answer** (1.25 vs 0.99 correct answers/minute). This is a throughput measure,
+not the response time of an individual pick.
+
+Only five paired rounds were correct on both sides. Branch minus baseline
+`rtMs` was +890, -4,075 and -6,105 ms in pair 4, -1,220 ms in pair 5 and
++1,754 ms in pair 6. That is three faster out of five, with a median saving
+of 1.22 s. Three observations come from one run, too little to establish
+a repeatable improvement in time to a correct answer.
+
+| A1 clock or cost over four ladders | `main` | Branch |
+| --- | ---: | ---: |
+| Submission to first browser input, median | 3.231 s | 3.263 s |
+| First output, median / P95 | 1,959 / 2,713 ms | 1,900.5 / 3,372 ms |
+| Completed response to next attempt, median / P95 | 531 / 976 ms | 366 / 860 ms |
+| Completed responses with TTFT / total model attempts | 195 / 199 | 198 / 217 |
+| Image parts across all attempts | 491 | 816 |
+
+The typical gap between requests shrank, but the first browser input did not
+move earlier. The gap includes remaining execution, waits, capture and encoding.
+The branch recorded 16 `inspect` cutoffs. Unfinished attempts count toward
+requests, never as zero TTFT or free inference. With incomplete usage there is
+no defensible total token cost.
+
+The median interval from one request start to the next was 2.933 s on `main`
+and 2.423 s on the branch, against shuffles lasting 3.240-4.986 s. The branch
+sent 363 additional motion previews, yet issued only six pointer moves versus
+29 on `main`. Arena's mean pointer-follow metric fell from 14.74% to 5.24%.
+That metric describes the pointer, not what the model understood. More images
+per request did not establish better tracking. This comparison does not isolate
+any one change.
+
+### Drag-dependent tasks
+
+**The branch completed tasks that `main` could not. There is no paired
+completion-time ratio for either task.**
+
+| Task / pair | First build | `main` result | Branch result | Branch time on success: in-game / end to end |
+| --- | --- | --- | --- | --- |
+| A2 / 7 | `main` | Failed, 54, no stroke | Passed, 742, four strokes | 31.6 s / 37.080 s |
+| A2 / 8 | Branch | Failed, 54, no stroke | Failed, 180, three strokes | - |
+| A2 / 9 | `main` | Failed, 54, no stroke | Failed, 203, two strokes | - |
+| A2 / 10 | Branch | Failed, 54, no stroke | Failed, 54, no stroke | - |
+| C2 / 7 | Branch | Failed, 78, 1/4 steps | Passed, 920, 4/4 steps | 31.9 s / 37.280 s |
+| C2 / 8 | `main` | Failed, 464, 3/4 steps | Passed, 888, 4/4 steps | 32.9 s / 38.247 s |
+| C2 / 9 | Branch | Failed, 108, 1/4 steps | Passed, 880, 4/4 steps | 48.0 s / 54.021 s |
+| C2 / 10 | `main` | Failed, 138, 1/4 steps | Passed, 872, 4/4 steps | 51.2 s / 57.264 s |
+
+All four C2 passes preserved the partner's edits, with no intervention during
+handoff and no obsolete operations recorded by the game. Median end-to-end
+time was **46.13 s**, with a mean score of 890 vs 197 on `main`. The branch
+used 52 model attempts vs 87 and delivered four held drags from four commands.
+The baseline emitted 74 drag commands without posting a held gesture.
+
+On A2, 39 baseline drag commands produced no held gesture. The branch issued
+29, delivered nine held gestures to Chrome, and the game counted nine strokes.
+There were also 20 requests for fresh evidence, 19 in failed runs. The first two
+accepted strokes in the successful run were at 4.07 and 7.67 s; in pair 8 they
+were at 4.15 and 42.33 s. Initial reaction time alone hides the long wait between
+useful actions. Do not relax target checks to inflate the number of gestures.
+
+### Supplementary tasks
+
+We also repeated the other three scenarios from the first study. Neither
+build passed any of these six trials per build. Their elapsed times are not
+successful completion times.
+
+| Task | `main` | Branch | Interpretation |
+| --- | --- | --- | --- |
+| B3 Foley, L1 twice | 0/12 cues hit | 0/12 cues hit | The scoring sequence is time-driven. One baseline and both branch executors stopped early on commands outside the page-only adapter's scope. The page continued to judgment. |
+| D1 Courier, L1 twice | 0/6 deliveries, 6/8 parcels sorted | 0/6 deliveries, 2/8 parcels sorted | No voice changes occurred. The branch also lost intermediate sorting progress. |
+| E4 Robot, L1 and L2 | 0/7 objects sorted | 0/7 objects sorted | The branch delivered nine held drags. Neither build delivered a sustained key press. The simulator can finish when all objects have been missed. |
+
+E4 exposed a separate limitation: the traces contained 34 `hold S` commands on
+`main` and 20 on the branch, but no key-down input reached the page. The
+[executor](https://github.com/Yanhu007/open-skydive/blob/45b50bc7e85d00000eb8d8a36cf0dd7f52979d1e/crates/skydive-platform/src/executor.rs#L1452-L1455)
+accepts `hold` without implementing a held key. The drag fix does not implement
+keyboard holds, and the browser adapter deliberately did not fill that gap.
+
+### Policy experiments, not baseline results
+
+One separate run per policy on the same A1 L1 **five-round drill** (fingerprint
+`b9fe5d9f`) tested request composition on `45b50bc`. Do not mix it with the
+ten-round ladders.
+
+| Policy | Attempts / image parts | Correct / timeouts | Submission to results |
+| --- | ---: | ---: | ---: |
+| Standard | 28 / 102 | 1 / 0 | 74.785 s |
+| Current frame on routine turns | 23 / 54 | 1 / 2 | 90.193 s |
+| Adaptive | 25 / 90 | 2 / 0 | 75.097 s |
+
+On the two other exploratory tasks both variants failed A2 and passed C2.
+The single-frame and adaptive C2 times were 49.743 s and 40.139 s respectively.
+Adaptive requested minimum effort on four of 25 drill attempts, not all 25.
+The 12-second motion refresh did not fire in these live trials. Cutting images
+alone did not deliver a speedup, and these samples do not justify making
+either experimental policy the default.
+
+### Why the follow-up was necessary
+
+On the first comparison against [`main` at `ac1ae71`](https://github.com/Yanhu007/open-skydive/tree/ac1ae71dec446ff6b9a97d99b20284a3a28dbfbc),
+[`ef52b74`](https://github.com/Yanhu007/open-skydive/tree/ef52b743604512ed06930f9044cb7d7026b87c2d)
+took **182.13 s vs 178.41 s** per A1 ladder, two faster and two slower. It got
+10/40 vs 9/40 correct with six vs five timeouts. Four of the five jointly correct
+rounds favored the branch, but four came from one run. One additional pair was
+excluded and repeated in the same order because Secure Input held the screen.
+Neither build passed the supplementary A2, B3, C2, D1 or E4 trials. The fixed
+timeline in B3 is especially unsuitable for a completion-speed comparison.
+
+The A2 logs exposed a shared execution defect: each build issued nine `drag`
+commands, but the task accepted **zero strokes**. The
+[old executor](https://github.com/Yanhu007/open-skydive/blob/ac1ae71dec446ff6b9a97d99b20284a3a28dbfbc/crates/skydive-platform/src/executor.rs#L914-L920)
+only moved the pointer twice. The [new executor](../../crates/skydive-platform/src/drag.rs)
+holds the button across intermediate points and releases in place on interruption.
+Replaying the original input through the first drag produced two hovers on
+`main` versus a down, 22 held moves and an up on A2, or 30 held moves on C2.
+The bridge and the moved sun were visible in the recordings. These are actuator
+checks, **not** independent task passes or native OS input tests.
+
+An intermediate default build, [`d489a4f`](https://github.com/Yanhu007/open-skydive/tree/d489a4f925196c902b8405198e2fb314aec4f8b9),
+passed C2 twice versus zero for `main`, but neither passed A2. Its two A1 pairs
+averaged 168.15 s vs 159.68 s, with 4/20 vs 7/20 correct. One request began at
+87.67 s and had produced no parsed command or completion when the observer stopped
+it 101.64 s later. The last four rounds timed out. A median TTFT over completed
+responses misses that stall entirely. The trace does not distinguish network,
+transport retries and provider generation time. We kept this run in that cohort.
+
+We also retained, but excluded from paired statistics, a C2 pair where the last
+four baseline requests lacked a current image, an A2 pair with a 600.54 s gap in
+the recording and no baseline verdict, and an unsubmitted C2 attempt. The first
+C2 candidate did pass with 809 points, but its missing comparator disqualifies the
+pair. A valid model timeout is not an infrastructure exclusion.
+
+### Controlled timing checks
+
+Two isolated experiments clarify what can change independently of live model speed:
+
+- Six alternating repetitions per build on a static frame, each with six 100 ms
+  waits, Tab and `done`: `ef52b74` took 5,027 ms at the median versus 835.5 ms
+  for `45b50bc`. Both made eight scripted requests and executed seven steps;
+  omitting identical keyframes cut image parts from 15 to 8. The shorter wait
+  does not replace click or Space confirmation.
+- On `45b50bc`, a synthetic display changed the correct key from 1 to 2 after
+  two seconds. A decision from the moving image was deliberately held for
+  18 seconds. Standard sent the old key at 18.178 s then the correct one at
+  18.317 s. Adaptive requested fresh evidence once, sent only the correct key at
+  12.180 s and used five attempts rather than four. This single scripted example
+  demonstrates replacement and its cost, not a measured reduction in model latency.

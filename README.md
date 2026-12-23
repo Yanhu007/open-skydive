@@ -176,8 +176,9 @@ cargo run -p skydive-lab --bin skydive-lab -- eval-safety
 cargo run -p skydive-lab --bin skydive-lab -- eval-waa --live --record-video
 ```
 
-See [replay inputs, live switches and metric definitions](./docs/design/evaluation-and-benchmarks.md#matched-realtime-replay)
-and the [measured scheduling and request costs](./docs/research/miniskydive-realtime-comparison.md#matched-replay-in-open-skydive).
+See [replay inputs and metric definitions](./docs/design/evaluation-and-benchmarks.md#matched-realtime-replay),
+[offline scheduling measurements](./docs/research/miniskydive-realtime-comparison.md#matched-replay-in-open-skydive)
+and the separate [live text-instruction comparison on Skydive-Arena](./docs/research/miniskydive-realtime-comparison.md#text-instruction-trials-on-skydive-arena).
 
 | Benchmark Suite | Scope | Verified Baseline (`gpt-6.1-terra`) |
 | --- | --- | --- |
