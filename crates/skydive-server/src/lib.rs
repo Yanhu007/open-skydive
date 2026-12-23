@@ -717,6 +717,75 @@ mod tests {
             }
         }
 
+        #[tokio::test(start_paused = true)]
+        async fn motion_wait_stops_a_stalled_trailer_but_does_not_cut_a_held_key() {
+            let (runner, mut turns) = mpsc::unbounded_channel();
+            let (mut client, server) = in_memory_pair(16);
+            let actor = SessionActor::new(
+                SessionConfig::sidecar("wait").with_instant_router(false),
+                server,
+                Arc::new(GatedRunner(runner)),
+            );
+            let task = tokio::spawn(actor.run());
+            let _ = client.recv_event().await;
+            client.push_observation(frame(20, 1), vec![preview(10, false)]);
+            client.send_event(voice_input(false)).await.unwrap();
+            let _ = client.recv_event().await;
+            let mut first = turns.recv().await.unwrap();
+            let wait = StreamedTurnItem::Command(CommandBody::Sleep { ms: 300 });
+            first.commands.send(wait.clone()).await.unwrap();
+            assert!(matches!(
+                client.recv_event().await,
+                Some(ServerEvent::ComputerCommands { .. })
+            ));
+            let Some(ServerEvent::TelemetryFrame {
+                frame_id,
+                stage_timings: Some(timing),
+                ..
+            }) = timeout(Duration::from_secs(2), client.recv_event())
+                .await
+                .unwrap()
+            else {
+                panic!("expected an observation boundary");
+            };
+            assert!(timing.observation_cutoff_ms.is_some());
+            first.release.closed().await;
+            client.push_observation(frame(40, 1), vec![preview(30, false)]);
+            client
+                .send_event(ClientEvent::ComputerCommandResults {
+                    batch_seq: frame_id,
+                    settled_in_ms: 300,
+                    results: vec![],
+                })
+                .await
+                .unwrap();
+            let next = turns.recv().await.unwrap();
+            assert_eq!(next.observation.capture_ntp_ms, 40);
+            for cmd in [
+                StreamedTurnItem::Command(CommandBody::Hold { target: "S".into() }),
+                wait,
+            ] {
+                next.commands.send(cmd).await.unwrap();
+                assert!(
+                    matches!(client.recv_event().await, Some(ServerEvent::ComputerCommands { updates, .. }) if updates[0].op == CommandUpdateOp::Ready)
+                );
+            }
+            assert!(
+                timeout(Duration::from_millis(400), client.recv_event())
+                    .await
+                    .is_err()
+            );
+            next.commands
+                .send(StreamedTurnItem::Command(CommandBody::Release))
+                .await
+                .unwrap();
+            assert!(
+                matches!(client.recv_event().await, Some(ServerEvent::ComputerCommands { updates, .. }) if updates[0].command == Some(CommandBody::Release))
+            );
+            client.send_event(ClientEvent::SessionStop).await.unwrap();
+            task.await.unwrap().unwrap();
+        }
+
         #[tokio::test]
         async fn inspect_ends_a_stalled_generation_without_replaying_its_tail() {
             let (runner, mut turns) = mpsc::unbounded_channel();

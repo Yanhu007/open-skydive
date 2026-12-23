@@ -29,7 +29,7 @@ const MAX_MUTATING_ACTIONS_PER_TURN: usize = 6;
 const MAX_SCROLL_NOTCHES: i32 = 20;
 /// Drain a normal response trailer for socket reuse, but never wait for a long
 /// continuation based on a snapshot the model has just asked to replace.
-const INSPECT_DRAIN_GRACE: Duration = Duration::from_millis(250);
+const OBSERVATION_DRAIN_GRACE: Duration = Duration::from_millis(250);
 /// Adaptive only: a changing screen can outlive a decision long before the
 /// transport's 120-second response timeout.
 const MOTION_DECISION_BUDGET: Duration = Duration::from_secs(12);
@@ -889,7 +889,7 @@ impl SessionActor {
             let mut truncated_commands_dropped = false;
             let mut parse_errors: Vec<String> = Vec::new();
             let mut completed_telemetry: Option<ServerEvent> = None;
-            let mut inspect_deadline = None;
+            let mut observation_deadline = None;
             let decision_deadline = tokio::time::Instant::now() + MOTION_DECISION_BUDGET;
 
             let mut upstream_err = None;
@@ -916,10 +916,10 @@ impl SessionActor {
                         return Ok(());
                     }
                     () = async {
-                        tokio::time::sleep_until(inspect_deadline.expect("pending inspection")).await;
-                    }, if inspect_deadline.is_some() && completed_telemetry.is_none() => {
+                        tokio::time::sleep_until(observation_deadline.expect("pending observation")).await;
+                    }, if observation_deadline.is_some() && completed_telemetry.is_none() => {
                         worker.abort_all();
-                        let first_ms = first_action_ms.expect("inspect was dispatched");
+                        let first_ms = first_action_ms.expect("observation command was dispatched");
                         completed_telemetry = Some(ServerEvent::TelemetryFrame {
                             frame_id: self.batch_seq,
                             capture_to_first_action_ms: first_ms,
@@ -956,9 +956,16 @@ impl SessionActor {
                 };
                 match item {
                     StreamedTurnItem::Command(mut cmd) => {
-                        if inspect_deadline.is_some() {
+                        if observation_deadline.is_some() && saw_inspect {
                             continue;
                         }
+                        // A lone wait on a moving screen needs new pixels. An immediately
+                        // following action can still form a batch; never cut a held gesture.
+                        let motion_wait = matches!(cmd, CommandBody::Sleep { .. })
+                            && !context_frames.is_empty()
+                            && !speech_anchor
+                            && !saw_inspect
+                            && !saw_mutating_action;
                         if first_action_ms.is_none() {
                             first_action_ms = Some(
                                 u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -1176,9 +1183,12 @@ impl SessionActor {
                                 let inspecting = matches!(cmd, CommandBody::Inspect);
                                 self.emit_ready_command(cmd, capture_ntp_ms, frame_generation)
                                     .await?;
-                                if inspecting {
-                                    inspect_deadline =
-                                        Some(tokio::time::Instant::now() + INSPECT_DRAIN_GRACE);
+                                if inspecting || motion_wait {
+                                    observation_deadline.get_or_insert_with(|| {
+                                        tokio::time::Instant::now() + OBSERVATION_DRAIN_GRACE
+                                    });
+                                } else {
+                                    observation_deadline = None;
                                 }
                                 if triggers_boundary_after_emit {
                                     batch_truncated = true;
