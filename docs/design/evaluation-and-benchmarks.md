@@ -111,8 +111,12 @@ and recovery context. `minimal_effort` requests `none` on routine static turns,
 `instant_router` enables deterministic routing, and
 `selective_verification` challenges unverified completion after selected mutations.
 `adaptive` combines the first two changes on static turns and verification, not
-routing. It keeps temporal context on dynamic turns. No profile removes safety
-checks. The offline pixel policy has
+routing. It keeps temporal context on dynamic turns. If an ordinary moving-screen
+request produces no parsed command for 12 seconds, only `adaptive` drops it and
+requests a fresh observation once. Static images, speech anchors, inspection,
+recovery and turns that already produced a command are exempt. The replacement
+has inspection context and cannot recursively trigger the same refresh.
+No profile removes safety checks. The offline pixel policy has
 fixed simulated model delays; it tests scheduling and request shape, not whether
 one reasoning effort or frame count makes a real model faster or more accurate.
 
@@ -134,7 +138,8 @@ Offline cold/warm labels denote order, not network connections.
   Visual confirmation requires a later frame with the expected result.
 - A stale, duplicate or incorrect injection fails the trial even after a correct hit.
   Count in-turn model retries (including verification), execution errors and timeouts
-  separately. Request/image cost counts all attempted work divided by successes,
+  separately. `motion_refreshes` counts discarded pre-command attempts on moving
+  screens, not in-turn retries. Request/image cost counts all attempted work divided by successes,
   including failures. Token cost is `null` without complete provider usage; interrupted
   calls are not assumed free. Zero-model calls have zero model cost.
 

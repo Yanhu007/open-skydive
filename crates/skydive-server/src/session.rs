@@ -30,6 +30,9 @@ const MAX_SCROLL_NOTCHES: i32 = 20;
 /// Drain a normal response trailer for socket reuse, but never wait for a long
 /// continuation based on a snapshot the model has just asked to replace.
 const INSPECT_DRAIN_GRACE: Duration = Duration::from_millis(250);
+/// Adaptive only: a changing screen can outlive a decision long before the
+/// transport's 120-second response timeout.
+const MOTION_DECISION_BUDGET: Duration = Duration::from_secs(12);
 
 fn is_window_launch_hotkey(keys: &[String]) -> bool {
     let lower: Vec<String> = keys.iter().map(|k| k.to_ascii_lowercase()).collect();
@@ -201,6 +204,7 @@ pub enum TurnPolicy {
 pub struct SessionMetrics {
     pub requests: usize,
     pub retries: usize,
+    pub motion_refreshes: usize,
     pub images: usize,
     pub minimal: usize,
     pub deliberate: usize,
@@ -813,6 +817,12 @@ impl SessionActor {
                 && self.pending_inspect_summary.is_none()
                 && crop_webp.is_none();
             let static_turn = routine && context_frames.is_empty();
+            let speech_anchor = context_frames.iter().any(|frame| frame.speech_onset);
+            let refresh_stalled_motion = self.policy == TurnPolicy::Adaptive
+                && routine
+                && !curr_webp.is_empty()
+                && !context_frames.is_empty()
+                && !speech_anchor;
             if static_turn
                 && matches!(
                     self.policy,
@@ -825,9 +835,7 @@ impl SessionActor {
             // trials. Production adaptive turns retain all temporal evidence.
             let single_frame = !curr_webp.is_empty()
                 && match self.policy {
-                    TurnPolicy::CurrentFrame => {
-                        routine && !context_frames.iter().any(|f| f.speech_onset)
-                    }
+                    TurnPolicy::CurrentFrame => routine && !speech_anchor,
                     TurnPolicy::Adaptive => static_turn,
                     _ => false,
                 };
@@ -879,6 +887,7 @@ impl SessionActor {
             let mut parse_errors: Vec<String> = Vec::new();
             let mut completed_telemetry: Option<ServerEvent> = None;
             let mut inspect_deadline = None;
+            let decision_deadline = tokio::time::Instant::now() + MOTION_DECISION_BUDGET;
 
             let mut upstream_err = None;
             let mut receiving = true;
@@ -891,6 +900,17 @@ impl SessionActor {
                             return Ok(());
                         }
                         continue;
+                    }
+                    () = async { tokio::time::sleep_until(decision_deadline).await },
+                        if refresh_stalled_motion && first_action_ms.is_none()
+                            && completed_telemetry.is_none() && upstream_err.is_none() => {
+                        // No command or approval to replay. The replacement has inspect
+                        // context, so it cannot recursively refresh a slow provider.
+                        worker.abort_all();
+                        metrics.motion_refreshes += 1;
+                        tracing::warn!(batch_seq = self.batch_seq, "refreshing motion before a late first command");
+                        self.request_observation().await?;
+                        return Ok(());
                     }
                     () = async {
                         tokio::time::sleep_until(inspect_deadline.expect("pending inspection")).await;

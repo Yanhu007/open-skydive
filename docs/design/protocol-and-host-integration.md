@@ -128,6 +128,12 @@ still requires execution results. On this path `stage_timings.observation_cutoff
 records elapsed time since the turn began; zero TTFT and usage on that telemetry
 frame mean **unavailable**, not a zero-cost inference.
 
+The opt-in adaptive profile can also drop a stalled decision *before* its first
+command on a moving screen. After 12 seconds it sends `computer.inspect.started`
+instead of issuing a command or reporting a completed batch. The matching fresh
+observation opens a new turn. This does not apply to static, speech-anchored,
+inspection or recovery requests and never retries dispatched input.
+
 - A replacement input receives `input.accepted` and, for an outstanding batch, a
   `computer.commands` update with `op: "cancelled"` and no command. A committed `steer`
   appends a refinement; a new goal starts a separate prefix. A `partial` can put work

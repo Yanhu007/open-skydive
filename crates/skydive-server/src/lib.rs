@@ -466,6 +466,13 @@ mod tests {
             }
         }
 
+        fn preview(capture_ntp_ms: u64, speech_onset: bool) -> skydive_proto::ContextFrame {
+            skydive_proto::ContextFrame {
+                frame: frame(capture_ntp_ms, 1),
+                speech_onset,
+            }
+        }
+
         fn voice_input(steer: bool) -> ClientEvent {
             ClientEvent::InputTextAppend {
                 client_event_id: format!("voice-{steer}"),
@@ -503,7 +510,6 @@ mod tests {
 
         #[tokio::test]
         async fn single_frame_ablation_only_drops_motion_without_speech() {
-            use skydive_proto::ContextFrame;
             for (policy, speech_onset, count) in [
                 (TurnPolicy::CurrentFrame, false, 0),
                 (TurnPolicy::CurrentFrame, true, 1),
@@ -518,13 +524,7 @@ mod tests {
                 )
                 .with_turn_policy(policy);
                 let task = tokio::spawn(actor.run());
-                client.push_observation(
-                    frame(20, 1),
-                    vec![ContextFrame {
-                        frame: frame(10, 1),
-                        speech_onset,
-                    }],
-                );
+                client.push_observation(frame(20, 1), vec![preview(10, speech_onset)]);
                 client.send_event(voice_input(false)).await.unwrap();
                 let tail = timeout(Duration::from_secs(1), observed.recv())
                     .await
@@ -539,7 +539,7 @@ mod tests {
 
         #[tokio::test]
         async fn remote_turns_receive_only_their_matching_visual_evidence() {
-            use skydive_proto::{ContextFrame, CursorCropPayload};
+            use skydive_proto::CursorCropPayload;
             let (probe, mut observed) = mpsc::unbounded_channel();
             let router = build_router(Arc::new(FrameProbe(probe)));
             let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -558,19 +558,7 @@ mod tests {
                     .unwrap();
                 let _ = client.recv_event().await;
                 client.push_cursor_crop(crop.clone());
-                client.push_observation(
-                    frame(20, 1),
-                    vec![
-                        ContextFrame {
-                            frame: frame(10, 1),
-                            speech_onset: true,
-                        },
-                        ContextFrame {
-                            frame: frame(15, 1),
-                            speech_onset: false,
-                        },
-                    ],
-                );
+                client.push_observation(frame(20, 1), vec![preview(10, true), preview(15, false)]);
                 client
                     .send_event(ClientEvent::AnnotationsClear)
                     .await
@@ -611,6 +599,122 @@ mod tests {
             .await
             .expect("remote observations must precede the event that opens their turn");
             server.abort();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn adaptive_motion_refresh_replaces_a_stalled_decision_only_once() {
+            let (runner, mut turns) = mpsc::unbounded_channel();
+            let (mut client, server) = in_memory_pair(16);
+            let actor = SessionActor::new(
+                SessionConfig::sidecar("motion").with_instant_router(false),
+                server,
+                Arc::new(GatedRunner(runner)),
+            )
+            .with_turn_policy(TurnPolicy::Adaptive);
+            let task = tokio::spawn(async move {
+                let mut metrics = SessionMetrics::default();
+                actor.run_with_metrics(&mut metrics).await.unwrap();
+                metrics
+            });
+            timeout(Duration::from_secs(60), async {
+                let _ = client.recv_event().await;
+                client.push_observation(frame(20, 1), vec![preview(10, false)]);
+                client.send_event(voice_input(false)).await.unwrap();
+                let _ = client.recv_event().await;
+                let mut first = turns.recv().await.unwrap();
+                let Some(ServerEvent::ComputerInspectStarted { id, .. }) =
+                    timeout(Duration::from_secs(15), client.recv_event())
+                        .await
+                        .unwrap()
+                else {
+                    panic!("a stalled decision must request fresh evidence, not claim completion");
+                };
+                first.release.closed().await;
+                assert!(first.commands.is_closed());
+                assert!(turns.try_recv().is_err());
+                let mut fresh = frame(40, 1);
+                fresh.webp_bytes = Bytes::from_static(b"changed");
+                client.push_observation(fresh, vec![preview(30, false)]);
+                client
+                    .send_event(ClientEvent::ComputerInspectResult {
+                        id,
+                        frontmost_app: "Editor".into(),
+                        window_bounds: RectPx::default(),
+                        focused_element: None,
+                        interactive_nodes: vec![],
+                    })
+                    .await
+                    .unwrap();
+                let next = turns.recv().await.unwrap();
+                assert_eq!(next.observation.curr_screen_webp, b"changed"[..]);
+                tokio::time::advance(Duration::from_secs(30)).await;
+                next.commands
+                    .send(StreamedTurnItem::Command(CommandBody::Press {
+                        key: "Tab".into(),
+                    }))
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    client.recv_event().await,
+                    Some(ServerEvent::ComputerCommands { batch_seq: 2, updates })
+                        if updates[0].input_video_capture_ntp_ms == 40
+                ));
+                client.send_event(ClientEvent::SessionStop).await.unwrap();
+                let metrics = task.await.unwrap();
+                assert_eq!((metrics.requests, metrics.motion_refreshes), (2, 1));
+                assert_eq!(metrics.completed, 0);
+            })
+            .await
+            .unwrap();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn motion_refresh_preserves_standard_static_speech_and_dispatched_turns() {
+            for (policy, context, dispatch) in [
+                (TurnPolicy::Standard, vec![preview(10, false)], false),
+                (TurnPolicy::Adaptive, vec![], false),
+                (
+                    TurnPolicy::Adaptive,
+                    vec![preview(10, true), preview(15, false)],
+                    false,
+                ),
+                (TurnPolicy::Adaptive, vec![preview(10, false)], true),
+            ] {
+                let (runner, mut turns) = mpsc::unbounded_channel();
+                let (mut client, server) = in_memory_pair(16);
+                let actor = SessionActor::new(
+                    SessionConfig::sidecar("motion").with_instant_router(false),
+                    server,
+                    Arc::new(GatedRunner(runner)),
+                )
+                .with_turn_policy(policy);
+                let task = tokio::spawn(actor.run());
+                let _ = client.recv_event().await;
+                client.push_observation(frame(20, 1), context);
+                client.send_event(voice_input(false)).await.unwrap();
+                let _ = client.recv_event().await;
+                let first = turns.recv().await.unwrap();
+                if dispatch {
+                    first
+                        .commands
+                        .send(StreamedTurnItem::Command(CommandBody::Press {
+                            key: "Tab".into(),
+                        }))
+                        .await
+                        .unwrap();
+                    assert!(matches!(
+                        client.recv_event().await,
+                        Some(ServerEvent::ComputerCommands { .. })
+                    ));
+                }
+                assert!(
+                    timeout(Duration::from_secs(30), client.recv_event())
+                        .await
+                        .is_err()
+                );
+                client.send_event(ClientEvent::SessionStop).await.unwrap();
+                task.await.unwrap().unwrap();
+            }
         }
 
         #[tokio::test]
