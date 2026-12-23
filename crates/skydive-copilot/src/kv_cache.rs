@@ -291,10 +291,13 @@ impl ConversationPrefix {
             tail_content.push(image_part(crop, "high"));
         }
         let has_vision = !tail_content.is_empty();
-        let prompt_text = match &tail.inspect_summary {
+        let mut prompt_text = match &tail.inspect_summary {
             Some(ax) => format!("Current desktop observation (with AX/UIA inspect):\n{ax}"),
             None => "Current desktop observation. Emit next atomic DSL lines.".to_owned(),
         };
+        prompt_text.push_str(
+            "\nThis is a single snapshot. End your response after inspect. If waiting for a change, emit one sleep and stop. New pixels arrive only on the next turn.",
+        );
         tail_content.push(json!({ "type": "input_text", "text": prompt_text }));
 
         // Move the image-bearing arrays into the payload. Passing them through

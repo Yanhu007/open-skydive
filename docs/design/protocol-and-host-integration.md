@@ -24,7 +24,7 @@ To minimize Time-to-First-Action (TTFA) on Copilot `ws:/responses` (and HTTP/2 `
 | `focus_app "<window_title>"` | Bring an existing visible window matching substring to foreground | Promotes occluded windows via Z-order (`AttachThreadInput` on Windows) |
 | `open_uri "<uri>"` | Open an OS URI or Settings deep-link (`ms-settings:...`, URLs) | Uses native `ShellExecuteW` on Windows without leaking keystrokes; auto-attaches UIA snapshot |
 | `verify_uia "<expected_text>"` | Fast local `< 5 ms` AX/UIA text assertion on frontmost app | Permits safe single-turn `action -> verify_uia -> done` completion |
-| `inspect` | Request immediate AX/UIA interactive element tree + `2×` crop | Escalates next turn reasoning effort if previous action failed; deduplicated per turn & guarded after 2 consecutive inspect-only turns |
+| `inspect` | Request AX/UIA interactive element tree + `2×` crop and end the current batch | A response cannot see its own inspection result. Actions after an accepted `inspect` are discarded; the next request uses the refreshed observation. Guarded after 2 consecutive inspect-only turns. |
 | `confirm "<reason>"` | Pause and surface `GuardianCard` / Host approval before next action | Required before irreversible external sends, deletions, or purchases |
 | `done "<summary>"` | Mark current user/host goal complete with concise outcome summary | Blocked in same turn as mutating actions unless preceded by `verify_uia`; flushes final verification frame |
 
@@ -120,6 +120,13 @@ before the first line. The actor owns one generation worker per attempt; an inte
 ends that attempt rather than letting it drain into a replacement. An unfinished Copilot
 WebSocket response is discarded with its connection. This does not promise that a remote
 provider stops billing immediately.
+
+After dispatching `inspect`, the actor allows 250 ms for normal provider completion
+and socket reuse. If the old response is still generating, it is dropped rather
+than waiting for further actions based on the old screen. The ordered batch
+still requires execution results. On this path `stage_timings.observation_cutoff_ms`
+records elapsed time since the turn began; zero TTFT and usage on that telemetry
+frame mean **unavailable**, not a zero-cost inference.
 
 - A replacement input receives `input.accepted` and, for an outstanding batch, a
   `computer.commands` update with `op: "cancelled"` and no command. A committed `steer`

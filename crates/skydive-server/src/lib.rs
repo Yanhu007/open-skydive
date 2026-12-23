@@ -465,25 +465,71 @@ mod tests {
             }
         }
 
+        #[derive(Debug)]
+        struct FrameProbe(mpsc::UnboundedSender<TemporalVisionBundle>);
+        impl TurnRunner for FrameProbe {
+            fn stream_turn<'a>(
+                &'a self,
+                _: &'a ConversationPrefix,
+                tail: &'a TemporalVisionBundle,
+                commands: mpsc::Sender<StreamedTurnItem>,
+            ) -> TurnFuture<'a> {
+                Box::pin(async move {
+                    self.0.send(tail.clone()).unwrap();
+                    commands.closed().await;
+                    Ok(())
+                })
+            }
+        }
+
+        #[tokio::test]
+        async fn single_frame_ablation_only_drops_motion_without_speech() {
+            use skydive_proto::ContextFrame;
+            for (policy, speech_onset, count) in [
+                (TurnPolicy::CurrentFrame, false, 0),
+                (TurnPolicy::CurrentFrame, true, 1),
+                (TurnPolicy::Adaptive, false, 1),
+            ] {
+                let (probe, mut observed) = mpsc::unbounded_channel();
+                let (client, server) = in_memory_pair(8);
+                let actor = SessionActor::new(
+                    SessionConfig::sidecar("frames").with_instant_router(false),
+                    server,
+                    Arc::new(FrameProbe(probe)),
+                )
+                .with_turn_policy(policy);
+                let task = tokio::spawn(actor.run());
+                let frame = |capture_ntp_ms| ScreenFramePayload {
+                    capture_ntp_ms,
+                    frame_generation: 1,
+                    display_id: 0,
+                    width: 160,
+                    height: 90,
+                    dirty_grid_256bit: [0; 32],
+                    webp_bytes: Bytes::from_static(b"preview"),
+                };
+                client.push_observation(
+                    frame(20),
+                    vec![ContextFrame {
+                        frame: frame(10),
+                        speech_onset,
+                    }],
+                );
+                client.send_event(voice_input(false)).await.unwrap();
+                let tail = timeout(Duration::from_secs(1), observed.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(tail.context_frames.len(), count);
+                assert!(!tail.curr_screen_webp.is_empty());
+                client.send_event(ClientEvent::SessionStop).await.unwrap();
+                task.await.unwrap().unwrap();
+            }
+        }
+
         #[tokio::test]
         async fn remote_turns_receive_only_their_matching_visual_evidence() {
             use skydive_proto::{ContextFrame, CursorCropPayload};
-            #[derive(Debug)]
-            struct FrameProbe(mpsc::UnboundedSender<TemporalVisionBundle>);
-            impl TurnRunner for FrameProbe {
-                fn stream_turn<'a>(
-                    &'a self,
-                    _: &'a ConversationPrefix,
-                    tail: &'a TemporalVisionBundle,
-                    commands: mpsc::Sender<StreamedTurnItem>,
-                ) -> TurnFuture<'a> {
-                    Box::pin(async move {
-                        self.0.send(tail.clone()).unwrap();
-                        commands.closed().await;
-                        Ok(())
-                    })
-                }
-            }
             let (probe, mut observed) = mpsc::unbounded_channel();
             let router = build_router(Arc::new(FrameProbe(probe)));
             let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -564,6 +610,85 @@ mod tests {
             .await
             .expect("remote observations must precede the event that opens their turn");
             server.abort();
+        }
+
+        #[tokio::test]
+        async fn inspect_ends_a_stalled_generation_without_replaying_its_tail() {
+            let (runner, mut turns) = mpsc::unbounded_channel();
+            let (mut client, server) = in_memory_pair(16);
+            let handle = tokio::spawn(
+                SessionActor::new(
+                    SessionConfig::sidecar("inspect"),
+                    server,
+                    Arc::new(GatedRunner(runner)),
+                )
+                .run(),
+            );
+            timeout(Duration::from_secs(2), async {
+                let _ = client.recv_event().await;
+                client.send_event(voice_input(false)).await.unwrap();
+                let _ = client.recv_event().await;
+                let mut first = turns.recv().await.unwrap();
+                for cmd in [
+                    CommandBody::Inspect,
+                    CommandBody::Sleep { ms: 3_000 },
+                    CommandBody::Press {
+                        key: "Enter".into(),
+                    },
+                ] {
+                    first
+                        .commands
+                        .send(StreamedTurnItem::Command(cmd))
+                        .await
+                        .unwrap();
+                }
+                let Some(ServerEvent::ComputerCommands { updates, .. }) = client.recv_event().await
+                else {
+                    panic!("missing inspect");
+                };
+                assert_eq!(updates[0].command, Some(CommandBody::Inspect));
+                let id = updates[0].id.clone();
+                client
+                    .send_event(ClientEvent::ComputerInspectResult {
+                        id: id.clone(),
+                        frontmost_app: "Editor".into(),
+                        window_bounds: RectPx::default(),
+                        focused_element: None,
+                        interactive_nodes: vec![],
+                    })
+                    .await
+                    .unwrap();
+                let Some(ServerEvent::TelemetryFrame {
+                    frame_id,
+                    stage_timings: Some(timings),
+                    ..
+                }) = client.recv_event().await
+                else {
+                    panic!("the old response emitted a speculative action after inspect");
+                };
+                assert!(timings.observation_cutoff_ms.is_some());
+                first.release.closed().await;
+                assert!(turns.try_recv().is_err());
+                client
+                    .send_event(ClientEvent::ComputerCommandResults {
+                        batch_seq: frame_id,
+                        settled_in_ms: 60,
+                        results: vec![skydive_proto::CommandExecutionResult {
+                            command_id: id,
+                            ok: true,
+                            snapped_point: None,
+                            error: None,
+                            timing: skydive_proto::CommandTiming::default(),
+                        }],
+                    })
+                    .await
+                    .unwrap();
+                let _next = turns.recv().await.unwrap();
+                client.send_event(ClientEvent::SessionStop).await.unwrap();
+                handle.await.unwrap().unwrap();
+            })
+            .await
+            .expect("inspect waited for the upstream generation to end");
         }
 
         #[tokio::test]

@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use serde::Serialize;
@@ -27,6 +27,9 @@ use crate::turn_runner::TurnRunner;
 const MAX_MUTATING_ACTIONS_PER_TURN: usize = 6;
 /// Maximum wheel notches per single `scroll` command (prevents coordinate-scale runaway scrolls).
 const MAX_SCROLL_NOTCHES: i32 = 20;
+/// Drain a normal response trailer for socket reuse, but never wait for a long
+/// continuation based on a snapshot the model has just asked to replace.
+const INSPECT_DRAIN_GRACE: Duration = Duration::from_millis(250);
 
 fn is_window_launch_hotkey(keys: &[String]) -> bool {
     let lower: Vec<String> = keys.iter().map(|k| k.to_ascii_lowercase()).collect();
@@ -808,8 +811,9 @@ impl SessionActor {
             let routine = attempt == 0
                 && prefix.reasoning_effort() == ReasoningEffort::Low
                 && self.pending_inspect_summary.is_none()
-                && context_frames.is_empty();
-            if routine
+                && crop_webp.is_none();
+            let static_turn = routine && context_frames.is_empty();
+            if static_turn
                 && matches!(
                     self.policy,
                     TurnPolicy::MinimalEffort | TurnPolicy::Adaptive
@@ -817,13 +821,24 @@ impl SessionActor {
             {
                 prefix.prefer_fast_action();
             }
-            let single_frame = routine
-                && !curr_webp.is_empty()
-                && matches!(self.policy, TurnPolicy::CurrentFrame | TurnPolicy::Adaptive);
+            // The lab's single-frame ablation must actually change animated
+            // trials. Production adaptive turns retain all temporal evidence.
+            let single_frame = !curr_webp.is_empty()
+                && match self.policy {
+                    TurnPolicy::CurrentFrame => {
+                        routine && !context_frames.iter().any(|f| f.speech_onset)
+                    }
+                    TurnPolicy::Adaptive => static_turn,
+                    _ => false,
+                };
             self.last_turn_dsl.clear();
             self.last_turn_truncated_count = 0;
             let tail = TemporalVisionBundle {
-                context_frames: context_frames.clone(),
+                context_frames: if single_frame {
+                    Vec::new()
+                } else {
+                    context_frames.clone()
+                },
                 prev_keyframe_webp: if single_frame {
                     None
                 } else {
@@ -863,6 +878,7 @@ impl SessionActor {
             let mut truncated_commands_dropped = false;
             let mut parse_errors: Vec<String> = Vec::new();
             let mut completed_telemetry: Option<ServerEvent> = None;
+            let mut inspect_deadline = None;
 
             let mut upstream_err = None;
             let mut receiving = true;
@@ -875,6 +891,28 @@ impl SessionActor {
                             return Ok(());
                         }
                         continue;
+                    }
+                    () = async {
+                        tokio::time::sleep_until(inspect_deadline.expect("pending inspection")).await;
+                    }, if inspect_deadline.is_some() && completed_telemetry.is_none() => {
+                        worker.abort_all();
+                        let first_ms = first_action_ms.expect("inspect was dispatched");
+                        completed_telemetry = Some(ServerEvent::TelemetryFrame {
+                            frame_id: self.batch_seq,
+                            capture_to_first_action_ms: first_ms,
+                            ttft_ms: 0,
+                            cached_input_tokens: 0,
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            stage_timings: Some(skydive_proto::StageTimings {
+                                capture_ntp_ms,
+                                queue_ms,
+                                capture_to_ready_ms: queue_ms.saturating_add(u32::try_from(first_ms).unwrap_or(u32::MAX)),
+                                observation_cutoff_ms: Some(u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX)),
+                                ..Default::default()
+                            }),
+                        });
+                        break;
                     }
                     item = rx.recv(), if receiving => {
                         let Some(item) = item else {
@@ -895,6 +933,9 @@ impl SessionActor {
                 };
                 match item {
                     StreamedTurnItem::Command(mut cmd) => {
+                        if inspect_deadline.is_some() {
+                            continue;
+                        }
                         if first_action_ms.is_none() {
                             first_action_ms = Some(
                                 u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -1109,8 +1150,13 @@ impl SessionActor {
                             .evaluate_and_register(&cmd, &self.latest_action_ctx);
                         match decision.outcome {
                             SafetyOutcome::Allowed => {
+                                let inspecting = matches!(cmd, CommandBody::Inspect);
                                 self.emit_ready_command(cmd, capture_ntp_ms, frame_generation)
                                     .await?;
+                                if inspecting {
+                                    inspect_deadline =
+                                        Some(tokio::time::Instant::now() + INSPECT_DRAIN_GRACE);
+                                }
                                 if triggers_boundary_after_emit {
                                     batch_truncated = true;
                                 }

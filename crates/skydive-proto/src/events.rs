@@ -134,6 +134,10 @@ pub struct StageTimings {
     /// before the user finished speaking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speech_end_to_first_action_ms: Option<i64>,
+    /// Time to an early observation boundary without a provider completion.
+    /// Zero usage and TTFT on this frame mean unavailable, not a free request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_cutoff_ms: Option<u32>,
 }
 
 /// Maximum raw attachment size allowed in `history_blobs` / `memory.attachment.chunk` (8 MiB).
