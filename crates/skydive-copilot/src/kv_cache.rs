@@ -306,6 +306,15 @@ impl ConversationPrefix {
             Some(ax) => format!("Current desktop observation (with AX/UIA inspect):\n{ax}"),
             None => "Current desktop observation. Emit next atomic DSL lines.".to_owned(),
         };
+        if tail
+            .context_frames
+            .iter()
+            .any(|sample| !sample.speech_onset)
+        {
+            prompt_text.push_str(
+                "\nFor a tracking task, follow the same target across frames, not its original position. If the goal requests pointer tracking, move to the current target instead of waiting. An intermediate result is not the end of a multi-step task.",
+            );
+        }
         prompt_text.push_str(
             "\nEnd your response after inspect. If waiting for a change, emit one sleep and stop. For a sustained key, emit hold, sleep, release in one response. Use hotkey for chords. New pixels arrive only on the next turn.",
         );

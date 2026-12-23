@@ -102,6 +102,8 @@ pub struct ExecutorConfig {
     /// When `true` and `expected_app` is set, restricts capture pixels and AX inspection strictly
     /// to `expected_app`'s window (Private Mode; never falls back to full-screen capture).
     pub private_mode: bool,
+    /// Opt in to sampling additional authorized thumbnails while a decision is pending.
+    pub sample_during_inference: bool,
 }
 
 impl Default for ExecutorConfig {
@@ -121,6 +123,8 @@ impl Default for ExecutorConfig {
             background_first_dispatch: false,
             secure_field_mask: true,
             private_mode: false,
+            sample_during_inference: std::env::var("SKYDIVE_MOTION_SAMPLING")
+                .is_ok_and(|v| v == "1"),
         }
     }
 }
@@ -1143,7 +1147,8 @@ impl ClientExecutor {
                     {
                         break None;
                     }
-                    if track_motion
+                    if self.config.sample_during_inference
+                        && track_motion
                         && let Some(reference) = self.decision_frame.as_ref()
                         && let Some(scope) = self.capture_scope(self.config.display_id)
                         && self.decision_generation == scope.generation

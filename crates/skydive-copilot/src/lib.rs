@@ -132,7 +132,7 @@ mod tests {
             "Follow the target",
             ExecutionMode::Act,
         );
-        let tail = TemporalVisionBundle {
+        let mut tail = TemporalVisionBundle {
             capture_ntp_ms: 1_092,
             prev_capture_ntp_ms: Some(12),
             prev_keyframe_webp: Some(Bytes::from_static(b"prior")),
@@ -175,9 +175,14 @@ mod tests {
                 .contains("Current screen (0 ms)")
         );
         assert_eq!(parts[5]["detail"], "high");
+        assert!(!first.to_string().contains("For a tracking task"));
+        tail.context_frames[0].speech_onset = false;
+        let (moving, _) = prefix.build_responses_payload(&tail);
+        assert!(moving.to_string().contains("For a tracking task"));
         prefix.append_completed_step("Editor", "Tab", 23);
         let (next, _) = prefix.build_responses_payload(&TemporalVisionBundle::default());
         assert!(!next.to_string().contains("Speech onset preview"));
+        assert!(!next.to_string().contains("For a tracking task"));
         assert!(!next.to_string().contains("input_image"));
     }
 

@@ -1055,7 +1055,10 @@ mod tests {
             });
             let (mut client, mut server) = in_memory_pair(8);
             let mut executor = ClientExecutor::new(
-                ExecutorConfig::default(),
+                ExecutorConfig {
+                    sample_during_inference: true,
+                    ..ExecutorConfig::default()
+                },
                 mapper(),
                 Arc::new(RecordingInjector::default()),
                 None,
@@ -1095,12 +1098,8 @@ mod tests {
                                 .collect::<Vec<_>>(),
                             seen[..2]
                         );
-                        assert!(
-                            observation
-                                .context
-                                .iter()
-                                .all(|sample| !sample.speech_onset)
-                        );
+                        let samples = &observation.context;
+                        assert!(samples.iter().all(|sample| !sample.speech_onset));
                         assert!(observation.current.capture_ntp_ms > seen[2]);
                     } else {
                         assert!(observation.context.is_empty());
