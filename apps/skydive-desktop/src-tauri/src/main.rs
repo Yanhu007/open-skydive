@@ -195,6 +195,10 @@ fn main() {
     } else {
         build_client()
     };
+    let _keepalive = client.as_ref().ok().and_then(|client| {
+        let _enter = rt.enter();
+        client.spawn_ws_keepalive()
+    });
     let microphone = Microphone::new(rt.handle().clone(), client.as_ref().ok().cloned());
     let runner: Result<Arc<dyn TurnRunner>, String> =
         client.map(|c| Arc::new(CopilotTurnRunner::new(c)) as Arc<dyn TurnRunner>);

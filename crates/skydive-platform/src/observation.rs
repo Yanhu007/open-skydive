@@ -175,6 +175,17 @@ pub(crate) struct Evidence {
     pub capture_ms: u32,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ObserveUntil {
+    Settled,
+    Activation,
+    IdleWait(Duration),
+}
+
+pub(crate) fn sleep_budget(ms: u32) -> Duration {
+    Duration::from_millis(u64::from(ms.min(350)))
+}
+
 pub(crate) struct Observation {
     worker: JoinSet<Result<Evidence, PlatformError>>,
     pub changed: Arc<Notify>,
@@ -189,7 +200,7 @@ impl Observation {
         reference: Option<CapturedRgbaFrame>,
         wakeup: Arc<Notify>,
         config: &crate::ExecutorConfig,
-        wait_for_change: bool,
+        until: ObserveUntil,
     ) -> Self {
         let started = Instant::now();
         let after = current_unix_ms().max(reference.as_ref().map_or(0, |f| f.capture_ntp_ms));
@@ -197,9 +208,13 @@ impl Observation {
         let mut worker = JoinSet::new();
         let signal = changed.clone();
         let capture = scope.clone();
-        let deadline = Duration::from_millis(config.max_settle_wait_ms);
+        let max_wait = Duration::from_millis(config.max_settle_wait_ms);
         let initial = Duration::from_millis(config.initial_settle_wait_ms);
         let poll = Duration::from_millis(config.settle_poll_interval_ms.max(1));
+        let deadline = match until {
+            ObserveUntil::IdleWait(wait) => wait.max(poll).min(max_wait),
+            ObserveUntil::Settled | ObserveUntil::Activation => max_wait,
+        };
         worker.spawn(async move {
             let mut detector = SettlementDetector::default();
             if let Some(frame) = reference.as_ref() {
@@ -242,7 +257,7 @@ impl Observation {
                 if forced
                     || (diff.settled
                         && started.elapsed() >= initial
-                        && (saw_change || !wait_for_change))
+                        && (saw_change || matches!(until, ObserveUntil::Settled)))
                 {
                     // Do not attach a duplicate of the final settled frame.
                     if motion

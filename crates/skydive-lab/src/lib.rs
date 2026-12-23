@@ -794,6 +794,51 @@ mod tests {
                 Ok(frame)
             }
         }
+
+        #[tokio::test]
+        async fn quiet_wait_respects_the_sleep_budget_and_omits_identical_history() {
+            let runner = ScriptedTurnRunner::new(vec![
+                vec![CommandBody::Sleep { ms: 60 }],
+                vec![CommandBody::Press { key: "Tab".into() }],
+                vec![CommandBody::Done {
+                    summary: "Observed".into(),
+                }],
+            ]);
+            let (mut client, server) = in_memory_pair(16);
+            let actor = SessionActor::new(
+                SessionConfig::sidecar("wait").with_instant_router(false),
+                server,
+                Arc::new(runner),
+            )
+            .with_turn_policy(skydive_server::TurnPolicy::Standard);
+            let task = tokio::spawn(async move {
+                let mut stats = skydive_server::SessionMetrics::default();
+                actor.run_with_metrics(&mut stats).await.unwrap();
+                stats
+            });
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig {
+                    max_settle_wait_ms: 4_000,
+                    ..ExecutorConfig::default()
+                },
+                mapper(),
+                Arc::new(RecordingInjector::default()),
+                None,
+                Some(Arc::new(StaticCapture)),
+            )
+            .with_isolated_desktop();
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                executor.run_goal(&mut client, "Wait, then advance", ExecutionMode::Act, 4),
+            )
+            .await
+            .expect("a standalone sleep must not wait for a click timeout");
+            assert_eq!(result.status, ExecutorStatus::Completed);
+            drop(client);
+            let stats = task.await.unwrap();
+            assert_eq!((stats.requests, stats.images), (3, 3));
+        }
+
         #[tokio::test]
         async fn observation_starts_before_turn_end_and_rejects_blind_repeat() {
             use skydive_proto::{CommandUpdate, CommandUpdateOp, NackReason};

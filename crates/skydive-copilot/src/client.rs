@@ -11,7 +11,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{Mutex, mpsc};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
 use crate::auth::{AuthError, CopilotAuthToken, TokenProvider};
 use crate::kv_cache::{ConversationPrefix, TemporalVisionBundle};
@@ -71,7 +71,17 @@ struct PersistentWs {
     stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
     endpoint: String,
     profile_generation: u64,
+    vision: bool,
     last_activity: Instant,
+}
+
+impl PersistentWs {
+    fn reusable(&self, auth: &CopilotAuthToken, has_vision: bool) -> bool {
+        self.endpoint == auth.endpoint()
+            && self.profile_generation == auth.profile_generation()
+            && (!has_vision || self.vision)
+            && self.last_activity.elapsed() < Duration::from_secs(WS_MAX_IDLE_SECS)
+    }
 }
 
 /// Warm HTTP/2 + persistent WebSocket (`ws:/responses`) client for GitHub Copilot `/responses`.
@@ -125,11 +135,7 @@ impl CopilotResponsesClient {
         }
         let auth = self.token_provider.acquire_for_request().await?;
         let mut guard = self.ws.lock().await;
-        let reusable = guard.as_ref().is_some_and(|c| {
-            c.endpoint == auth.endpoint()
-                && c.profile_generation == auth.profile_generation()
-                && c.last_activity.elapsed() < Duration::from_secs(WS_MAX_IDLE_SECS)
-        });
+        let reusable = guard.as_ref().is_some_and(|c| c.reusable(&auth, true));
         if !reusable {
             *guard = Some(Self::connect_ws(&auth, true).await?);
         }
@@ -181,14 +187,18 @@ impl CopilotResponsesClient {
         }
         let client = self.clone();
         Some(tokio::spawn(async move {
-            let _ = client.prewarm_ws().await;
+            if client.prewarm_ws().await.is_err() {
+                tracing::debug!("Copilot prewarm unavailable; will connect on demand");
+            }
             let mut interval = tokio::time::interval(Duration::from_secs(WS_IDLE_KEEPALIVE_SECS));
             interval.tick().await;
             loop {
                 interval.tick().await;
                 if let Err(err) = client.keepalive_ping().await {
                     tracing::debug!(error = %err, "ws keepalive recycled stale connection");
-                    let _ = client.prewarm_ws().await;
+                    if client.prewarm_ws().await.is_err() {
+                        tracing::debug!("Copilot prewarm unavailable after keepalive");
+                    }
                 }
             }
         }))
@@ -205,14 +215,15 @@ impl CopilotResponsesClient {
         tail: &TemporalVisionBundle,
         tx: mpsc::Sender<StreamedTurnItem>,
     ) -> Result<(), CopilotClientError> {
-        let (payload, has_vision) = prefix.build_responses_payload(tail);
+        let (mut payload, has_vision) = prefix.build_responses_payload(tail);
         let mut emitted_any = false;
 
         if self.prefer_ws {
+            let create = ws_create_message(&mut payload)?;
             let had_warm = self.ws.lock().await.is_some();
             for ws_attempt in 0..=usize::from(had_warm) {
                 match self
-                    .stream_via_ws(&payload, has_vision, &tx, &mut emitted_any)
+                    .stream_via_ws(&create, has_vision, &tx, &mut emitted_any)
                     .await
                 {
                     Ok(()) => return Ok(()),
@@ -280,16 +291,18 @@ impl CopilotResponsesClient {
             );
         }
 
-        let (stream, _resp) = tokio::time::timeout(Duration::from_secs(30), connect_async(req))
-            .await
-            .map_err(|_| {
-                CopilotClientError::StreamError("ws connect timed out after 30s".to_owned())
-            })?
-            .map_err(|e| CopilotClientError::StreamError(format!("ws connect failed: {e}")))?;
+        let (stream, _resp) = tokio::time::timeout(
+            Duration::from_secs(30),
+            connect_async_with_config(req, None, true),
+        )
+        .await
+        .map_err(|_| CopilotClientError::StreamError("ws connect timed out after 30s".to_owned()))?
+        .map_err(|e| CopilotClientError::StreamError(format!("ws connect failed: {e}")))?;
         Ok(PersistentWs {
             stream,
             endpoint: auth.endpoint().to_owned(),
             profile_generation: auth.profile_generation(),
+            vision: has_vision,
             last_activity: Instant::now(),
         })
     }
@@ -297,18 +310,16 @@ impl CopilotResponsesClient {
     #[allow(clippy::too_many_lines)]
     async fn stream_via_ws(
         &self,
-        payload: &serde_json::Value,
+        create: &WsMessage,
         has_vision: bool,
         tx: &mpsc::Sender<StreamedTurnItem>,
         emitted_any: &mut bool,
     ) -> Result<(), CopilotClientError> {
         let auth = self.token_provider.acquire_for_request().await?;
         let mut guard = self.ws.lock().await;
-        let need_reconnect = guard.as_ref().is_none_or(|c| {
-            c.endpoint != auth.endpoint()
-                || c.profile_generation != auth.profile_generation()
-                || c.last_activity.elapsed() >= Duration::from_secs(WS_MAX_IDLE_SECS)
-        });
+        let need_reconnect = guard
+            .as_ref()
+            .is_none_or(|c| !c.reusable(&auth, has_vision));
         let connect_start = Instant::now();
         let transport_connect_ms = if need_reconnect {
             *guard = Some(Self::connect_ws(&auth, has_vision).await?);
@@ -317,25 +328,11 @@ impl CopilotResponsesClient {
             0
         };
 
-        let mut ws_payload = payload.clone();
-        if let Some(obj) = ws_payload.as_object_mut() {
-            obj.remove("stream");
-            obj.insert(
-                "type".to_owned(),
-                serde_json::Value::String("response.create".to_owned()),
-            );
-        }
-        let wire_text = ws_payload.to_string();
-
         let started = Instant::now();
         // A dropped turn must drop its socket too. Only pool it again after the response
         // boundary, or a late delta could become the first command of the next turn.
         let mut conn = guard.take().expect("ws connection initialized");
-        match tokio::time::timeout(
-            Duration::from_secs(30),
-            conn.stream.send(WsMessage::Text(wire_text.into())),
-        )
-        .await
+        match tokio::time::timeout(Duration::from_secs(30), conn.stream.send(create.clone())).await
         {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
@@ -654,7 +651,43 @@ impl CopilotResponsesClient {
     }
 }
 
+/// Serialize once for both socket attempts without cloning the observation.
+/// Restore the HTTP envelope before the first await, in case SSE is needed.
+fn ws_create_message(payload: &mut serde_json::Value) -> Result<WsMessage, CopilotClientError> {
+    let fields = payload
+        .as_object_mut()
+        .expect("responses payload is an object");
+    let stream = fields
+        .remove("stream")
+        .expect("streaming responses request");
+    fields.insert("type".into(), "response.create".into());
+    let wire = serde_json::to_string(fields);
+    fields.remove("type");
+    fields.insert("stream".into(), stream);
+    wire.map(|text| WsMessage::Text(text.into()))
+        .map_err(|e| CopilotClientError::StreamError(format!("invalid response.create: {e}")))
+}
+
 fn is_retryable(err: &CopilotClientError) -> bool {
     matches!(err, CopilotClientError::Http(_))
         || matches!(err, CopilotClientError::ApiStatus { status, .. } if *status >= 500)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preparing_a_socket_retry_preserves_the_sse_fallback_body() {
+        let mut request = serde_json::json!({
+            "model": "test", "stream": true, "input": [{"content": [{"type": "input_image", "image_url": "data:image/webp;base64,Y3Vycg=="}]}]
+        });
+        let original = request.clone();
+        let frame = ws_create_message(&mut request).unwrap();
+        assert_eq!(request, original);
+        let socket: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(socket["input"], original["input"]);
+        assert_eq!(socket["type"], "response.create");
+        assert!(socket.get("stream").is_none());
+    }
 }

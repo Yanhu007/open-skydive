@@ -779,6 +779,7 @@ impl SessionActor {
                 old.frame_generation == current.frame_generation
                     && old.display_id == current.display_id
                     && old.capture_ntp_ms < current.capture_ntp_ms
+                    && old.webp_bytes != current.webp_bytes
             })
             .map(|(old, _)| old.webp_bytes.clone());
         if let Some(current) = frame

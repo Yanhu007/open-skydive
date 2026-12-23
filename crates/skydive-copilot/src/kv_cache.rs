@@ -297,10 +297,11 @@ impl ConversationPrefix {
         };
         tail_content.push(json!({ "type": "input_text", "text": prompt_text }));
 
-        input.push(json!({
-            "role": "user",
-            "content": tail_content,
-        }));
+        // Move the image-bearing arrays into the payload. Passing them through
+        // json! would serialize the full base64 strings again at each level.
+        let mut observation = json!({"role": "user"});
+        observation["content"] = Value::Array(tail_content);
+        input.push(observation);
 
         let effort_str = match self.effort {
             // `gpt-6.1-terra` uses `"none"` for its lowest-TTFT reasoning effort tier.
@@ -309,23 +310,24 @@ impl ConversationPrefix {
             ReasoningEffort::Medium => "medium",
         };
 
-        let payload = json!({
+        let mut payload = json!({
             "model": self.model,
             "stream": true,
             "prompt_cache_key": "open-skydive-v1",
             "reasoning": { "effort": effort_str },
-            "input": input,
         });
+        payload["input"] = Value::Array(input);
 
         (payload, has_vision)
     }
 }
 
 fn image_part(webp_bytes: &[u8], detail: &str) -> Value {
-    let b64 = BASE64_STANDARD.encode(webp_bytes);
-    json!({
-        "type": "input_image",
-        "image_url": format!("data:image/webp;base64,{b64}"),
-        "detail": detail,
-    })
+    const PREFIX: &str = "data:image/webp;base64,";
+    let mut url = String::with_capacity(PREFIX.len() + 4 * webp_bytes.len().div_ceil(3));
+    url.push_str(PREFIX);
+    BASE64_STANDARD.encode_string(webp_bytes, &mut url);
+    let mut part = json!({"type": "input_image", "detail": detail});
+    part["image_url"] = Value::String(url);
+    part
 }

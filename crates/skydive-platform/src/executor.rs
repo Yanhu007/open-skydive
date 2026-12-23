@@ -19,7 +19,9 @@ use crate::capture::{
     build_multi_display_frame_payload, current_unix_ms,
 };
 use crate::coordinates::{CoordinateMapper, DisplayFrameFence, magnetic_snap_logical};
-use crate::observation::{CaptureScope, Observation, preview, target_changed, thumbnail};
+use crate::observation::{
+    CaptureScope, Observation, ObserveUntil, preview, sleep_budget, target_changed, thumbnail,
+};
 use crate::settlement::SettlementDetector;
 use crate::trace_log::{SessionTraceLogger, TraceRecord, sanitize_command_for_log};
 use crate::traits::{AccessibilityProvider, InputInjector, PlatformError, ScreenCaptureProvider};
@@ -549,8 +551,12 @@ impl ClientExecutor {
                         let Some(cmd) = upd.command else {
                             continue;
                         };
-                        if matches!(cmd, CommandBody::Sleep { .. }) && observation.is_none() {
-                            observation = self.observe(true);
+                        if let CommandBody::Sleep { ms } = &cmd
+                            && observation.is_none()
+                        {
+                            // A standalone wait must not incur the longer click-confirmation
+                            // timeout. Never shorten an observation already tracking an edit.
+                            observation = self.observe(ObserveUntil::IdleWait(sleep_budget(*ms)));
                         }
                         if let CommandBody::Done { summary } = cmd {
                             // An instant route or local verification can end the turn
@@ -782,7 +788,11 @@ impl ClientExecutor {
                                         }
                                         _ => None,
                                     };
-                                    observation = self.observe(activation.is_some());
+                                    observation = self.observe(if activation.is_some() {
+                                        ObserveUntil::Activation
+                                    } else {
+                                        ObserveUntil::Settled
+                                    });
                                     self.unconfirmed = observation.as_ref().and(activation);
                                     if let Some(clock) = &self.speech_end_ms
                                         && let end @ 1.. = clock.swap(0, Ordering::AcqRel)
@@ -1448,7 +1458,7 @@ impl ClientExecutor {
                 Ok(None)
             }
             CommandBody::Sleep { ms } => {
-                let wait = Duration::from_millis(u64::from((*ms).min(350)));
+                let wait = sleep_budget(*ms);
                 if let Some(job) = observation {
                     let _ = tokio::time::timeout(wait, job.changed.notified()).await;
                 } else {
@@ -1769,13 +1779,13 @@ impl ClientExecutor {
             .map_err(|err| PlatformError::Capture(format!("inspect delivery failed: {err}")))
     }
 
-    fn observe(&self, wait_for_change: bool) -> Option<Observation> {
+    fn observe(&self, until: ObserveUntil) -> Option<Observation> {
         Some(Observation::start(
             self.capture_scope(self.config.display_id)?,
             self.decision_frame.clone(),
             self.ax_wakeup.clone(),
             &self.config,
-            wait_for_change,
+            until,
         ))
     }
 
@@ -1784,7 +1794,7 @@ impl ClientExecutor {
         transport: &ClientTransport,
         job: Option<Observation>,
     ) -> Result<(u32, Option<Bytes>), PlatformError> {
-        let Some(job) = job.or_else(|| self.observe(false)) else {
+        let Some(job) = job.or_else(|| self.observe(ObserveUntil::Settled)) else {
             return Ok((0, None));
         };
         let generation = job.generation;

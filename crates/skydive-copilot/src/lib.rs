@@ -335,6 +335,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn image_turn_after_text_requires_a_vision_handshake() {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio_tungstenite::tungstenite::{
+            Message,
+            handshake::server::{Request, Response},
+        };
+        use tokio_tungstenite::{accept_async, accept_hdr_async};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = Arc::new(StaticTokenProvider::from_lease(HostAuthLease {
+            bearer_token: "test-lease".to_owned(),
+            profile_generation: 1,
+            expires_at_unix_ms: u64::MAX,
+            endpoint: Some(format!("http://{}", listener.local_addr().unwrap())),
+        }));
+        let client = CopilotResponsesClient::new(provider).unwrap();
+        let server = tokio::spawn(async move {
+            let complete = Message::Text(r#"{"type":"response.completed"}"#.into());
+            let mut text = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            text.next().await.unwrap().unwrap();
+            text.send(complete.clone()).await.unwrap();
+            let mut image = accept_hdr_async(
+                listener.accept().await.unwrap().0,
+                |req: &Request, response: Response| {
+                    assert_eq!(req.headers()[COPILOT_VISION_HEADER], "true");
+                    Ok(response)
+                },
+            )
+            .await
+            .unwrap();
+            let wire = image.next().await.unwrap().unwrap().into_text().unwrap();
+            let body: serde_json::Value = serde_json::from_str(&wire).unwrap();
+            assert_eq!(body["type"], "response.create");
+            assert!(body.get("stream").is_none());
+            assert_eq!(
+                body["input"][2]["content"][0]["image_url"],
+                "data:image/webp;base64,Y3Vycg=="
+            );
+            image.send(complete).await.unwrap();
+        });
+        let prefix = ConversationPrefix::new(DEFAULT_COPILOT_MODEL, "Inspect", ExecutionMode::Act);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for bundle in [
+                TemporalVisionBundle::default(),
+                TemporalVisionBundle {
+                    curr_screen_webp: Bytes::from_static(b"curr"),
+                    ..Default::default()
+                },
+            ] {
+                let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+                client.stream_turn(&prefix, &bundle, tx).await.unwrap();
+                assert!(matches!(
+                    rx.recv().await,
+                    Some(StreamedTurnItem::Completed { .. })
+                ));
+            }
+            server.await.unwrap();
+        })
+        .await
+        .expect("image must not be sent on a text-only socket");
+    }
+
+    #[tokio::test]
     async fn interrupted_ws_response_is_not_reused_for_the_replacement_turn() {
         use std::sync::Arc;
         use std::time::Duration;
