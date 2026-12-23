@@ -424,6 +424,7 @@ mod tests {
 
         #[derive(Debug)]
         struct GatedTurn {
+            observation: TemporalVisionBundle,
             commands: mpsc::Sender<StreamedTurnItem>,
             release: oneshot::Sender<()>,
         }
@@ -435,15 +436,33 @@ mod tests {
             fn stream_turn<'a>(
                 &'a self,
                 _: &'a ConversationPrefix,
-                _: &'a TemporalVisionBundle,
+                tail: &'a TemporalVisionBundle,
                 commands: mpsc::Sender<StreamedTurnItem>,
             ) -> TurnFuture<'a> {
                 Box::pin(async move {
                     let (release, gate) = oneshot::channel();
-                    self.0.send(GatedTurn { commands, release }).unwrap();
+                    self.0
+                        .send(GatedTurn {
+                            observation: tail.clone(),
+                            commands,
+                            release,
+                        })
+                        .unwrap();
                     gate.await.unwrap();
                     Ok(())
                 })
+            }
+        }
+
+        fn frame(capture_ntp_ms: u64, frame_generation: u64) -> ScreenFramePayload {
+            ScreenFramePayload {
+                capture_ntp_ms,
+                frame_generation,
+                display_id: 0,
+                width: 160,
+                height: 90,
+                dirty_grid_256bit: [0; 32],
+                webp_bytes: Bytes::from_static(b"image"),
             }
         }
 
@@ -499,19 +518,10 @@ mod tests {
                 )
                 .with_turn_policy(policy);
                 let task = tokio::spawn(actor.run());
-                let frame = |capture_ntp_ms| ScreenFramePayload {
-                    capture_ntp_ms,
-                    frame_generation: 1,
-                    display_id: 0,
-                    width: 160,
-                    height: 90,
-                    dirty_grid_256bit: [0; 32],
-                    webp_bytes: Bytes::from_static(b"preview"),
-                };
                 client.push_observation(
-                    frame(20),
+                    frame(20, 1),
                     vec![ContextFrame {
-                        frame: frame(10),
+                        frame: frame(10, 1),
                         speech_onset,
                     }],
                 );
@@ -535,15 +545,6 @@ mod tests {
             let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("ws://{}/v1/skylink", socket.local_addr().unwrap());
             let server = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
-            let frame = |capture_ntp_ms, frame_generation| ScreenFramePayload {
-                capture_ntp_ms,
-                frame_generation,
-                display_id: 0,
-                width: 160,
-                height: 90,
-                dirty_grid_256bit: [0; 32],
-                webp_bytes: Bytes::from_static(b"image"),
-            };
             let crop = CursorCropPayload {
                 capture_ntp_ms: 20,
                 center_x: 10,
@@ -626,6 +627,7 @@ mod tests {
             );
             timeout(Duration::from_secs(2), async {
                 let _ = client.recv_event().await;
+                client.push_screen_frame(frame(10, 1));
                 client.send_event(voice_input(false)).await.unwrap();
                 let _ = client.recv_event().await;
                 let mut first = turns.recv().await.unwrap();
@@ -669,21 +671,39 @@ mod tests {
                 assert!(timings.observation_cutoff_ms.is_some());
                 first.release.closed().await;
                 assert!(turns.try_recv().is_err());
-                client
-                    .send_event(ClientEvent::ComputerCommandResults {
-                        batch_seq: frame_id,
-                        settled_in_ms: 60,
-                        results: vec![skydive_proto::CommandExecutionResult {
-                            command_id: id,
-                            ok: true,
-                            snapped_point: None,
-                            error: None,
-                            timing: skydive_proto::CommandTiming::default(),
-                        }],
-                    })
+                // An unchanged screen is still a new observation, not a second image.
+                client.push_screen_frame(frame(20, 1));
+                let results = ClientEvent::ComputerCommandResults {
+                    batch_seq: frame_id,
+                    settled_in_ms: 60,
+                    results: vec![skydive_proto::CommandExecutionResult {
+                        command_id: id,
+                        ok: true,
+                        snapped_point: None,
+                        error: None,
+                        timing: skydive_proto::CommandTiming::default(),
+                    }],
+                };
+                client.send_event(results.clone()).await.unwrap();
+                let next = turns.recv().await.unwrap();
+                assert_eq!(next.observation.curr_screen_webp, b"image"[..]);
+                assert!(next.observation.prev_keyframe_webp.is_none());
+                assert!(next.observation.inspect_summary.unwrap().contains("Editor"));
+                client.send_event(results).await.unwrap();
+                next.commands
+                    .send(StreamedTurnItem::Command(CommandBody::Press {
+                        key: "Tab".into(),
+                    }))
                     .await
                     .unwrap();
-                let _next = turns.recv().await.unwrap();
+                let Some(ServerEvent::ComputerCommands { batch_seq, updates }) =
+                    client.recv_event().await
+                else {
+                    panic!("late results displaced the replacement turn");
+                };
+                assert_eq!(batch_seq, frame_id + 1);
+                assert_eq!(updates[0].input_video_capture_ntp_ms, 20);
+                assert!(turns.try_recv().is_err());
                 client.send_event(ClientEvent::SessionStop).await.unwrap();
                 handle.await.unwrap().unwrap();
             })
