@@ -324,6 +324,21 @@ pub struct TrackedTarget {
     pub velocity: Point,
 }
 
+/// Image-space feedback on a completed drag. The endpoint is the requested
+/// pointer destination, not proof that an object arrived there.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DragFeedback {
+    pub capture_ntp_ms: u64,
+    pub frame_generation: u64,
+    pub display_id: u16,
+    pub from: Point,
+    pub to: Point,
+    pub observed: Point,
+    /// A separate match for the patch at the original destination, if distinctive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<Point>,
+}
+
 /// Per-command execution outcome reported back to `skydive-server`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommandExecutionResult {
@@ -337,6 +352,8 @@ pub struct CommandExecutionResult {
     /// Present on the final result only while a live track is still valid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracked_target: Option<TrackedTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drag_feedback: Option<DragFeedback>,
     /// Error description if `ok == false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,

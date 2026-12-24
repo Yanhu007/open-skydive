@@ -11,7 +11,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use serde_json::{Value, json};
-use skydive_proto::{ContextFrame, ExecutionMode, ReasoningEffort, TrackedTarget};
+use skydive_proto::{ContextFrame, DragFeedback, ExecutionMode, ReasoningEffort, TrackedTarget};
 
 /// Default periodic compaction cadence (`K = 48` turns) to avoid KV-cache thrashing on 50-step tasks.
 pub const DEFAULT_COMPACTION_INTERVAL: usize = 48;
@@ -97,6 +97,9 @@ pub struct TemporalVisionBundle {
     /// The current executor elected to run bounded visual controls.
     pub visual_control: bool,
     pub tracked_target: Option<TrackedTarget>,
+    pub drag_feedback: Option<DragFeedback>,
+    /// A single non-activating watch step delegated by the primary model.
+    pub fast_watch: bool,
     /// Sensor time of the image used for grounding (zero for untimed inputs).
     pub capture_ntp_ms: u64,
     /// Sensor time of the preceding keyframe when it is included.
@@ -165,6 +168,19 @@ impl ConversationPrefix {
     /// Returns the current adaptive reasoning effort tier.
     pub const fn reasoning_effort(&self) -> ReasoningEffort {
         self.effort
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// Route only this request. Never change the stored model, effort or history.
+    #[must_use]
+    pub fn for_fast_watch(&self, model: &str) -> Self {
+        let mut request = self.clone();
+        model.clone_into(&mut request.model);
+        request.prefer_fast_action();
+        request
     }
 
     /// Apply to a per-request clone only; never reduce deliberate recovery effort.
@@ -311,7 +327,11 @@ impl ConversationPrefix {
             Some(ax) => format!("Current desktop observation (with AX/UIA inspect):\n{ax}"),
             None => "Current desktop observation. Emit next atomic DSL lines.".to_owned(),
         };
-        if tail.visual_control && !tail.curr_screen_webp.is_empty() {
+        if tail.fast_watch {
+            prompt_text.push_str(
+                "\nYou have ONE watch step only. To follow a requested moving object emit `track x,y` at the center of the object visible now, not a temporary cue. If nothing actionable has changed emit `sleep 150`. If ready for input, uncertain, finished or needing a decision, emit `inspect` to return to the primary model. No clicks, keys, drag, completion or prose.",
+            );
+        } else if tail.visual_control && !tail.curr_screen_webp.is_empty() {
             prompt_text.push_str(
                 "\nLive visual controls (normalized 0..1000):\n\
                  - When asked to follow a moving object, emit `track x,y` ALONE at its center as soon as identified. Track the object carrying a temporary cue, not the cue. Local tracking moves only the pointer, following the same patch while you think for up to 8 seconds. `sleep 150` keeps tracking. Do not restart a valid track. When activation is allowed, use an explicit coordinate on the current screen. An intermediate result is not the end of a multi-step task.\n\
@@ -326,6 +346,9 @@ impl ConversationPrefix {
             } else {
                 prompt_text.push_str("\nNo active track. Disregard earlier tracking positions.");
             }
+            if let Some(drag) = tail.drag_feedback {
+                append_drag_feedback(&mut prompt_text, drag);
+            }
         } else if tail
             .context_frames
             .iter()
@@ -335,9 +358,11 @@ impl ConversationPrefix {
                 "\nFor a tracking task, follow the same target across frames, not its original position. If the goal requests pointer tracking, move to the current target instead of waiting. An intermediate result is not the end of a multi-step task.",
             );
         }
-        prompt_text.push_str(
-            "\nEnd your response after inspect. If waiting for a change, emit one sleep and stop. For a sustained key, emit hold, sleep, release in one response. Use hotkey for chords. New pixels arrive only on the next turn.",
-        );
+        if !tail.fast_watch {
+            prompt_text.push_str(
+                "\nEnd your response after inspect. If waiting for a change, emit one sleep and stop. For a sustained key, emit hold, sleep, release in one response. Use hotkey for chords. New pixels arrive only on the next turn.",
+            );
+        }
         tail_content.push(json!({ "type": "input_text", "text": prompt_text }));
 
         // Move the image-bearing arrays into the payload. Passing them through
@@ -363,6 +388,27 @@ impl ConversationPrefix {
 
         (payload, has_vision)
     }
+}
+
+fn append_drag_feedback(prompt: &mut String, drag: DragFeedback) {
+    let target = drag.destination.unwrap_or(drag.to);
+    let _ = write!(
+        prompt,
+        "\nLast drag: pointer delta {:+.0},{:+.0}; source patch moved {:+.0},{:+.0} to {:.0},{:.0}. Remaining offset to {}: {:+.0},{:+.0}. Check the handle and moving target on the current screen. If still misaligned, adjust position before waiting. Pixel motion does not prove success.",
+        drag.to.x - drag.from.x,
+        drag.to.y - drag.from.y,
+        drag.observed.x - drag.from.x,
+        drag.observed.y - drag.from.y,
+        drag.observed.x,
+        drag.observed.y,
+        if drag.destination.is_some() {
+            "re-observed destination patch"
+        } else {
+            "requested endpoint"
+        },
+        target.x - drag.observed.x,
+        target.y - drag.observed.y,
+    );
 }
 
 fn history_label(kind: &str, captured: Option<u64>, current: u64) -> Value {

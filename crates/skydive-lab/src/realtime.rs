@@ -20,7 +20,8 @@ use skydive_platform::speech::{
 use skydive_platform::{ClientExecutor, CoordinateMapper, ExecutorConfig, ExecutorStatus};
 use skydive_proto::{ClientEvent, ExecutionMode, HostAuthLease, ServerEvent};
 use skydive_server::{
-    SessionActor, SessionConfig, SessionMetrics, TurnFuture, TurnPolicy, TurnRunner,
+    CopilotTurnRunner, SessionActor, SessionConfig, SessionMetrics, TurnFuture, TurnPolicy,
+    TurnRunner,
 };
 use skydive_transport::{TaskControls, in_memory_pair};
 use tokio::sync::{mpsc, watch};
@@ -61,9 +62,7 @@ impl Profile {
 }
 
 #[derive(Debug)]
-struct ReplayRunner {
-    client: Option<CopilotResponsesClient>,
-}
+struct ReplayRunner;
 
 impl TurnRunner for ReplayRunner {
     fn stream_turn<'a>(
@@ -73,9 +72,6 @@ impl TurnRunner for ReplayRunner {
         tx: mpsc::Sender<StreamedTurnItem>,
     ) -> TurnFuture<'a> {
         Box::pin(async move {
-            if let Some(client) = &self.client {
-                return client.stream_turn(prefix, tail, tx).await;
-            }
             // No access to future speech, the oracle, or the fixture's application state.
             let command = fixture::decide(prefix, tail)?;
             let started = Instant::now();
@@ -255,7 +251,10 @@ async fn replay(
     track: &Track,
 ) -> Sample {
     let live = client.is_some();
-    let runner = Arc::new(ReplayRunner { client });
+    let runner: Arc<dyn TurnRunner> = match client {
+        Some(client) => Arc::new(CopilotTurnRunner::new(client)),
+        None => Arc::new(ReplayRunner),
+    };
     let (mut transport, server) = in_memory_pair(32);
     let config =
         SessionConfig::sidecar("replay").with_instant_router(profile == Profile::InstantRouter);
@@ -457,6 +456,11 @@ struct Summary {
     timeouts: usize,
     retries: usize,
     motion_refreshes: usize,
+    fresh_retries: usize,
+    fast_watches: usize,
+    fast_handoffs: usize,
+    coalesced_waits: usize,
+    drag_measurements: usize,
     execution_errors: usize,
     stale_injections: usize,
     duplicate_actions: usize,
@@ -512,6 +516,11 @@ fn summarize(
         timeouts: group.iter().filter(|s| s.outcome == "timeout").count(),
         retries: group.iter().map(|s| s.calls.retries).sum(),
         motion_refreshes: group.iter().map(|s| s.calls.motion_refreshes).sum(),
+        fresh_retries: group.iter().map(|s| s.calls.fresh_retries).sum(),
+        fast_watches: group.iter().map(|s| s.calls.fast_watches).sum(),
+        fast_handoffs: group.iter().map(|s| s.calls.fast_handoffs).sum(),
+        coalesced_waits: group.iter().map(|s| s.calls.coalesced_waits).sum(),
+        drag_measurements: group.iter().map(|s| s.calls.drag_measurements).sum(),
         execution_errors: group.iter().map(|s| s.execution_errors).sum(),
         stale_injections: group.iter().map(|s| s.stale_injections).sum(),
         duplicate_actions: group.iter().map(|s| s.duplicates).sum(),

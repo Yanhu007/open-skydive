@@ -203,6 +203,48 @@ mod tests {
     }
 
     #[test]
+    fn watch_request_and_drag_measurement_do_not_change_primary_history() {
+        use skydive_proto::{DragFeedback, Point};
+        let mut primary = ConversationPrefix::new(
+            DEFAULT_COPILOT_MODEL,
+            "Position a marker",
+            ExecutionMode::Act,
+        );
+        primary.append_completed_step("Editor", "drag 100,200 200,200", 90);
+        let mut tail = TemporalVisionBundle {
+            visual_control: true,
+            capture_ntp_ms: 400,
+            curr_screen_webp: Bytes::from_static(b"current"),
+            ..Default::default()
+        };
+        let before = primary.build_responses_payload(&tail).0;
+        let watch = primary.for_fast_watch("gpt-6-sol");
+        tail.fast_watch = true;
+        let request = watch.build_responses_payload(&tail).0;
+        assert_eq!(request["model"], "gpt-6-sol");
+        assert_eq!(request["reasoning"]["effort"], "none");
+        assert!(request.to_string().contains("ONE watch step"));
+        for i in 0..primary.prefix_len() {
+            assert_eq!(before["input"][i], request["input"][i]);
+        }
+        tail.fast_watch = false;
+        tail.drag_feedback = Some(DragFeedback {
+            capture_ntp_ms: 400,
+            frame_generation: 1,
+            display_id: 0,
+            from: Point::new(100.0, 200.0),
+            to: Point::new(200.0, 200.0),
+            observed: Point::new(140.0, 200.0),
+            destination: Some(Point::new(240.0, 200.0)),
+        });
+        let request = primary.build_responses_payload(&tail).0;
+        assert!(request.to_string().contains("source patch moved +40,+0"));
+        assert!(request.to_string().contains("destination patch: +100,+0"));
+        tail.drag_feedback = None;
+        assert_eq!(primary.build_responses_payload(&tail).0, before);
+    }
+
+    #[test]
     fn sse_parser_extracts_deltas_and_cached_token_usage() {
         let mut parser = SseEventParser::new();
         let evs1 = parser.push_chunk(

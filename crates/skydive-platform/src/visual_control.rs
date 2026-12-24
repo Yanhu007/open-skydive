@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use skydive_proto::{CommandBody, CueColor, Point, TrackedTarget, VisualCue};
+use skydive_proto::{CommandBody, CueColor, DragFeedback, Point, TrackedTarget, VisualCue};
 use tokio::time::Instant;
 
 use crate::observation::{CaptureScope, thumbnail};
@@ -13,6 +13,20 @@ pub(crate) const MAX_GAP_MS: u64 = 250;
 pub(crate) const MAX_TRACK_AGE_MS: u64 = 8_000;
 pub(crate) const MAX_POINTER_AGE_MS: u64 = 120;
 const RADIUS: u32 = 12;
+
+#[derive(Default)]
+pub(crate) struct VisualFeedback {
+    pub sequence: VisualSequence,
+    pub drag: Option<DragProbe>,
+    pub miss: Option<CueMiss>,
+}
+
+impl VisualFeedback {
+    pub fn reset_batch(&mut self) {
+        self.sequence = VisualSequence::Open;
+        self.drag = None;
+    }
+}
 
 /// A tap may authorize waiting for one *new* signal, never an unconditional
 /// action. Keep the confirming pixels only until this batch ends.
@@ -162,6 +176,50 @@ impl TargetTrack {
         error / u32::try_from(self.template.len()).expect("bounded template")
     }
 
+    fn locate(
+        &self,
+        frame: &CapturedRgbaFrame,
+        (px, py): (u32, u32),
+        reach: u32,
+        penalty: impl Fn(u32, u32) -> u32,
+    ) -> Result<(u32, u32), PlatformError> {
+        let x0 = px.saturating_sub(reach).max(RADIUS);
+        let y0 = py.saturating_sub(reach).max(RADIUS);
+        let x1 = (px + reach).min(frame.width - RADIUS - 1);
+        let y1 = (py + reach).min(frame.height - RADIUS - 1);
+        let cost = |x: u32, y: u32| self.patch_error(frame, x, y) + penalty(x, y);
+        // Coarse search, then refine both candidates at thumbnail resolution.
+        let mut candidates = Vec::new();
+        for y in (y0..=y1).step_by(2) {
+            for x in (x0..=x1).step_by(2) {
+                candidates.push((cost(x, y), x, y));
+            }
+        }
+        let refine = |&(score, bx, by): &(u32, u32, u32)| {
+            let mut best = (score, bx, by);
+            for y in (by - 1).max(y0)..=(by + 1).min(y1) {
+                for x in (bx - 1).max(x0)..=(bx + 1).min(x1) {
+                    best = best.min((cost(x, y), x, y));
+                }
+            }
+            best
+        };
+        let (error, x, y) = refine(candidates.iter().min().ok_or(PlatformError::StaleTarget)?);
+        let rival = candidates
+            .iter()
+            .filter(|&&(_, cx, cy)| cx.abs_diff(x).max(cy.abs_diff(y)) >= 8)
+            .min()
+            .map(refine);
+        let residual = error - penalty(x, y);
+        if residual > 76
+            || residual * 5 >= self.contrast * 4
+            || rival.is_some_and(|(score, _, _)| score <= error + 4)
+        {
+            return Err(PlatformError::StaleTarget);
+        }
+        Ok((x, y))
+    }
+
     /// A brief occlusion can expose a look-alike moving in the other direction.
     /// Keep the last confirmed trajectory, but never move or publish a prediction.
     pub fn sample(&mut self, frame: &CapturedRgbaFrame) -> Result<bool, PlatformError> {
@@ -205,10 +263,6 @@ impl TargetTrack {
         let dy = i64::from(py) - i64::from(ly);
         let travel = (dx * dx + dy * dy).isqrt();
         let reach = (u32::try_from(dt).expect("bounded sample gap") / 3 + 7).min(48);
-        let x0 = px.saturating_sub(reach).max(RADIUS);
-        let y0 = py.saturating_sub(reach).max(RADIUS);
-        let x1 = (px + reach).min(frame.width - RADIUS - 1);
-        let y1 = (py + reach).min(frame.height - RADIUS - 1);
         // Timing jitter shifts a moving patch along its path. An equally
         // similar patch across that path is more likely a different object.
         let lateral = |x: u32, y: u32| {
@@ -219,38 +273,9 @@ impl TargetTrack {
             u32::try_from((cross.abs() + travel / 2) / travel).expect("thumbnail offset")
         };
         let distance = |x: u32, y: u32| x.abs_diff(px) + y.abs_diff(py) + 4 * lateral(x, y);
-        let cost = |x: u32, y: u32| self.patch_error(frame, x, y) + distance(x, y);
-        // Coarse search, then refine at sensor resolution. Competing matches
-        // outside the winning neighborhood are not interchangeable targets.
-        let mut candidates = Vec::new();
-        for y in (y0..=y1).step_by(2) {
-            for x in (x0..=x1).step_by(2) {
-                candidates.push((cost(x, y), x, y));
-            }
-        }
-        let refine = |&(score, bx, by): &(u32, u32, u32)| {
-            let mut best = (score, bx, by);
-            for y in (by - 1).max(y0)..=(by + 1).min(y1) {
-                for x in (bx - 1).max(x0)..=(bx + 1).min(x1) {
-                    best = best.min((cost(x, y), x, y));
-                }
-            }
-            best
-        };
-        let (error, x, y) = refine(candidates.iter().min().ok_or(PlatformError::StaleTarget)?);
-        let rival = candidates
-            .iter()
-            .filter(|&&(_, cx, cy)| cx.abs_diff(x).max(cy.abs_diff(y)) >= 8)
-            .min()
-            .map(refine);
-        let residual = error - distance(x, y);
+        let (x, y) = self.locate(frame, (px, py), reach, distance)?;
         let along = (i64::from(x) - i64::from(lx)) * dx + (i64::from(y) - i64::from(ly)) * dy;
-        if residual > 76
-            || lateral(x, y) > 8
-            || residual * 5 >= self.contrast * 4
-            || (travel > 6 && along < -2 * travel)
-            || rival.is_some_and(|(score, _, _)| score <= error + 4)
-        {
+        if lateral(x, y) > 8 || (travel > 6 && along < -2 * travel) {
             return Err(PlatformError::StaleTarget);
         }
         if self.stationary()
@@ -285,6 +310,89 @@ impl TargetTrack {
     }
 }
 
+/// A small local positioning gesture can move a handle by much less than
+/// the pointer. Measure it from the preflight and settled pixels, not the HID path.
+pub(crate) struct DragProbe {
+    source: TargetTrack,
+    destination: Option<TargetTrack>,
+    to: Point,
+}
+
+impl DragProbe {
+    pub fn new(
+        before: &CapturedRgbaFrame,
+        from: Point,
+        to: Point,
+        generation: u64,
+    ) -> Option<Self> {
+        let a = pixel(before, from);
+        let b = pixel(before, to);
+        let span = a.0.abs_diff(b.0).max(a.1.abs_diff(b.1));
+        if !(2..=64).contains(&span) {
+            return None;
+        }
+        let source = TargetTrack::new(before, from, generation).ok()?;
+        let destination = (span > 2 * RADIUS)
+            .then(|| TargetTrack::new(before, to, generation).ok())
+            .flatten();
+        Some(Self {
+            source,
+            destination,
+            to,
+        })
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    pub fn measure(self, after: &CapturedRgbaFrame, generation: u64) -> Option<DragFeedback> {
+        let initial = self.source.measured;
+        if generation != initial.frame_generation
+            || after.display_id != initial.display_id
+            || (after.width, after.height) != self.source.dimensions
+            || !(1..=2_000).contains(&after.capture_ntp_ms.saturating_sub(initial.capture_ntp_ms))
+        {
+            return None;
+        }
+        let (x, y) = pixel(after, initial.point);
+        let (u, v) = pixel(after, self.to);
+        let span = x.abs_diff(u).max(y.abs_diff(v));
+        let center = (x.midpoint(u), y.midpoint(v));
+        let (mx, my) = self
+            .source
+            .locate(after, center, span / 2 + RADIUS, |_, _| 0)
+            .ok()?;
+        let displaced = |p: Point, dx: i64, dy: i64| {
+            Point::new(
+                p.x + dx as f32 * 1000.0 / (after.width - 1) as f32,
+                p.y + dy as f32 * 1000.0 / (after.height - 1) as f32,
+            )
+        };
+        let observed = displaced(
+            initial.point,
+            i64::from(mx) - i64::from(x),
+            i64::from(my) - i64::from(y),
+        );
+        let destination = self.destination.and_then(|patch| {
+            let (dx, dy) = patch.locate(after, (u, v), 2 * RADIUS, |_, _| 0).ok()?;
+            (dx.abs_diff(mx).max(dy.abs_diff(my)) > RADIUS).then(|| {
+                displaced(
+                    self.to,
+                    i64::from(dx) - i64::from(u),
+                    i64::from(dy) - i64::from(v),
+                )
+            })
+        });
+        Some(DragFeedback {
+            display_id: after.display_id,
+            frame_generation: generation,
+            capture_ntp_ms: after.capture_ntp_ms,
+            from: initial.point,
+            to: self.to,
+            observed,
+            destination,
+        })
+    }
+}
+
 fn matches_color([r, g, b]: [u8; 3], color: CueColor) -> bool {
     let high = r.max(g).max(b);
     let low = r.min(g).min(b);
@@ -304,12 +412,70 @@ fn matches_color([r, g, b]: [u8; 3], color: CueColor) -> bool {
     hue == color
 }
 
+/// Only the small region that timed out, not the full decision image.
+pub(crate) struct CueMiss {
+    generation: u64,
+    display_id: u16,
+    size: (u32, u32),
+    at: u64,
+    cue: VisualCue,
+    pixels: Vec<(usize, [u8; 3])>,
+}
+
+impl CueMiss {
+    fn record(frame: &CapturedRgbaFrame, generation: u64, cue: VisualCue) -> Self {
+        let r = cue.region;
+        let (x0, y0) = pixel(frame, Point::new(r.x1, r.y1));
+        let (x1, y1) = pixel(frame, Point::new(r.x2, r.y2));
+        let mut pixels = Vec::new();
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let offset = (y * frame.width + x) as usize;
+                pixels.push((offset, rgb(frame, offset)));
+            }
+        }
+        Self {
+            generation,
+            display_id: frame.display_id,
+            size: (frame.width, frame.height),
+            at: frame.capture_ntp_ms,
+            cue,
+            pixels,
+        }
+    }
+
+    fn unchanged(&self, frame: &CapturedRgbaFrame, generation: u64, cue: VisualCue) -> bool {
+        let a = self.cue.region;
+        let b = cue.region;
+        let width = a.x2.min(b.x2) - a.x1.max(b.x1);
+        let height = a.y2.min(b.y2) - a.y1.max(b.y1);
+        let area = ((a.x2 - a.x1) * (a.y2 - a.y1)).max((b.x2 - b.x1) * (b.y2 - b.y1));
+        self.generation == generation
+            && self.display_id == frame.display_id
+            && self.size == (frame.width, frame.height)
+            && frame.capture_ntp_ms >= self.at
+            && frame.capture_ntp_ms - self.at <= 15_000
+            && self.cue.color == cue.color
+            && width > 0.0
+            && height > 0.0
+            && width * height >= 0.5 * area
+            && self
+                .pixels
+                .iter()
+                .filter(|&&(offset, c)| difference(rgb(frame, offset), c) > 64)
+                .count()
+                * 20
+                <= self.pixels.len()
+    }
+}
+
 /// Require the same changed pixels in two distinct post-command observations.
 /// Return the confirming thumbnail as the reference for a dependent cue.
 pub(crate) async fn wait_for_cue(
     scope: &CaptureScope,
     reference: &CapturedRgbaFrame,
     cue: VisualCue,
+    miss: &mut Option<CueMiss>,
     check: impl Fn() -> Result<(), PlatformError>,
 ) -> Result<CapturedRgbaFrame, PlatformError> {
     if !cue.valid() {
@@ -318,7 +484,8 @@ pub(crate) async fn wait_for_cue(
     if current_unix_ms().abs_diff(reference.capture_ntp_ms) > MAX_TRACK_AGE_MS {
         return Err(PlatformError::StaleTarget);
     }
-    let deadline = Instant::now() + Duration::from_millis(u64::from(cue.timeout_ms));
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(u64::from(cue.timeout_ms));
     let r = cue.region;
     let (x0, y0) = pixel(reference, Point::new(r.x1, r.y1));
     let (x1, y1) = pixel(reference, Point::new(r.x2, r.y2));
@@ -332,6 +499,19 @@ pub(crate) async fn wait_for_cue(
         }
     }
     let required = eligible.len().div_ceil(50).max(3);
+    if eligible.len() < required {
+        return Err(PlatformError::InputInjection(
+            "visual cue has too few eligible pixels for a new transition; key not pressed".into(),
+        ));
+    }
+    if miss
+        .as_ref()
+        .is_some_and(|m| !m.unchanged(reference, scope.generation, cue))
+    {
+        *miss = None;
+    }
+    let mut latest = None;
+    let mut peak = 0;
     let mut last = current_unix_ms().max(reference.capture_ntp_ms);
     let wait = async {
         loop {
@@ -347,27 +527,52 @@ pub(crate) async fn wait_for_cue(
             }
             if frame.capture_ntp_ms > last && now - frame.capture_ntp_ms <= 100 {
                 let mut confirmed = 0;
+                let mut hits = 0;
+                let adjacent = frame.capture_ntp_ms - last <= 150;
                 for (offset, prior) in &mut eligible {
                     let hit = matches_color(rgb(&frame, *offset), cue.color);
-                    confirmed += usize::from(hit && *prior);
+                    hits += usize::from(hit);
+                    confirmed += usize::from(adjacent && hit && *prior);
                     *prior = hit;
                 }
-                if confirmed >= required
-                    && frame.capture_ntp_ms - last <= 150
-                    && Instant::now() < deadline
-                {
+                if confirmed >= required && Instant::now() < deadline {
                     return Ok(frame);
                 }
+                peak = peak.max(confirmed);
+                // A possible first hit still needs its second frame, even in a
+                // large region whose overall appearance has barely changed.
+                if hits >= required
+                    || miss
+                        .as_ref()
+                        .is_some_and(|m| !m.unchanged(&frame, scope.generation, cue))
+                {
+                    *miss = None;
+                }
+                if miss.is_some()
+                    && latest.is_some()
+                    && started.elapsed() >= Duration::from_millis(350)
+                {
+                    return Err(PlatformError::InputInjection(format!(
+                        "repeated {} cue region is unchanged after timeout; key not pressed. Reposition before another wait.",
+                        cue.color.name()
+                    )));
+                }
                 last = frame.capture_ntp_ms;
+                latest = Some(frame);
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     };
-    tokio::time::timeout_at(deadline, wait).await.map_err(|_| {
-        PlatformError::InputInjection(
-            "visual cue not confirmed before timeout; key not pressed".into(),
-        )
-    })?
+    if let Ok(result) = tokio::time::timeout_at(deadline, wait).await {
+        return result;
+    }
+    *miss = latest
+        .as_ref()
+        .map(|f| CueMiss::record(f, scope.generation, cue));
+    Err(PlatformError::InputInjection(format!(
+        "visual cue not confirmed before timeout; key not pressed. Peak consecutive {} pixels: {peak} (need {required}). Check alignment before waiting again.",
+        cue.color.name()
+    )))
 }
 
 #[cfg(test)]
@@ -391,6 +596,54 @@ mod tests {
             rgba,
             capture_ntp_ms: at,
         }
+    }
+
+    #[test]
+    fn drag_feedback_measures_partial_motion_and_a_separate_moving_destination() {
+        let marker = |at, x, goal| {
+            let mut frame = scene(at, &[(x, 48)]);
+            for row in 43..=53 {
+                for col in goal - 5..=goal + 5 {
+                    let offset = (row * 161 + col) * 4;
+                    frame.rgba[offset..offset + 4].copy_from_slice(&[20, 185, 245, 255]);
+                }
+            }
+            frame
+        };
+        let seed = marker(100, 40, 88_usize);
+        let probe = || {
+            DragProbe::new(&seed, Point::new(250.0, 500.0), Point::new(550.0, 500.0), 9).unwrap()
+        };
+        let after = marker(510, 52, 96);
+        let result = probe().measure(&after, 9).unwrap();
+        assert_eq!(result.observed, Point::new(325.0, 500.0));
+        assert_eq!(result.destination, Some(Point::new(600.0, 500.0)));
+        assert!(probe().measure(&after, 10).is_none());
+        assert!(probe().measure(&marker(3000, 52, 96), 9).is_none());
+        assert!(probe().measure(&scene(510, &[]), 9).is_none());
+        assert!(probe().measure(&seed, 9).is_none());
+        assert!(
+            probe()
+                .measure(&scene(510, &[(40, 48), (80, 48)]), 9)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn missed_cues_expire_and_require_the_same_unchanged_neighborhood() {
+        let mut cue = VisualCue {
+            color: CueColor::Green,
+            region: skydive_proto::Rect::new(400.0, 400.0, 590.0, 590.0),
+            timeout_ms: 5000,
+        };
+        let miss = CueMiss::record(&scene(200, &[]), 1, cue);
+        cue.region.x1 += 20.0;
+        assert!(miss.unchanged(&scene(800, &[(30, 30)]), 1, cue));
+        assert!(!miss.unchanged(&scene(800, &[(80, 48)]), 1, cue));
+        assert!(!miss.unchanged(&scene(800, &[]), 2, cue));
+        assert!(!miss.unchanged(&scene(16_000, &[]), 1, cue));
+        cue.color = CueColor::Blue;
+        assert!(!miss.unchanged(&scene(800, &[]), 1, cue));
     }
 
     #[test]

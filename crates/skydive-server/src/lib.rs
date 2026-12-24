@@ -274,6 +274,7 @@ mod tests {
                     ok: true,
                     snapped_point: None,
                     tracked_target: None,
+                    drag_feedback: None,
                     error: None,
                     timing: CommandTiming::default(),
                 }],
@@ -299,6 +300,7 @@ mod tests {
                     ok: true,
                     snapped_point: None,
                     tracked_target: None,
+                    drag_feedback: None,
                     error: None,
                     timing: CommandTiming::default(),
                 }],
@@ -422,8 +424,11 @@ mod tests {
     mod preemption {
         use std::time::Duration;
 
-        use skydive_copilot::{ConversationPrefix, StreamedTurnItem, TemporalVisionBundle};
-        use skydive_proto::RectPx;
+        use skydive_copilot::{
+            ConversationPrefix, DEFAULT_COPILOT_MODEL, StreamedTurnItem, TemporalVisionBundle,
+        };
+        use skydive_proto::{ReasoningEffort, RectPx};
+        use skydive_transport::ClientTransport;
         use tokio::sync::{mpsc, oneshot};
         use tokio::time::timeout;
 
@@ -431,18 +436,37 @@ mod tests {
 
         #[derive(Debug)]
         struct GatedTurn {
+            model: String,
+            effort: ReasoningEffort,
             observation: TemporalVisionBundle,
             commands: mpsc::Sender<StreamedTurnItem>,
             release: oneshot::Sender<()>,
+        }
+
+        impl GatedTurn {
+            async fn emit(&self, command: CommandBody) {
+                self.commands
+                    .send(StreamedTurnItem::Command(command))
+                    .await
+                    .unwrap();
+            }
+
+            fn finish(self) {
+                self.release.send(()).unwrap();
+            }
         }
 
         #[derive(Debug)]
         struct GatedRunner(mpsc::UnboundedSender<GatedTurn>);
 
         impl TurnRunner for GatedRunner {
+            fn fast_watch_model(&self) -> Option<&str> {
+                Some("gpt-6-sol")
+            }
+
             fn stream_turn<'a>(
                 &'a self,
-                _: &'a ConversationPrefix,
+                prefix: &'a ConversationPrefix,
                 tail: &'a TemporalVisionBundle,
                 commands: mpsc::Sender<StreamedTurnItem>,
             ) -> TurnFuture<'a> {
@@ -450,6 +474,8 @@ mod tests {
                     let (release, gate) = oneshot::channel();
                     self.0
                         .send(GatedTurn {
+                            model: prefix.model().to_owned(),
+                            effort: prefix.reasoning_effort(),
                             observation: tail.clone(),
                             commands,
                             release,
@@ -496,6 +522,277 @@ mod tests {
                 visual_control: false,
                 target_os: None,
                 desktop_state: None,
+            }
+        }
+
+        async fn start_watch_test(
+            visual: bool,
+            policy: TurnPolicy,
+        ) -> (
+            ClientTransport,
+            mpsc::UnboundedReceiver<GatedTurn>,
+            tokio::task::JoinHandle<SessionMetrics>,
+        ) {
+            let (runner, turns) = mpsc::unbounded_channel();
+            let (mut client, server) = in_memory_pair(16);
+            let mut config = SessionConfig::sidecar("watch").with_instant_router(false);
+            config.model = DEFAULT_COPILOT_MODEL.into();
+            let actor = SessionActor::new(config, server, Arc::new(GatedRunner(runner)))
+                .with_turn_policy(policy);
+            let task = tokio::spawn(async move {
+                let mut metrics = SessionMetrics::default();
+                actor.run_with_metrics(&mut metrics).await.unwrap();
+                metrics
+            });
+            let _ = client.recv_event().await;
+            client.push_observation(frame(20, 1), vec![preview(10, false)]);
+            let mut input = voice_input(false);
+            if let ClientEvent::InputTextAppend { visual_control, .. } = &mut input {
+                *visual_control = visual;
+            }
+            client.send_event(input).await.unwrap();
+            let _ = client.recv_event().await;
+            (client, turns, task)
+        }
+
+        async fn finish_one(
+            client: &mut ClientTransport,
+            turn: GatedTurn,
+            expected: CommandBody,
+            at: u64,
+        ) {
+            let Some(ServerEvent::ComputerCommands { batch_seq, updates }) =
+                client.recv_event().await
+            else {
+                panic!("expected one command")
+            };
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].command, Some(expected));
+            turn.commands
+                .send(StreamedTurnItem::Completed {
+                    ttft_ms: 8,
+                    usage: skydive_copilot::ResponseUsage::default(),
+                    stage_timings: skydive_proto::StageTimings::default(),
+                })
+                .await
+                .unwrap();
+            turn.finish();
+            assert!(matches!(
+                client.recv_event().await,
+                Some(ServerEvent::TelemetryFrame { .. })
+            ));
+            client.push_observation(frame(at, 1), vec![preview(at - 10, false)]);
+            client
+                .send_event(ClientEvent::ComputerCommandResults {
+                    batch_seq,
+                    settled_in_ms: 20,
+                    results: vec![skydive_proto::CommandExecutionResult {
+                        command_id: updates[0].id.clone(),
+                        ok: true,
+                        error: None,
+                        snapped_point: None,
+                        tracked_target: None,
+                        drag_feedback: None,
+                        timing: skydive_proto::CommandTiming::default(),
+                    }],
+                })
+                .await
+                .unwrap();
+        }
+
+        async fn reply_to_refresh(client: &mut ClientTransport, at: u64) {
+            let Some(ServerEvent::ComputerInspectStarted { id, .. }) = client.recv_event().await
+            else {
+                panic!("expected a new observation, not input or a replay")
+            };
+            client.push_screen_frame(frame(at, 1));
+            client
+                .send_event(ClientEvent::ComputerInspectResult {
+                    id,
+                    frontmost_app: "Editor".into(),
+                    window_bounds: RectPx::default(),
+                    focused_element: None,
+                    interactive_nodes: vec![],
+                })
+                .await
+                .unwrap();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn only_a_visual_wait_can_delegate_one_non_activating_step() {
+            for visual in [true, false] {
+                let (mut client, mut turns, task) =
+                    start_watch_test(visual, TurnPolicy::Standard).await;
+                let first = turns.recv().await.unwrap();
+                assert_eq!(first.model, DEFAULT_COPILOT_MODEL);
+                let wait = CommandBody::Sleep { ms: 150 };
+                first.emit(wait.clone()).await;
+                if visual {
+                    first.emit(wait.clone()).await;
+                }
+                finish_one(&mut client, first, wait.clone(), 40).await;
+                let second = turns.recv().await.unwrap();
+                assert_eq!(second.observation.fast_watch, visual);
+                assert_eq!(
+                    second.model,
+                    if visual {
+                        "gpt-6-sol"
+                    } else {
+                        DEFAULT_COPILOT_MODEL
+                    }
+                );
+                second.emit(wait.clone()).await;
+                if visual {
+                    assert_eq!(second.effort, ReasoningEffort::Minimal);
+                    second.emit(CommandBody::Press { key: "Tab".into() }).await;
+                }
+                finish_one(&mut client, second, wait, 60).await;
+                let third = turns.recv().await.unwrap();
+                assert_eq!(third.model, DEFAULT_COPILOT_MODEL);
+                assert_eq!(third.effort, ReasoningEffort::Low);
+                assert_eq!(third.observation.capture_ntp_ms, 60);
+                client.send_event(ClientEvent::SessionStop).await.unwrap();
+                let metrics = task.await.unwrap();
+                assert_eq!(
+                    (
+                        metrics.requests,
+                        metrics.fast_watches,
+                        metrics.coalesced_waits
+                    ),
+                    (3, usize::from(visual), usize::from(visual))
+                );
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn watcher_timeout_inspect_and_forbidden_input_require_a_fresh_primary_decision() {
+            for action in [
+                None,
+                Some(CommandBody::Inspect),
+                Some(CommandBody::Press {
+                    key: "Space".into(),
+                }),
+                Some(CommandBody::Done {
+                    summary: "unverified".into(),
+                }),
+            ] {
+                let (mut client, mut turns, task) =
+                    start_watch_test(true, TurnPolicy::Standard).await;
+                let first = turns.recv().await.unwrap();
+                let wait = CommandBody::Sleep { ms: 150 };
+                first.emit(wait.clone()).await;
+                finish_one(&mut client, first, wait, 40).await;
+                let mut watch = turns.recv().await.unwrap();
+                assert!(watch.observation.fast_watch);
+                if let Some(action) = action {
+                    watch.emit(action).await;
+                } else {
+                    assert!(
+                        timeout(Duration::from_millis(2499), client.recv_event())
+                            .await
+                            .is_err()
+                    );
+                }
+                timeout(Duration::from_millis(10), reply_to_refresh(&mut client, 60))
+                    .await
+                    .unwrap();
+                watch.release.closed().await;
+                assert!(watch.commands.is_closed());
+                let next = turns.recv().await.unwrap();
+                assert_eq!(next.model, DEFAULT_COPILOT_MODEL);
+                assert_eq!(next.observation.capture_ntp_ms, 60);
+                assert!(next.observation.inspect_summary.is_some());
+                client.send_event(ClientEvent::SessionStop).await.unwrap();
+                let metrics = task.await.unwrap();
+                assert_eq!(
+                    (metrics.fast_watches, metrics.fast_handoffs, metrics.retries),
+                    (1, 1, 0)
+                );
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn visual_recovery_keeps_the_guard_and_rejects_an_old_frame() {
+            for at in [20, 40] {
+                let (mut client, mut turns, task) =
+                    start_watch_test(true, TurnPolicy::Standard).await;
+                let first = turns.recv().await.unwrap();
+                first.finish();
+                reply_to_refresh(&mut client, at).await;
+                if at == 20 {
+                    assert!(
+                        matches!(client.recv_event().await, Some(ServerEvent::Error { code, .. }) if code == "stale_observation")
+                    );
+                    assert!(turns.try_recv().is_err());
+                } else {
+                    let next = turns.recv().await.unwrap();
+                    assert_eq!(next.effort, ReasoningEffort::Medium);
+                    assert_eq!(next.model, DEFAULT_COPILOT_MODEL);
+                    assert_eq!(next.observation.capture_ntp_ms, at);
+                    assert!(
+                        next.observation
+                            .inspect_summary
+                            .as_ref()
+                            .unwrap()
+                            .contains("no valid DSL commands")
+                    );
+                    next.emit(CommandBody::Press { key: "Tab".into() }).await;
+                    assert!(matches!(client.recv_event().await,
+                        Some(ServerEvent::ComputerCommands { updates, .. }) if updates[0].input_video_capture_ntp_ms == at));
+                    next.finish();
+                }
+                client.send_event(ClientEvent::SessionStop).await.unwrap();
+                let metrics = task.await.unwrap();
+                assert_eq!(metrics.fresh_retries, 1);
+                assert_eq!(metrics.retries, usize::from(at != 20));
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn pending_verification_and_interrupted_watches_stay_with_the_primary() {
+            for verify in [true, false] {
+                let (mut client, mut turns, task) =
+                    start_watch_test(true, TurnPolicy::SelectiveVerification).await;
+                if verify {
+                    let edit = turns.recv().await.unwrap();
+                    let cmd = CommandBody::Press { key: "Tab".into() };
+                    edit.emit(cmd.clone()).await;
+                    finish_one(&mut client, edit, cmd, 40).await;
+                }
+                let idle = turns.recv().await.unwrap();
+                let wait = CommandBody::Sleep { ms: 150 };
+                idle.emit(wait.clone()).await;
+                finish_one(&mut client, idle, wait, 60).await;
+                let mut next = turns.recv().await.unwrap();
+                assert_eq!(next.observation.fast_watch, !verify);
+                if verify {
+                    next.emit(CommandBody::Done {
+                        summary: "done".into(),
+                    })
+                    .await;
+                    next.finish();
+                } else {
+                    client.send_event(ClientEvent::SessionPause).await.unwrap();
+                    assert!(
+                        matches!(client.recv_event().await, Some(ServerEvent::ComputerCommands { updates, .. }) if updates[0].op == CommandUpdateOp::Cancelled)
+                    );
+                    next.release.closed().await;
+                    assert!(next.commands.is_closed());
+                    client.send_event(ClientEvent::SessionResume).await.unwrap();
+                }
+                reply_to_refresh(&mut client, 80).await;
+                let primary = turns.recv().await.unwrap();
+                assert_eq!(primary.model, DEFAULT_COPILOT_MODEL);
+                assert_eq!(
+                    primary
+                        .observation
+                        .inspect_summary
+                        .unwrap()
+                        .contains("Verify the result"),
+                    verify
+                );
+                client.send_event(ClientEvent::SessionStop).await.unwrap();
+                task.await.unwrap();
             }
         }
 
@@ -797,6 +1094,7 @@ mod tests {
                             error: None,
                             snapped_point: None,
                             tracked_target: Some(measured),
+                            drag_feedback: None,
                             timing: skydive_proto::CommandTiming::default(),
                         }],
                     })
@@ -989,6 +1287,7 @@ mod tests {
                         ok: true,
                         snapped_point: None,
                         tracked_target: None,
+                        drag_feedback: None,
                         error: None,
                         timing: skydive_proto::CommandTiming::default(),
                     }],
@@ -1596,6 +1895,7 @@ mod tests {
                     ok: true,
                     snapped_point: None,
                     tracked_target: None,
+                    drag_feedback: None,
                     error: None,
                     timing: CommandTiming::default(),
                 }],

@@ -12,9 +12,10 @@ use skydive_copilot::{
 };
 use skydive_guardian::{ActionContext, GuardianEngine};
 use skydive_proto::{
-    AxDiffTracker, ClientEvent, CommandBody, CommandUpdate, CommandUpdateOp, InspectScope,
-    MouseButton, Point, ReasoningEffort, SafetyOutcome, SafetyTier, ScreenFramePayload,
-    ServerEvent, ServerMode, SessionCapabilities, TrackedTarget, format_ax_diff, format_dsl_line,
+    AxDiffTracker, ClientEvent, CommandBody, CommandUpdate, CommandUpdateOp, DragFeedback,
+    InspectScope, MouseButton, Point, ReasoningEffort, SafetyOutcome, SafetyTier,
+    ScreenFramePayload, ServerEvent, ServerMode, SessionCapabilities, TrackedTarget,
+    format_ax_diff, format_dsl_line,
 };
 use skydive_transport::{ServerTransport, TransportError};
 use tokio::sync::mpsc;
@@ -33,6 +34,7 @@ const OBSERVATION_DRAIN_GRACE: Duration = Duration::from_millis(250);
 /// Adaptive only: a changing screen can outlive a decision long before the
 /// transport's 120-second response timeout.
 const MOTION_DECISION_BUDGET: Duration = Duration::from_secs(12);
+const WATCH_BUDGET: Duration = Duration::from_millis(2_500);
 
 fn is_window_launch_hotkey(keys: &[String]) -> bool {
     let lower: Vec<String> = keys.iter().map(|k| k.to_ascii_lowercase()).collect();
@@ -205,6 +207,14 @@ pub struct SessionMetrics {
     pub requests: usize,
     pub retries: usize,
     pub motion_refreshes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fast_model: Option<String>,
+    pub fast_watches: usize,
+    /// Watches that requested a fresh primary decision without dispatching.
+    pub fast_handoffs: usize,
+    pub fresh_retries: usize,
+    pub coalesced_waits: usize,
+    pub drag_measurements: usize,
     pub images: usize,
     pub minimal: usize,
     pub deliberate: usize,
@@ -243,33 +253,61 @@ impl SessionState {
     }
 }
 
+/// Consumed at the start of one turn. Only a primary wait can arm a watch;
+/// a handoff is a normal primary decision, not a retry of a challenged answer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum NextObservation {
+    #[default]
+    Primary,
+    AfterWait,
+    Handoff,
+    Retry,
+}
+
 #[derive(Debug, Default)]
 struct VisualControl {
     enabled: bool,
     pending: Option<TrackedTarget>,
+    last_drag: Option<(Point, Point)>,
+    drag: Option<DragFeedback>,
+    next: NextObservation,
 }
 
 impl VisualControl {
-    fn take_for(&mut self, frame: Option<&ScreenFramePayload>) -> (bool, Option<TrackedTarget>) {
+    fn take_for(
+        &mut self,
+        frame: Option<&ScreenFramePayload>,
+    ) -> (bool, Option<TrackedTarget>, Option<DragFeedback>) {
         let pending = self.pending.take();
+        let drag = self.drag.take();
         let Some(frame) = frame.filter(|f| {
             self.enabled
                 && !f.webp_bytes.is_empty()
                 && f.frame_generation != 0
                 && f.capture_ntp_ms != 0
         }) else {
-            return (false, None);
+            return (false, None, None);
+        };
+        let valid = |p: Point| (0.0..=1000.0).contains(&p.x) && (0.0..=1000.0).contains(&p.y);
+        let matches_frame = |at, generation, display| {
+            at == frame.capture_ntp_ms
+                && generation == frame.frame_generation
+                && display == frame.display_id
         };
         let target = pending.filter(|t| {
-            t.capture_ntp_ms == frame.capture_ntp_ms
-                && t.frame_generation == frame.frame_generation
-                && t.display_id == frame.display_id
-                && (0.0..=1000.0).contains(&t.point.x)
-                && (0.0..=1000.0).contains(&t.point.y)
+            matches_frame(t.capture_ntp_ms, t.frame_generation, t.display_id)
+                && valid(t.point)
                 && t.velocity.x.is_finite()
                 && t.velocity.y.is_finite()
         });
-        (true, target)
+        let drag = drag.filter(|d| {
+            matches_frame(d.capture_ntp_ms, d.frame_generation, d.display_id)
+                && valid(d.from)
+                && valid(d.to)
+                && valid(d.observed)
+                && d.destination.is_none_or(valid)
+        });
+        (true, target, drag)
     }
 }
 
@@ -397,7 +435,10 @@ impl SessionActor {
 
     fn clear_pending_batch(&mut self) {
         self.guardian.cancel_pending();
-        self.visual.pending = None;
+        self.visual = VisualControl {
+            enabled: self.visual.enabled,
+            ..VisualControl::default()
+        };
         self.held_telemetry = None;
         self.pending_inspects.clear();
         self.last_turn_dsl.clear();
@@ -448,6 +489,12 @@ impl SessionActor {
                 scope: InspectScope::FrontmostWindow,
             })
             .await
+    }
+
+    async fn handoff_watch(&mut self, metrics: &mut SessionMetrics) -> Result<(), TransportError> {
+        metrics.fast_handoffs += 1;
+        self.visual.next = NextObservation::Handoff;
+        self.request_observation().await
     }
 
     #[allow(clippy::too_many_lines)]
@@ -589,9 +636,18 @@ impl SessionActor {
                             prefix.escalate_effort();
                         }
                     }
+                    let next = self.visual.next;
+                    let last_drag = self.visual.last_drag;
                     self.clear_pending_batch();
-                    if self.visual.enabled && results.iter().all(|r| r.ok) {
-                        self.visual.pending = results.last().and_then(|r| r.tracked_target);
+                    if self.visual.enabled
+                        && results.iter().all(|r| r.ok)
+                        && let Some(last) = results.last()
+                    {
+                        self.visual.pending = last.tracked_target;
+                        self.visual.drag = last
+                            .drag_feedback
+                            .filter(|d| last_drag == Some((d.from, d.to)));
+                        self.visual.next = next;
                     }
                     self.state = if self.goal_completed {
                         SessionState::Idle
@@ -635,8 +691,14 @@ impl SessionActor {
                         window_bounds,
                         &interactive_nodes,
                     );
-                    self.pending_inspect_summary =
-                        Some(format_ax_diff(&diff, self.consecutive_inspect_turns));
+                    let mut context = format_ax_diff(&diff, self.consecutive_inspect_turns);
+                    if self.visual.next == NextObservation::Retry
+                        && let Some(guard) = self.pending_inspect_summary.take()
+                    {
+                        context.push('\n');
+                        context.push_str(&guard);
+                    }
+                    self.pending_inspect_summary = Some(context);
                     if self.state == SessionState::AwaitingInspect {
                         self.state = SessionState::StartTurn;
                     }
@@ -812,7 +874,32 @@ impl SessionActor {
         let curr_webp = frame
             .as_ref()
             .map_or_else(Bytes::new, |f| f.webp_bytes.clone());
-        let (visual_control, tracked_target) = self.visual.take_for(frame);
+        let (visual_control, tracked_target, drag_feedback) = self.visual.take_for(frame);
+        let next = std::mem::take(&mut self.visual.next);
+        let fresh = visual_control
+            && self
+                .prev_keyframe
+                .as_ref()
+                .zip(frame)
+                .is_some_and(|(old, current)| {
+                    old.frame_generation == current.frame_generation
+                        && old.display_id == current.display_id
+                        && old.capture_ntp_ms < current.capture_ntp_ms
+                });
+        if next != NextObservation::Primary && !fresh {
+            self.transport
+                .send_event(ServerEvent::Error {
+                    code: "stale_observation".into(),
+                    reason: "retry_requires_new_pixels".into(),
+                    message: "No newer authorized screen for visual recovery.".into(),
+                })
+                .await?;
+            self.clear_pending_batch();
+            self.state = SessionState::Idle;
+            return Ok(());
+        }
+        let drag_feedback = drag_feedback.filter(|_| fresh);
+        metrics.drag_measurements += usize::from(drag_feedback.is_some());
         let crop_webp = self
             .transport
             .try_take_cursor_crop()
@@ -854,14 +941,37 @@ impl SessionActor {
         let mut first_action_ms: Option<u64> = None;
         let mut fallback_challenged_done: Option<CommandBody> = None;
 
-        for attempt in 0..2 {
-            let mut prefix = self.prefix.clone().expect("turn requires a submitted goal");
+        for attempt in usize::from(next == NextObservation::Retry)..2 {
+            let primary = self
+                .prefix
+                .as_ref()
+                .expect("turn requires a submitted goal");
             let routine = attempt == 0
-                && prefix.reasoning_effort() == ReasoningEffort::Low
+                && primary.reasoning_effort() == ReasoningEffort::Low
                 && self.pending_inspect_summary.is_none()
                 && crop_webp.is_none();
             let static_turn = routine && context_frames.is_empty() && tracked_target.is_none();
             let speech_anchor = context_frames.iter().any(|frame| frame.speech_onset);
+            let verification_pending = self.needs_verification
+                && matches!(
+                    self.policy,
+                    TurnPolicy::SelectiveVerification | TurnPolicy::Adaptive
+                );
+            let watch_model = self.runner.fast_watch_model().filter(|model| {
+                next == NextObservation::AfterWait
+                    && fresh
+                    && routine
+                    && !speech_anchor
+                    && !verification_pending
+                    && tracked_target.is_none()
+                    && drag_feedback.is_none()
+                    && (!context_frames.is_empty() || previous.is_some())
+                    && primary.model() == DEFAULT_COPILOT_MODEL
+                    && *model != primary.model()
+            });
+            let fast_watch = watch_model.is_some();
+            let mut prefix =
+                watch_model.map_or_else(|| primary.clone(), |model| primary.for_fast_watch(model));
             let refresh_stalled_motion = self.policy == TurnPolicy::Adaptive
                 && routine
                 && !curr_webp.is_empty()
@@ -889,6 +999,8 @@ impl SessionActor {
             let tail = TemporalVisionBundle {
                 visual_control,
                 tracked_target,
+                drag_feedback,
+                fast_watch,
                 capture_ntp_ms,
                 prev_capture_ntp_ms: prev.map(|(ts, _)| *ts),
                 context_frames: if single_frame {
@@ -903,6 +1015,10 @@ impl SessionActor {
             };
 
             metrics.requests += 1;
+            if let Some(model) = watch_model {
+                metrics.fast_model.get_or_insert_with(|| model.to_owned());
+                metrics.fast_watches += 1;
+            }
             metrics.retries += usize::from(attempt > 0);
             metrics.images += tail.context_frames.len()
                 + usize::from(!tail.curr_screen_webp.is_empty())
@@ -934,11 +1050,18 @@ impl SessionActor {
             let mut parse_errors: Vec<String> = Vec::new();
             let mut completed_telemetry: Option<ServerEvent> = None;
             let mut observation_deadline = None;
-            let decision_deadline = tokio::time::Instant::now() + MOTION_DECISION_BUDGET;
+            let decision_deadline = tokio::time::Instant::now()
+                + if fast_watch {
+                    WATCH_BUDGET
+                } else {
+                    MOTION_DECISION_BUDGET
+                };
 
             let mut upstream_err = None;
             let mut receiving = true;
             while receiving || !worker.is_empty() {
+                let awaiting_decision = first_action_ms.is_none() && completed_telemetry.is_none();
+                let draining_watch = fast_watch && completed_telemetry.is_some();
                 let item = tokio::select! {
                     biased;
                     event = self.transport.recv_event() => {
@@ -949,13 +1072,22 @@ impl SessionActor {
                         continue;
                     }
                     () = async { tokio::time::sleep_until(decision_deadline).await },
-                        if refresh_stalled_motion && first_action_ms.is_none()
-                            && completed_telemetry.is_none() && upstream_err.is_none() => {
+                        if upstream_err.is_none() && (draining_watch
+                            || awaiting_decision && (refresh_stalled_motion || fast_watch)) => {
+                        worker.abort_all();
+                        if draining_watch {
+                            break;
+                        }
                         // No command or approval to replay. The replacement has inspect
                         // context, so it cannot recursively refresh a slow provider.
-                        worker.abort_all();
+                        if fast_watch {
+                            return self.handoff_watch(metrics).await;
+                        }
                         metrics.motion_refreshes += 1;
                         tracing::warn!(batch_seq = self.batch_seq, "refreshing motion before a late first command");
+                        if visual_control {
+                            self.visual.next = NextObservation::Handoff;
+                        }
                         self.request_observation().await?;
                         return Ok(());
                     }
@@ -1019,8 +1151,22 @@ impl SessionActor {
                         // app/window-launch boundary, drop speculative trailing commands so the
                         // model observes the settled screenshot before continuing.
                         if batch_truncated {
-                            truncated_commands_dropped = true;
+                            if self.visual.next == NextObservation::AfterWait
+                                && matches!(cmd, CommandBody::Sleep { .. })
+                            {
+                                metrics.coalesced_waits += 1;
+                            } else if !fast_watch {
+                                truncated_commands_dropped = true;
+                            }
                             continue;
+                        }
+                        if fast_watch
+                            && !matches!(cmd, CommandBody::Track { .. } | CommandBody::Sleep { .. })
+                        {
+                            // `inspect` and any out-of-scope output return control.
+                            // Never pass the proposed action to Guardian or to the primary.
+                            worker.abort_all();
+                            return self.handoff_watch(metrics).await;
                         }
                         if cmd.requires_visual_control() && !visual_control {
                             parse_errors.push(
@@ -1072,14 +1218,7 @@ impl SessionActor {
                             if saw_mutating_action && !saw_local_verify {
                                 continue;
                             }
-                            if attempt == 0
-                                && self.needs_verification
-                                && !saw_local_verify
-                                && matches!(
-                                    self.policy,
-                                    TurnPolicy::SelectiveVerification | TurnPolicy::Adaptive
-                                )
-                            {
+                            if attempt == 0 && verification_pending && !saw_local_verify {
                                 challenged_terminal_reason = Some(
                                     "Verify the result of the last edit or activation against the current screen. Do not repeat the action. Return done only for a verified result; otherwise inspect or continue with the missing step.".to_owned(),
                                 );
@@ -1233,6 +1372,10 @@ impl SessionActor {
                                 }
                                 _ => false,
                             };
+                        let passive_wait = visual_control
+                            && !saw_non_inspect
+                            && !saw_inspect
+                            && matches!(cmd, CommandBody::Sleep { .. });
                         if matches!(cmd, CommandBody::Inspect) {
                             // Throttle redundant `inspect` emissions within the same streamed turn.
                             if saw_inspect {
@@ -1257,6 +1400,15 @@ impl SessionActor {
                             SafetyOutcome::Allowed => {
                                 let inspecting = matches!(cmd, CommandBody::Inspect);
                                 let visual_boundary = cmd.requires_visual_control();
+                                if fast_watch {
+                                    self.visual.next = NextObservation::Handoff;
+                                } else if passive_wait
+                                    && routine
+                                    && !speech_anchor
+                                    && challenged_terminal_reason.is_none()
+                                {
+                                    self.visual.next = NextObservation::AfterWait;
+                                }
                                 awaiting_cue_followup =
                                     matches!(cmd, CommandBody::KeyOnCue { hold_ms: None, .. });
                                 positioning |= visual_control
@@ -1271,14 +1423,24 @@ impl SessionActor {
                                     // follow-up while the client is watching for the first cue.
                                     observation_deadline =
                                         Some(tokio::time::Instant::now() + Duration::from_secs(1));
-                                } else if inspecting || motion_wait || visual_boundary {
-                                    observation_deadline.get_or_insert_with(|| {
-                                        tokio::time::Instant::now() + OBSERVATION_DRAIN_GRACE
+                                } else if inspecting
+                                    || motion_wait
+                                    || visual_boundary
+                                    || passive_wait
+                                {
+                                    let grace =
+                                        tokio::time::Instant::now() + OBSERVATION_DRAIN_GRACE;
+                                    observation_deadline.get_or_insert(if fast_watch {
+                                        grace.min(decision_deadline)
+                                    } else {
+                                        grace
                                     });
                                 } else {
                                     observation_deadline = None;
                                 }
-                                if triggers_boundary_after_emit
+                                if fast_watch
+                                    || passive_wait
+                                    || triggers_boundary_after_emit
                                     || (visual_boundary && !awaiting_cue_followup)
                                 {
                                     batch_truncated = true;
@@ -1320,6 +1482,10 @@ impl SessionActor {
                         }
                     }
                     StreamedTurnItem::ParseError(err) => {
+                        if fast_watch && !batch_truncated {
+                            worker.abort_all();
+                            return self.handoff_watch(metrics).await;
+                        }
                         tracing::warn!(error = %err, "skipping malformed DSL line from upstream stream");
                         if visual_control {
                             batch_truncated = true;
@@ -1372,6 +1538,9 @@ impl SessionActor {
                 return Ok(());
             }
 
+            if fast_watch && !saw_non_inspect {
+                return self.handoff_watch(metrics).await;
+            }
             if saw_inspect && !saw_non_inspect {
                 self.consecutive_inspect_turns = self.consecutive_inspect_turns.saturating_add(1);
             } else if saw_non_inspect {
@@ -1386,16 +1555,6 @@ impl SessionActor {
                         );
                     }
                 }
-            } else if let Some(challenge) = challenged_terminal_reason {
-                // First `fail` or premature post-navigation `done` challenged in-turn: escalate
-                // effort and re-run once immediately without wasting a client WAIT step.
-                if let Some(prefix) = &mut self.prefix {
-                    prefix.escalate_effort();
-                }
-                self.pending_inspect_summary = Some(challenge);
-                if attempt == 0 {
-                    continue;
-                }
             } else {
                 // If an earlier attempt in this turn challenged a `Done` and the retry runner
                 // returned empty (e.g. a single-turn scripted test), honor the held `Done`.
@@ -1409,21 +1568,27 @@ impl SessionActor {
                     }
                     break;
                 }
-                // Model emitted zero valid DSL commands (prose or malformed DSL). Escalate
-                // reasoning effort and retry once immediately within this turn instead of
-                // returning an empty turn that forces the client into a wasted WAIT cycle.
+                // Challenge a premature terminal or malformed response once. A moving
+                // desktop must be observed again, without replaying an earlier command.
                 if let Some(prefix) = &mut self.prefix {
                     prefix.escalate_effort();
                 }
-                let err_hint = if parse_errors.is_empty() {
-                    "empty output".to_owned()
-                } else {
-                    parse_errors.join("; ")
-                };
-                self.pending_inspect_summary = Some(format!(
-                    "Previous output contained no valid DSL commands ({err_hint}). Emit ONLY raw valid DSL lines (e.g. `click left 500,500`, `text \"...\"`, `hotkey ctrl+s`, `done \"...\"`) with zero prose or markdown."
-                ));
+                self.pending_inspect_summary = Some(challenged_terminal_reason.unwrap_or_else(|| {
+                    let err_hint = if parse_errors.is_empty() {
+                        "empty output".to_owned()
+                    } else {
+                        parse_errors.join("; ")
+                    };
+                    format!(
+                        "Previous output contained no valid DSL commands ({err_hint}). Emit ONLY raw valid DSL lines (e.g. `click left 500,500`, `text \"...\"`, `hotkey ctrl+s`, `done \"...\"`) with zero prose or markdown."
+                    )
+                }));
                 if attempt == 0 {
+                    if visual_control && !speech_anchor {
+                        metrics.fresh_retries += 1;
+                        self.visual.next = NextObservation::Retry;
+                        return self.request_observation().await;
+                    }
                     continue;
                 }
             }
@@ -1446,6 +1611,12 @@ impl SessionActor {
     ) -> Result<(), TransportError> {
         self.command_seq += 1;
         let cmd_id = format!("cmd-{}", self.command_seq);
+        if self.visual.enabled && cmd.mutates_desktop() {
+            self.visual.last_drag = match &cmd {
+                CommandBody::Drag { from, to } => Some((*from, *to)),
+                _ => None,
+            };
+        }
         if matches!(cmd, CommandBody::Inspect | CommandBody::OpenUri { .. }) {
             self.pending_inspects.insert(cmd_id.clone());
         }

@@ -18,7 +18,7 @@ pub use dsl::{
 };
 pub use events::{
     ApprovalScope, ClientEvent, CommandExecutionResult, CommandTiming, CommandUpdate,
-    CommandUpdateOp, InspectScope, InteractiveNode, MAX_MEMORY_ATTACHMENT_BYTES,
+    CommandUpdateOp, DragFeedback, InspectScope, InteractiveNode, MAX_MEMORY_ATTACHMENT_BYTES,
     MemoryHistoryEntry, NackReason, RectPx, SafetyOutcome, SafetyTier, ServerEvent,
     SessionCapabilities, StageTimings, TrackedTarget,
 };

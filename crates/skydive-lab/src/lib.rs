@@ -1226,6 +1226,71 @@ mod tests {
                 })
             }
         }
+
+        #[tokio::test]
+        async fn drag_feedback_reaches_only_the_next_visual_observation() {
+            for enabled in [true, false] {
+                let (samples, _reads) = tokio::sync::mpsc::unbounded_channel();
+                let scene = Arc::new(MovingPatch {
+                    x: AtomicUsize::new(40),
+                    samples,
+                });
+                let mut executor = ClientExecutor::new(
+                    ExecutorConfig {
+                        visual_control: enabled,
+                        max_settle_wait_ms: 150,
+                        ..Default::default()
+                    },
+                    mapper(),
+                    Arc::new(RecordingInjector::default()),
+                    None,
+                    Some(scene.clone()),
+                )
+                .with_isolated_desktop()
+                .with_event_observer(Arc::new(move |event| {
+                    if matches!(
+                        event,
+                        skydive_platform::ExecutorEvent::Applied(CommandBody::Drag { .. })
+                    ) {
+                        scene.x.store(52, Ordering::Release);
+                    }
+                }));
+                let (mut client, server) = in_memory_pair(16);
+                let runner = ScriptedTurnRunner::new(vec![
+                    vec![CommandBody::Drag {
+                        from: Point::new(250.0, 500.0),
+                        to: Point::new(550.0, 500.0),
+                    }],
+                    vec![CommandBody::Sleep { ms: 50 }],
+                    vec![CommandBody::Done {
+                        summary: "Observed".into(),
+                    }],
+                ]);
+                let actor = SessionActor::new(
+                    SessionConfig::sidecar("drag").with_instant_router(false),
+                    server,
+                    Arc::new(runner),
+                );
+                let worker = tokio::spawn(async move {
+                    let mut metrics = skydive_server::SessionMetrics::default();
+                    actor.run_with_metrics(&mut metrics).await.unwrap();
+                    metrics
+                });
+                let outcome = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    executor.run_goal(&mut client, "Position the handle", ExecutionMode::Act, 5),
+                )
+                .await
+                .unwrap();
+                drop(client);
+                let metrics = worker.await.unwrap();
+                assert_eq!(outcome.status, ExecutorStatus::Completed);
+                assert_eq!(metrics.requests, 3);
+                assert_eq!(metrics.drag_measurements, usize::from(enabled));
+                assert_eq!(metrics.fast_watches, 0);
+            }
+        }
+
         async fn acquire_moving_patch(
             scene: &MovingPatch,
             reads: &mut tokio::sync::mpsc::UnboundedReceiver<usize>,
@@ -1542,6 +1607,68 @@ mod tests {
                     );
                 }
             }
+        }
+
+        #[tokio::test]
+        async fn unchanged_cue_retry_returns_early_without_pressing() {
+            let injector = Arc::new(RecordingInjector::default());
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig {
+                    visual_control: true,
+                    max_settle_wait_ms: 140,
+                    ..Default::default()
+                },
+                mapper(),
+                injector.clone(),
+                None,
+                Some(Arc::new(StaticCapture)),
+            )
+            .with_isolated_desktop();
+            let runner = ScriptedTurnRunner::new(vec![
+                vec![
+                    skydive_proto::parse_dsl_line("press Space when green 420,420 580,580 200")
+                        .unwrap()
+                        .unwrap(),
+                ],
+                vec![
+                    skydive_proto::parse_dsl_line("press Space when green 430,420 590,580 5000")
+                        .unwrap()
+                        .unwrap(),
+                ],
+                vec![CommandBody::Done {
+                    summary: "Observed".into(),
+                }],
+            ]);
+            let (mut client, server) = in_memory_pair(16);
+            let actor = tokio::spawn(
+                SessionActor::new(
+                    SessionConfig::sidecar("retry-cue"),
+                    server,
+                    Arc::new(runner),
+                )
+                .run(),
+            );
+            let result = tokio::time::timeout(
+                Duration::from_secs(3),
+                executor.run_goal(&mut client, "Wait for the indicator", ExecutionMode::Act, 5),
+            )
+            .await
+            .unwrap();
+            drop(client);
+            actor.await.unwrap().unwrap();
+            assert!(injector.events.lock().unwrap().is_empty());
+            assert!(
+                result
+                    .trace
+                    .iter()
+                    .any(|t| t.contains("Peak consecutive green pixels: 0"))
+            );
+            assert!(
+                result
+                    .trace
+                    .iter()
+                    .any(|t| t.contains("cue region is unchanged"))
+            );
         }
 
         #[tokio::test]

@@ -17,6 +17,11 @@ pub type TurnFuture<'a> = Pin<Box<dyn Future<Output = Result<(), CopilotClientEr
 
 /// Executes one streaming `/responses` turn and pushes parsed commands into `tx`.
 pub trait TurnRunner: Send + Sync + fmt::Debug {
+    /// Only runners that honor the per-request Copilot model may opt in.
+    fn fast_watch_model(&self) -> Option<&str> {
+        None
+    }
+
     /// Streams commands for the current `prefix` and `tail` observation bundle.
     fn stream_turn<'a>(
         &'a self,
@@ -30,16 +35,45 @@ pub trait TurnRunner: Send + Sync + fmt::Debug {
 #[derive(Debug, Clone)]
 pub struct CopilotTurnRunner {
     client: CopilotResponsesClient,
+    fast_watch: Option<&'static str>,
 }
 
 impl CopilotTurnRunner {
     /// Wraps a [`CopilotResponsesClient`].
-    pub const fn new(client: CopilotResponsesClient) -> Self {
-        Self { client }
+    pub fn new(client: CopilotResponsesClient) -> Self {
+        let fast_watch = std::env::var_os("SKYDIVE_FAST_MODEL").and_then(|value| {
+            let model = value.to_str().and_then(watch_model);
+            if model.is_none() {
+                tracing::warn!("unsupported SKYDIVE_FAST_MODEL; watch delegation disabled");
+            }
+            model
+        });
+        Self { client, fast_watch }
+    }
+}
+
+fn watch_model(value: &str) -> Option<&'static str> {
+    match value.trim() {
+        "gpt-6-sol" => Some("gpt-6-sol"),
+        "gpt-5.4-nano" => Some("gpt-5.4-nano"),
+        _ => None,
+    }
+}
+
+#[test]
+fn watch_routing_rejects_other_providers_and_unknown_models() {
+    assert_eq!(watch_model(" gpt-6-sol "), Some("gpt-6-sol"));
+    assert_eq!(watch_model("gpt-5.4-nano"), Some("gpt-5.4-nano"));
+    for unsupported in ["", "gpt-6.1-terra", "other:gpt-6-sol", "gpt-6-sol-preview"] {
+        assert!(watch_model(unsupported).is_none());
     }
 }
 
 impl TurnRunner for CopilotTurnRunner {
+    fn fast_watch_model(&self) -> Option<&str> {
+        self.fast_watch
+    }
+
     fn stream_turn<'a>(
         &'a self,
         prefix: &'a ConversationPrefix,

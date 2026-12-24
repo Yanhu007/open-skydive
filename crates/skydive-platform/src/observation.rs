@@ -264,6 +264,16 @@ impl MotionWindow {
         self.after = frame.capture_ntp_ms;
         let small = thumbnail(&frame);
         if self.continuous {
+            if self.target.is_none() {
+                let diff = self.detector.push_rgba_frame(
+                    small.width as usize,
+                    small.height as usize,
+                    &small.rgba,
+                );
+                if diff.dirty_tiles <= 1 && diff.settled {
+                    self.next = started + TRACK_POLL * 2;
+                }
+            }
             let mut update = None;
             if let Some(target) = &mut self.target
                 && target.sample(&small)?
