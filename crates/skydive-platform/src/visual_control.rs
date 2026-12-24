@@ -1,16 +1,19 @@
 //! Local, short-lived evidence from already authorized display thumbnails.
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use skydive_proto::{CommandBody, CueColor, DragFeedback, Point, TrackedTarget, VisualCue};
+use skydive_proto::{
+    CommandBody, CueColor, DragFeedback, MAX_TRACK_AGE_MS, Point, TrackedTarget, VisualCue,
+};
 use tokio::time::Instant;
 
 use crate::observation::{CaptureScope, thumbnail};
+use crate::settlement::{FrameDiffReport, TILE_GRID_DIM};
 use crate::{CapturedRgbaFrame, PlatformError, current_unix_ms};
 
 pub(crate) const TRACK_POLL: Duration = Duration::from_millis(50);
 pub(crate) const MAX_GAP_MS: u64 = 250;
-pub(crate) const MAX_TRACK_AGE_MS: u64 = 8_000;
 pub(crate) const MAX_POINTER_AGE_MS: u64 = 120;
 const RADIUS: u32 = 12;
 const DRAG_RADIUS: u32 = 7;
@@ -78,8 +81,9 @@ fn difference(a: [u8; 3], b: [u8; 3]) -> u32 {
 
 /// Track one immutable template. Velocity guides the search, never an input
 /// location: every reported position must match pixels in the new frame.
+#[derive(Clone)]
 pub(crate) struct TargetTrack {
-    template: Vec<(usize, [u8; 3])>,
+    template: Arc<[(usize, [u8; 3])]>,
     radius: u32,
     contrast: u32,
     dimensions: (u32, u32),
@@ -89,6 +93,174 @@ pub(crate) struct TargetTrack {
     anchor: Point,
     moved: bool,
     pub measured: TrackedTarget,
+}
+
+/// Anonymous paths bridge the part of a decision interval that falls out of
+/// the thumbnail ring. They never emit input or become model observations.
+#[derive(Clone)]
+pub(crate) struct PendingTracks {
+    origin: u64,
+    touched: [u8; 32],
+    paths: Vec<TargetTrack>,
+}
+
+impl PendingTracks {
+    const LIMIT: usize = 6;
+
+    pub fn new(origin: u64) -> Self {
+        Self {
+            origin,
+            touched: [0; 32],
+            paths: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    fn touched_patch(&self, frame: &CapturedRgbaFrame, x: u32, y: u32) -> bool {
+        let cols = (x - RADIUS) as usize * TILE_GRID_DIM / frame.width as usize
+            ..=(x + RADIUS) as usize * TILE_GRID_DIM / frame.width as usize;
+        let rows = (y - RADIUS) as usize * TILE_GRID_DIM / frame.height as usize
+            ..=(y + RADIUS) as usize * TILE_GRID_DIM / frame.height as usize;
+        for row in rows {
+            for col in cols.clone() {
+                let tile = row * TILE_GRID_DIM + col;
+                if self.touched[tile / 8] & (1 << (tile % 8)) != 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    pub fn seed(
+        &mut self,
+        before: &CapturedRgbaFrame,
+        after: &CapturedRgbaFrame,
+        diff: &FrameDiffReport,
+        generation: u64,
+    ) {
+        // Seed only a patch that has been stationary since the decision.
+        // Never replace a lost path with an object that entered the same tile.
+        let side = u32::try_from(TILE_GRID_DIM).expect("tile grid fits u32");
+        let mut seeds = Vec::new();
+        if self.paths.len() < Self::LIMIT {
+            for (byte, &mask) in diff.dirty_grid_256bit.iter().enumerate() {
+                let mut new = mask & !self.touched[byte];
+                while new != 0 {
+                    let tile = u32::try_from(byte * 8).expect("tile index") + new.trailing_zeros();
+                    new &= new - 1;
+                    let x = (2 * (tile % side) + 1) * before.width / (2 * side);
+                    let y = (2 * (tile / side) + 1) * before.height / (2 * side);
+                    if x < RADIUS
+                        || y < RADIUS
+                        || x + RADIUS >= before.width
+                        || y + RADIUS >= before.height
+                        || self.touched_patch(before, x, y)
+                    {
+                        continue;
+                    }
+                    let point = Point::new(
+                        x as f32 * 1000.0 / (before.width - 1) as f32,
+                        y as f32 * 1000.0 / (before.height - 1) as f32,
+                    );
+                    let Ok(mut path) =
+                        TargetTrack::from_patch(before, point, generation, RADIUS, 3)
+                    else {
+                        continue;
+                    };
+                    // Delayed seeding must not reset the lifetime or erase a
+                    // stationary interval that requires departure confirmation.
+                    path.started = self.origin;
+                    path.last_motion = self.origin;
+                    let score = path.patch_error(after, x, y).min(path.contrast);
+                    if score >= 8 {
+                        seeds.push((score, x, y, path));
+                    }
+                }
+            }
+        }
+        for (seen, dirty) in self.touched.iter_mut().zip(diff.dirty_grid_256bit) {
+            *seen |= dirty;
+        }
+        seeds.sort_unstable_by_key(|s| std::cmp::Reverse(s.0));
+        for (_, x, y, path) in seeds {
+            if self.paths.len() == Self::LIMIT {
+                break;
+            }
+            if self.paths.iter().all(|p| {
+                let (u, v) = pixel(before, p.anchor);
+                x.abs_diff(u).max(y.abs_diff(v)) >= RADIUS
+            }) {
+                self.paths.push(path);
+            }
+        }
+    }
+
+    pub fn advance(&mut self, sample: &CapturedRgbaFrame) {
+        self.paths.retain_mut(|path| path.sample(sample).is_ok());
+    }
+
+    /// A path proposes only a displacement. Verify the *requested* template
+    /// at that offset, then let the caller verify it again on a fresh pull.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn bind(
+        &self,
+        track: &mut TargetTrack,
+        reference: &CapturedRgbaFrame,
+        last: &CapturedRgbaFrame,
+    ) -> Result<(), PlatformError> {
+        if self.origin != reference.capture_ntp_ms
+            || self.origin != track.started
+            || (last.width, last.height) != track.dimensions
+            || last.display_id != reference.display_id
+            || !(1..=MAX_TRACK_AGE_MS).contains(&last.capture_ntp_ms.saturating_sub(track.started))
+        {
+            return Err(PlatformError::StaleTarget);
+        }
+        let (anchor_x, anchor_y) = pixel(reference, track.anchor);
+        let mut selected = None;
+        for path in &self.paths {
+            if path.measured.capture_ntp_ms != last.capture_ntp_ms
+                || path.measured.frame_generation != track.measured.frame_generation
+                || path.measured.display_id != reference.display_id
+                || path.dimensions != track.dimensions
+                || path.last_motion == path.started
+            {
+                continue;
+            }
+            let (start_x, start_y) = pixel(reference, path.anchor);
+            if start_x.abs_diff(anchor_x).max(start_y.abs_diff(anchor_y)) > RADIUS
+                || path.patch_error(reference, start_x, start_y) != 0
+            {
+                continue;
+            }
+            let (end_x, end_y) = pixel(last, path.measured.point);
+            let px = end_x + anchor_x - start_x;
+            let py = end_y + anchor_y - start_y;
+            let (mx, my) = track.locate(last, (px, py), RADIUS, |_, _| 0)?;
+            if mx.abs_diff(px).max(my.abs_diff(py)) > 2
+                || selected.is_some_and(|(pos, _)| pos != (mx, my))
+            {
+                return Err(PlatformError::StaleTarget);
+            }
+            selected = Some(((mx, my), path));
+        }
+        let ((mx, my), path) = selected.ok_or(PlatformError::StaleTarget)?;
+        track.measured = TrackedTarget {
+            point: Point::new(
+                mx as f32 * 1000.0 / (last.width - 1) as f32,
+                my as f32 * 1000.0 / (last.height - 1) as f32,
+            ),
+            ..path.measured
+        };
+        track.last_motion = path.last_motion;
+        track.moved = true;
+        Ok(())
+    }
 }
 
 impl TargetTrack {
@@ -137,7 +309,7 @@ impl TargetTrack {
             return Err(PlatformError::StaleTarget);
         }
         Ok(Self {
-            template,
+            template: template.into(),
             radius,
             contrast,
             dimensions: (frame.width, frame.height),
@@ -784,5 +956,48 @@ mod tests {
         assert!(target.moved_since_decision());
         target.begin_turn();
         assert!(!target.moved_since_decision());
+    }
+
+    #[test]
+    fn prepared_paths_need_the_original_patch_and_a_recent_unambiguous_match() {
+        let start = scene(100, &[(40, 48)]);
+        let point = Point::new(250.0, 500.0);
+        let mut pending = PendingTracks::new(start.capture_ntp_ms);
+        let mut detector = crate::SettlementDetector::default();
+        detector.push_rgba_frame(161, 97, &start.rgba);
+        let mut prev = start.clone();
+        for (at, x) in [(150, 50), (200, 60), (250, 70), (300, 80)] {
+            let current = scene(at, &[(x, 48)]);
+            let diff = detector.push_rgba_frame(161, 97, &current.rgba);
+            pending.seed(&prev, &current, &diff, 1);
+            pending.advance(&current);
+            prev = current;
+        }
+        let build = || TargetTrack::new(&start, point, 1).unwrap();
+        let mut bound = build();
+        pending.bind(&mut bound, &start, &prev).unwrap();
+        assert_eq!(bound.measured.point, Point::new(500.0, 500.0));
+        assert!(
+            pending
+                .bind(&mut build(), &scene(100, &[(46, 48)]), &prev)
+                .is_err()
+        );
+        assert!(
+            pending
+                .bind(&mut build(), &start, &scene(300, &[(64, 48), (96, 48)]))
+                .is_err()
+        );
+        assert!(
+            pending
+                .bind(
+                    &mut TargetTrack::new(&start, point, 2).unwrap(),
+                    &start,
+                    &prev
+                )
+                .is_err()
+        );
+        let gap = scene(601, &[(80, 48)]);
+        pending.advance(&gap);
+        assert!(pending.bind(&mut build(), &start, &gap).is_err());
     }
 }

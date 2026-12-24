@@ -909,7 +909,7 @@ impl ClientExecutor {
                                     &mut overlay_commands,
                                     observation.as_ref(),
                                     &mut held,
-                                    motion.as_mut(),
+                                    motion.as_deref_mut(),
                                     feedback.as_deref_mut(),
                                 ) => result,
                             }
@@ -1997,14 +1997,17 @@ impl ClientExecutor {
             })
     }
 
-    fn motion_window(&self, continuous: bool, changed: bool) -> Option<MotionWindow> {
+    fn motion_window(&self, continuous: bool, changed: bool) -> Option<Box<MotionWindow>> {
         if !(continuous || changed && self.config.sample_during_inference) {
             return None;
         }
-        let scope = self.capture_scope(self.config.display_id)?;
+        let mut scope = self.capture_scope(self.config.display_id)?;
+        if continuous && !self.isolated {
+            scope.motion_app = Some(self.decision_app.clone()?);
+        }
         let frame = self.decision_frame.as_ref()?;
         (scope.generation == self.decision_generation)
-            .then(|| MotionWindow::new(scope, frame, continuous))
+            .then(|| Box::new(MotionWindow::new(scope, frame, continuous)))
     }
 
     fn check_visual_scope(&self, generation: u64) -> Result<(), PlatformError> {
@@ -2054,6 +2057,7 @@ impl ClientExecutor {
             display_id,
             display: self.mapper.display(display_id).copied(),
             generation: self.frame_fence.current_generation(),
+            motion_app: None,
             policy: crate::secure_mask::PrivacyMaskPolicy {
                 secure_field_mask: self.config.secure_field_mask,
                 fail_closed_on_a11y_error: self.config.secure_field_mask
@@ -2274,7 +2278,7 @@ impl ClientExecutor {
         &mut self,
         transport: &ClientTransport,
         job: Option<Observation>,
-        window: Option<MotionWindow>,
+        window: Option<Box<MotionWindow>>,
     ) -> Result<(u32, Option<Bytes>, bool), PlatformError> {
         let Some(job) = job.or_else(|| self.observe(ObserveUntil::Settled)) else {
             return Ok((0, None, false));

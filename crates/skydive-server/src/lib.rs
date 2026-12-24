@@ -536,6 +536,8 @@ mod tests {
             let (runner, turns) = mpsc::unbounded_channel();
             let (mut client, server) = in_memory_pair(16);
             let mut config = SessionConfig::sidecar("watch").with_instant_router(false);
+            // These synthetic peer timestamps start at 20, not the host's Unix time.
+            config.server_mode = skydive_proto::ServerMode::Remote;
             config.model = DEFAULT_COPILOT_MODEL.into();
             let actor = SessionActor::new(config, server, Arc::new(GatedRunner(runner)))
                 .with_turn_policy(policy);
@@ -561,6 +563,23 @@ mod tests {
             expected: CommandBody,
             at: u64,
         ) {
+            finish_with_observation(
+                client,
+                turn,
+                expected,
+                frame(at, 1),
+                vec![preview(at - 10, false)],
+            )
+            .await;
+        }
+
+        async fn finish_with_observation(
+            client: &mut ClientTransport,
+            turn: GatedTurn,
+            expected: CommandBody,
+            current: ScreenFramePayload,
+            context: Vec<skydive_proto::ContextFrame>,
+        ) {
             let Some(ServerEvent::ComputerCommands { batch_seq, updates }) =
                 client.recv_event().await
             else {
@@ -581,7 +600,7 @@ mod tests {
                 client.recv_event().await,
                 Some(ServerEvent::TelemetryFrame { .. })
             ));
-            client.push_observation(frame(at, 1), vec![preview(at - 10, false)]);
+            client.push_observation(current, context);
             client
                 .send_event(ClientEvent::ComputerCommandResults {
                     batch_seq,
@@ -616,6 +635,99 @@ mod tests {
                 })
                 .await
                 .unwrap();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn visual_wait_trims_only_a_superseded_keyframe() {
+            for (age, speech, repeated, trim) in [
+                (4_000, false, false, true),
+                (3_000, false, false, false),
+                (4_000, true, false, false),
+                (4_000, false, true, false),
+            ] {
+                let (mut client, mut turns, task) =
+                    start_watch_test(true, TurnPolicy::Standard).await;
+                let first = turns.recv().await.unwrap();
+                let wait = CommandBody::Sleep { ms: 150 };
+                first.emit(wait.clone()).await;
+                let mut current = frame(20 + age, 1);
+                current.webp_bytes = Bytes::from_static(b"current");
+                let mut earlier = preview(age - 2_000, speech);
+                earlier.frame.webp_bytes = Bytes::from_static(b"first");
+                let mut later = preview(age - 1_000, false);
+                later.frame.webp_bytes = if repeated {
+                    earlier.frame.webp_bytes.clone()
+                } else {
+                    Bytes::from_static(b"second")
+                };
+                finish_with_observation(&mut client, first, wait, current, vec![earlier, later])
+                    .await;
+                let next = turns.recv().await.unwrap();
+                assert_eq!(next.observation.curr_screen_webp, b"current"[..]);
+                assert_eq!(next.observation.context_frames.len(), 2);
+                assert_eq!(next.observation.prev_keyframe_webp.is_none(), trim);
+                assert_eq!(next.observation.prev_capture_ntp_ms.is_none(), trim);
+                client.send_event(ClientEvent::SessionStop).await.unwrap();
+                let metrics = task.await.unwrap();
+                assert_eq!(metrics.omitted_keyframes, usize::from(trim));
+                assert_eq!(metrics.images, if trim { 5 } else { 6 });
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn visual_motion_expires_once_without_reusing_a_remote_clock() {
+            let (mut client, mut turns, task) = start_watch_test(true, TurnPolicy::Standard).await;
+            let mut first = turns.recv().await.unwrap();
+            assert!(
+                timeout(Duration::from_millis(7_999), client.recv_event())
+                    .await
+                    .is_err()
+            );
+            timeout(Duration::from_millis(10), reply_to_refresh(&mut client, 40))
+                .await
+                .unwrap();
+            first.release.closed().await;
+            assert!(first.commands.is_closed());
+            let replacement = turns.recv().await.unwrap();
+            assert_eq!(replacement.observation.capture_ntp_ms, 40);
+            assert!(replacement.observation.inspect_summary.is_some());
+            assert!(
+                timeout(Duration::from_secs(30), client.recv_event())
+                    .await
+                    .is_err()
+            );
+            client.send_event(ClientEvent::SessionStop).await.unwrap();
+            let metrics = task.await.unwrap();
+            assert_eq!((metrics.requests, metrics.motion_refreshes), (2, 1));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn expired_sidecar_motion_is_refreshed_before_calling_the_model() {
+            let (runner, mut turns) = mpsc::unbounded_channel();
+            let (mut client, server) = in_memory_pair(16);
+            let actor = SessionActor::new(
+                SessionConfig::sidecar("expired").with_instant_router(false),
+                server,
+                Arc::new(GatedRunner(runner)),
+            )
+            .with_turn_policy(TurnPolicy::Standard);
+            let task = tokio::spawn(actor.run());
+            let _ = client.recv_event().await;
+            let mut input = voice_input(false);
+            if let ClientEvent::InputTextAppend { visual_control, .. } = &mut input {
+                *visual_control = true;
+            }
+            client.push_observation(frame(20, 1), vec![preview(10, false)]);
+            client.send_event(input).await.unwrap();
+            let _ = client.recv_event().await;
+            timeout(Duration::from_millis(10), reply_to_refresh(&mut client, 40))
+                .await
+                .unwrap();
+            let first = turns.recv().await.unwrap();
+            assert_eq!(first.observation.capture_ntp_ms, 40);
+            assert!(first.observation.inspect_summary.is_some());
+            client.send_event(ClientEvent::SessionStop).await.unwrap();
+            task.await.unwrap().unwrap();
         }
 
         #[tokio::test(start_paused = true)]

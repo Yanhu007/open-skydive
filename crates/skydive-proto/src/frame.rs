@@ -221,6 +221,11 @@ pub struct ScreenFramePayload {
 /// One onset anchor and up to two intermediate motion samples per observation.
 pub const MAX_CONTEXT_FRAMES: usize = 3;
 
+/// Local thumbnail retention and the useful age of motion previews.
+pub const MOTION_HORIZON_MS: u64 = 3_000;
+/// Maximum age of a visual tracking or cue reference, including inference.
+pub const MAX_TRACK_AGE_MS: u64 = 8_000;
+
 #[derive(Debug, Clone)]
 pub struct ContextFrame {
     pub frame: ScreenFramePayload,

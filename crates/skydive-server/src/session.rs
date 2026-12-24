@@ -13,9 +13,9 @@ use skydive_copilot::{
 use skydive_guardian::{ActionContext, GuardianEngine};
 use skydive_proto::{
     AxDiffTracker, ClientEvent, CommandBody, CommandUpdate, CommandUpdateOp, DragFeedback,
-    InspectScope, MouseButton, Point, ReasoningEffort, SafetyOutcome, SafetyTier,
-    ScreenFramePayload, ServerEvent, ServerMode, SessionCapabilities, TrackedTarget,
-    format_ax_diff, format_dsl_line,
+    InspectScope, MAX_TRACK_AGE_MS, MOTION_HORIZON_MS, MouseButton, Point, ReasoningEffort,
+    SafetyOutcome, SafetyTier, ScreenFramePayload, ServerEvent, ServerMode, SessionCapabilities,
+    TrackedTarget, format_ax_diff, format_dsl_line,
 };
 use skydive_transport::{ServerTransport, TransportError};
 use tokio::sync::mpsc;
@@ -31,8 +31,7 @@ const MAX_SCROLL_NOTCHES: i32 = 20;
 /// Drain a normal response trailer for socket reuse, but never wait for a long
 /// continuation based on a snapshot the model has just asked to replace.
 const OBSERVATION_DRAIN_GRACE: Duration = Duration::from_millis(250);
-/// Adaptive only: a changing screen can outlive a decision long before the
-/// transport's 120-second response timeout.
+/// Adaptive fallback when the executor has no shorter visual evidence limit.
 const MOTION_DECISION_BUDGET: Duration = Duration::from_secs(12);
 const WATCH_BUDGET: Duration = Duration::from_millis(2_500);
 const WATCH_TIMEOUTS_PER_GOAL: u8 = 2;
@@ -217,6 +216,7 @@ pub struct SessionMetrics {
     pub fast_skipped: usize,
     pub fresh_retries: usize,
     pub coalesced_waits: usize,
+    pub omitted_keyframes: usize,
     pub drag_measurements: usize,
     pub images: usize,
     pub minimal: usize,
@@ -499,6 +499,18 @@ impl SessionActor {
     async fn handoff_watch(&mut self, metrics: &mut SessionMetrics) -> Result<(), TransportError> {
         metrics.fast_handoffs += 1;
         self.visual.next = NextObservation::Handoff;
+        self.request_observation().await
+    }
+
+    async fn refresh_motion(&mut self, metrics: &mut SessionMetrics) -> Result<(), TransportError> {
+        metrics.motion_refreshes += 1;
+        tracing::warn!(
+            batch_seq = self.batch_seq,
+            "refreshing motion before a late first command"
+        );
+        if self.visual.enabled {
+            self.visual.next = NextObservation::Handoff;
+        }
         self.request_observation().await
     }
 
@@ -963,13 +975,14 @@ impl SessionActor {
                     self.policy,
                     TurnPolicy::SelectiveVerification | TurnPolicy::Adaptive
                 );
+            let routine_visual = visual_control
+                && routine
+                && !speech_anchor
+                && !verification_pending
+                && drag_feedback.is_none();
+            let passive_visual = routine_visual && tracked_target.is_none();
             let observer = self.runner.fast_watch_model().filter(|model| {
-                visual_control
-                    && routine
-                    && !speech_anchor
-                    && !verification_pending
-                    && tracked_target.is_none()
-                    && drag_feedback.is_none()
+                passive_visual
                     && primary.model() == DEFAULT_COPILOT_MODEL
                     && *model != primary.model()
             });
@@ -982,11 +995,26 @@ impl SessionActor {
             let fast_watch = watch_model.is_some();
             let mut prefix =
                 watch_model.map_or_else(|| primary.clone(), |model| primary.for_fast_watch(model));
-            let refresh_stalled_motion = self.policy == TurnPolicy::Adaptive
-                && routine
-                && !curr_webp.is_empty()
-                && !context_frames.is_empty()
-                && !speech_anchor;
+            let routine_motion =
+                routine && !curr_webp.is_empty() && !context_frames.is_empty() && !speech_anchor;
+            let visual_motion = routine_visual && !context_frames.is_empty();
+            let refresh_stalled_motion =
+                visual_motion || (self.policy == TurnPolicy::Adaptive && routine_motion);
+            let motion_budget = if visual_motion {
+                // Sidecar timestamps share a clock. A remote capture clock may be
+                // skewed; bound server time and leave the final age check local.
+                let elapsed = if self.config.server_mode == ServerMode::Sidecar {
+                    u64::from(queue_ms)
+                } else {
+                    0
+                };
+                Duration::from_millis(MAX_TRACK_AGE_MS.saturating_sub(elapsed))
+            } else {
+                MOTION_DECISION_BUDGET
+            };
+            if motion_budget.is_zero() {
+                return self.refresh_motion(metrics).await;
+            }
             if static_turn
                 && matches!(
                     self.policy,
@@ -1005,7 +1033,19 @@ impl SessionActor {
                 };
             self.last_turn_dsl.clear();
             self.last_turn_truncated_count = 0;
-            let prev = previous.as_ref().filter(|_| !single_frame);
+            // After a passive wait two distinct recent samples already cover
+            // the motion interval. Do not upload an older full-size endpoint.
+            let trim_history = after_wait
+                && passive_visual
+                && !single_frame
+                && context_frames.len() == 2
+                && context_frames[0].frame.webp_bytes != context_frames[1].frame.webp_bytes
+                && capture_ntp_ms.saturating_sub(first_preview) <= MOTION_HORIZON_MS
+                && previous
+                    .as_ref()
+                    .is_some_and(|(ts, _)| capture_ntp_ms.saturating_sub(*ts) > MOTION_HORIZON_MS);
+            let prev = previous.as_ref().filter(|_| !single_frame && !trim_history);
+            metrics.omitted_keyframes += usize::from(trim_history);
             let tail = TemporalVisionBundle {
                 visual_control,
                 tracked_target,
@@ -1063,9 +1103,9 @@ impl SessionActor {
             let mut observation_deadline = None;
             let decision_deadline = tokio::time::Instant::now()
                 + if fast_watch {
-                    WATCH_BUDGET
+                    WATCH_BUDGET.min(motion_budget)
                 } else {
-                    MOTION_DECISION_BUDGET
+                    motion_budget
                 };
 
             let mut upstream_err = None;
@@ -1091,18 +1131,13 @@ impl SessionActor {
                         }
                         // No command or approval to replay. The replacement has inspect
                         // context, so it cannot recursively refresh a slow provider.
-                        if fast_watch {
+                        if fast_watch && WATCH_BUDGET <= motion_budget {
                             self.watch_timeouts += 1;
                             metrics.fast_timeouts += 1;
                             return self.handoff_watch(metrics).await;
                         }
-                        metrics.motion_refreshes += 1;
-                        tracing::warn!(batch_seq = self.batch_seq, "refreshing motion before a late first command");
-                        if visual_control {
-                            self.visual.next = NextObservation::Handoff;
-                        }
-                        self.request_observation().await?;
-                        return Ok(());
+                        metrics.fast_handoffs += usize::from(fast_watch);
+                        return self.refresh_motion(metrics).await;
                     }
                     () = async {
                         tokio::time::sleep_until(observation_deadline.expect("pending observation")).await;

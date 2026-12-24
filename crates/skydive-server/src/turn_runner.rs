@@ -95,7 +95,7 @@ impl TurnRunner for CopilotTurnRunner {
         tx: mpsc::Sender<StreamedTurnItem>,
     ) -> TurnFuture<'a> {
         Box::pin(async move {
-            if tail.fast_watch {
+            let (active, standby) = if tail.fast_watch {
                 let watch = self
                     .fast_watch
                     .as_ref()
@@ -103,28 +103,33 @@ impl TurnRunner for CopilotTurnRunner {
                     .ok_or_else(|| {
                         CopilotClientError::StreamError("unexpected watch model".into())
                     })?;
-                return watch.client.stream_turn(prefix, tail, tx).await;
-            }
-            let primary = self.client.stream_turn(prefix, tail, tx);
-            tokio::pin!(primary);
-            if tail.prewarm_watch
-                && let Some(watch) = &self.fast_watch
-            {
-                // Only a handshake may overlap inference. Never hold up a primary
-                // response, submit speculative images, or outlive cancellation.
+                // A cutoff on the preceding wait may have dropped the primary.
+                (&watch.client, Some(&self.client))
+            } else {
+                (
+                    &self.client,
+                    self.fast_watch
+                        .as_ref()
+                        .filter(|_| tail.prewarm_watch)
+                        .map(|w| &w.client),
+                )
+            };
+            let turn = active.stream_turn(prefix, tail, tx);
+            tokio::pin!(turn);
+            if let Some(standby) = standby {
+                // Only a handshake may overlap inference, never a second prompt.
                 let warm = async {
-                    if !watch.client.is_ws_warm().await && watch.client.prewarm_ws().await.is_err()
-                    {
-                        tracing::debug!("watch prewarm unavailable; will connect on demand");
+                    if !standby.is_ws_warm().await && standby.prewarm_ws().await.is_err() {
+                        tracing::debug!("standby prewarm unavailable; will connect on demand");
                     }
                 };
                 tokio::select! {
                     biased;
-                    result = &mut primary => return result,
+                    result = &mut turn => return result,
                     () = warm => {}
                 }
             }
-            primary.await
+            turn.await
         })
     }
 }
@@ -209,23 +214,24 @@ impl TurnRunner for ScriptedTurnRunner {
     }
 }
 
+#[cfg(test)]
+async fn read_request_model(ws: &mut axum::extract::ws::WebSocket) -> String {
+    let msg = ws.recv().await.unwrap().unwrap().into_text().unwrap();
+    let body: serde_json::Value = serde_json::from_str(&msg).unwrap();
+    body["model"].as_str().unwrap().to_owned()
+}
+
 #[tokio::test]
 async fn cancelling_a_prewarmed_watch_preserves_the_primary_socket_and_auth_scope() {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+    use axum::extract::ws::{Message, WebSocketUpgrade};
     use axum::http::HeaderMap;
     use skydive_copilot::{
         COPILOT_VISION_HEADER, DEFAULT_COPILOT_MODEL, StaticTokenProvider, TokenProvider,
     };
     use skydive_proto::{ExecutionMode, HostAuthLease};
-
-    async fn read_model(ws: &mut WebSocket) -> String {
-        let msg = ws.recv().await.unwrap().unwrap().into_text().unwrap();
-        let body: serde_json::Value = serde_json::from_str(&msg).unwrap();
-        body["model"].as_str().unwrap().to_owned()
-    }
 
     let (accepted, mut sockets) = mpsc::unbounded_channel();
     let app = axum::Router::new().route(
@@ -252,7 +258,6 @@ async fn cancelling_a_prewarmed_watch_preserves_the_primary_socket_and_auth_scop
     let primary = ConversationPrefix::new(DEFAULT_COPILOT_MODEL, "Wait", ExecutionMode::Act);
     let mut tail = TemporalVisionBundle {
         visual_control: true,
-        prewarm_watch: true,
         curr_screen_webp: bytes::Bytes::from_static(b"frame"),
         ..Default::default()
     };
@@ -260,33 +265,51 @@ async fn cancelling_a_prewarmed_watch_preserves_the_primary_socket_and_auth_scop
     tokio::time::timeout(Duration::from_secs(3), async {
         runner.client.prewarm_ws().await.unwrap();
         let mut main = sockets.recv().await.unwrap();
-        let (tx, _rx) = mpsc::channel(2);
-        let (result, mut watch) = tokio::join!(runner.stream_turn(&primary, &tail, tx), async {
-            assert_eq!(read_model(&mut main).await, DEFAULT_COPILOT_MODEL);
-            let watch = sockets.recv().await.unwrap();
-            assert!(runner.fast_watch.as_ref().unwrap().client.is_ws_warm().await);
-            main.send(complete.clone()).await.unwrap();
-            watch
-        });
-        result.unwrap();
-
-        tail.prewarm_watch = false;
-        tail.fast_watch = true;
         let observer = primary.for_fast_watch("gpt-6-sol");
-        let (tx, _rx) = mpsc::channel(2);
-        tokio::select! {
-            result = runner.stream_turn(&observer, &tail, tx) => panic!("watch stopped early: {result:?}"),
-            model = read_model(&mut watch) => assert_eq!(model, "gpt-6-sol"),
+        for cut_primary in [false, true] {
+            tail.prewarm_watch = true;
+            let (tx, _rx) = mpsc::channel(2);
+            let mut watch = {
+                let mut turn = runner.stream_turn(&primary, &tail, tx);
+                let watch = tokio::select! {
+                    result = &mut turn => panic!("primary stopped early: {result:?}"),
+                    socket = async {
+                        assert_eq!(read_request_model(&mut main).await, DEFAULT_COPILOT_MODEL);
+                        let socket = sockets.recv().await.unwrap();
+                        assert!(runner.fast_watch.as_ref().unwrap().client.is_ws_warm().await);
+                        socket
+                    } => socket,
+                };
+                if !cut_primary {
+                    main.send(complete.clone()).await.unwrap();
+                    turn.await.unwrap();
+                }
+                watch
+            };
+            assert_eq!(runner.client.is_ws_warm().await, !cut_primary);
+            tail.prewarm_watch = false;
+            tail.fast_watch = true;
+            let (tx, _rx) = mpsc::channel(2);
+            tokio::select! {
+                result = runner.stream_turn(&observer, &tail, tx) => panic!("watch stopped early: {result:?}"),
+                () = async {
+                    assert_eq!(read_request_model(&mut watch).await, "gpt-6-sol");
+                    if cut_primary {
+                        main = sockets.recv().await.unwrap();
+                        assert!(runner.client.is_ws_warm().await);
+                    }
+                } => {}
+            }
+            assert!(!runner.fast_watch.as_ref().unwrap().client.is_ws_warm().await);
+            tail.fast_watch = false;
+            let (tx, _rx) = mpsc::channel(2);
+            let (result, ()) = tokio::join!(runner.stream_turn(&primary, &tail, tx), async {
+                assert_eq!(read_request_model(&mut main).await, DEFAULT_COPILOT_MODEL);
+                main.send(complete.clone()).await.unwrap();
+            });
+            result.unwrap();
+            assert!(sockets.try_recv().is_err());
         }
-        assert!(!runner.fast_watch.as_ref().unwrap().client.is_ws_warm().await);
-        tail.fast_watch = false;
-        let (tx, _rx) = mpsc::channel(2);
-        let (result, ()) = tokio::join!(runner.stream_turn(&primary, &tail, tx), async {
-            assert_eq!(read_model(&mut main).await, DEFAULT_COPILOT_MODEL);
-            main.send(complete).await.unwrap();
-        });
-        result.unwrap();
-        assert!(sockets.try_recv().is_err());
 
         provider.revoke_generation(1);
         tail.fast_watch = true;

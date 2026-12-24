@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use skydive_proto::{ContextFrame, MAX_CONTEXT_FRAMES, Point, TrackedTarget};
+use skydive_proto::{
+    ContextFrame, MAX_CONTEXT_FRAMES, MAX_TRACK_AGE_MS, MOTION_HORIZON_MS, Point, TrackedTarget,
+};
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
@@ -18,12 +20,11 @@ use crate::secure_mask::{
 };
 use crate::settlement::SettlementDetector;
 use crate::traits::{AccessibilityProvider, PlatformError, ScreenCaptureProvider};
-use crate::visual_control::{MAX_GAP_MS, TRACK_POLL, TargetTrack};
+use crate::visual_control::{MAX_GAP_MS, PendingTracks, TRACK_POLL, TargetTrack};
 
 const PREVIEW_EDGE: u32 = 320;
 const PULL_TIMEOUT: Duration = Duration::from_secs(1);
 const MOTION_POLL: Duration = Duration::from_millis(200);
-const MOTION_HORIZON_MS: u64 = 3_000;
 
 #[derive(Clone)]
 pub(crate) struct CaptureScope {
@@ -33,6 +34,7 @@ pub(crate) struct CaptureScope {
     pub display_id: u16,
     pub display: Option<DisplayInfo>,
     pub generation: u64,
+    pub motion_app: Option<String>,
 }
 
 impl CaptureScope {
@@ -50,6 +52,16 @@ impl CaptureScope {
             return Err(PlatformError::Capture(
                 "invalid or mismatched display frame".into(),
             ));
+        }
+        if let Some(expected) = &self.motion_app
+            && self
+                .accessibility
+                .as_ref()
+                .and_then(|a| a.frontmost_app_name())
+                .as_ref()
+                != Some(expected)
+        {
+            return Err(PlatformError::StaleTarget);
         }
         match evaluate_frame_privacy(&self.policy, self.accessibility.as_deref()) {
             FramePrivacyVerdict::Hold(reason) => {
@@ -125,6 +137,7 @@ pub async fn speech_onset_preview(
         display_id: display.id,
         display: Some(display),
         generation: 1,
+        motion_app: None,
         policy: PrivacyMaskPolicy {
             secure_field_mask: true,
             fail_closed_on_a11y_error: true,
@@ -186,10 +199,12 @@ pub(crate) struct Evidence {
 pub(crate) struct MotionWindow {
     scope: CaptureScope,
     detector: SettlementDetector,
+    origin: u64,
     after: u64,
     next: tokio::time::Instant,
     samples: VecDeque<CapturedRgbaFrame>,
     continuous: bool,
+    prepared: Option<PendingTracks>,
     pub target: Option<Box<TargetTrack>>,
 }
 
@@ -204,10 +219,16 @@ impl MotionWindow {
         Self {
             scope,
             detector,
+            origin: reference.capture_ntp_ms,
             after: reference.capture_ntp_ms,
             next: tokio::time::Instant::now() + if continuous { TRACK_POLL } else { MOTION_POLL },
-            samples: VecDeque::new(),
+            samples: if continuous {
+                VecDeque::from([reference.clone()])
+            } else {
+                VecDeque::new()
+            },
             continuous,
+            prepared: continuous.then(|| PendingTracks::new(reference.capture_ntp_ms)),
             target: None,
         }
     }
@@ -219,10 +240,31 @@ impl MotionWindow {
         reference: &CapturedRgbaFrame,
         point: Point,
     ) -> Result<TrackedTarget, PlatformError> {
+        if reference.capture_ntp_ms != self.origin || reference.display_id != self.scope.display_id
+        {
+            return Err(PlatformError::StaleTarget);
+        }
         let mut track = Box::new(TargetTrack::new(reference, point, self.scope.generation)?);
-        for sample in &self.samples {
-            track.sample(sample)?;
-            tokio::task::yield_now().await;
+        let prepared = self.prepared.take();
+        if self
+            .samples
+            .front()
+            .is_some_and(|s| s.capture_ntp_ms.saturating_sub(self.origin) > MAX_GAP_MS)
+        {
+            prepared.ok_or(PlatformError::StaleTarget)?.bind(
+                &mut track,
+                reference,
+                self.samples.back().ok_or(PlatformError::StaleTarget)?,
+            )?;
+        } else {
+            for sample in self
+                .samples
+                .iter()
+                .filter(|s| s.capture_ntp_ms > self.origin)
+            {
+                track.sample(sample)?;
+                tokio::task::yield_now().await;
+            }
         }
         let latest = thumbnail(&self.scope.sample(true).await?);
         track.advance(&latest)?;
@@ -261,8 +303,7 @@ impl MotionWindow {
         {
             return Ok(None);
         }
-        self.after = frame.capture_ntp_ms;
-        let small = thumbnail(&frame);
+        let mut small = thumbnail(&frame);
         if self.continuous {
             if self.target.is_none() {
                 let diff = self.detector.push_rgba_frame(
@@ -273,6 +314,36 @@ impl MotionWindow {
                 if diff.dirty_tiles <= 1 && diff.settled {
                     self.next = started + TRACK_POLL * 2;
                 }
+                if diff.is_major_transition || small.capture_ntp_ms - self.origin > MAX_TRACK_AGE_MS
+                {
+                    self.prepared = None;
+                }
+                if let (Some(mut pending), Some(prev)) =
+                    (self.prepared.clone(), self.samples.back())
+                {
+                    if (prev.width, prev.height, prev.display_id)
+                        != (small.width, small.height, small.display_id)
+                        || small.capture_ntp_ms - prev.capture_ntp_ms > MAX_GAP_MS
+                    {
+                        return Err(PlatformError::StaleTarget);
+                    }
+                    pending.seed(prev, &small, &diff, self.scope.generation);
+                    if !pending.is_empty() {
+                        // Keep the last complete bank available if command receipt
+                        // wins the select while this CPU-only snapshot is matching.
+                        (pending, small) = tokio::task::spawn_blocking(move || {
+                            pending.advance(&small);
+                            (pending, small)
+                        })
+                        .await
+                        .map_err(|err| {
+                            PlatformError::Capture(format!("trajectory worker failed: {err}"))
+                        })?;
+                    }
+                    self.prepared = Some(pending);
+                }
+            } else {
+                self.prepared = None;
             }
             let mut update = None;
             if let Some(target) = &mut self.target
@@ -283,9 +354,11 @@ impl MotionWindow {
             if self.samples.len() == 60 {
                 self.samples.pop_front();
             }
+            self.after = small.capture_ntp_ms;
             self.samples.push_back(small);
             return Ok(update);
         }
+        self.after = small.capture_ntp_ms;
         // Persistent animation counts here even when the settlement detector
         // has stopped treating it as a reason to block the next command.
         let diff =

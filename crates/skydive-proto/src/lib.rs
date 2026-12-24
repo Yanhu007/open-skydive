@@ -25,8 +25,8 @@ pub use events::{
 pub use frame::{
     AudioOpusPayload, ContextFrame, CursorCropPayload, ENVELOPE_HEADER_LEN, Envelope,
     FrameCodecError, FrameFlags, FrameType, MAX_CONTEXT_FRAMES, MAX_CONTROL_JSON_LEN,
-    MAX_PAYLOAD_LEN, SKYLINK_MAGIC, SKYLINK_VERSION, ScreenFramePayload,
-    SharedMemoryDescriptorPayload,
+    MAX_PAYLOAD_LEN, MAX_TRACK_AGE_MS, MOTION_HORIZON_MS, SKYLINK_MAGIC, SKYLINK_VERSION,
+    ScreenFramePayload, SharedMemoryDescriptorPayload,
 };
 pub use host_rpc::{
     HostAuthLease, HostRpcNotification, HostRpcRequest, HostRpcResponse, HostSettingsSchema,

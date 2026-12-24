@@ -1296,6 +1296,7 @@ mod tests {
             reads: &mut tokio::sync::mpsc::UnboundedReceiver<usize>,
             injector: &RecordingInjector,
             server: &mut ServerTransport,
+            decision_delay: Duration,
         ) -> skydive_proto::TrackedTarget {
             assert!(matches!(
                 server.recv_event().await,
@@ -1320,7 +1321,11 @@ mod tests {
                     != x
                 {}
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(decision_delay).await;
+            assert!(
+                injector.events.lock().unwrap().is_empty(),
+                "preparation cannot move the pointer"
+            );
             let mut track = ready(
                 1,
                 CommandBody::Track {
@@ -1374,7 +1379,14 @@ mod tests {
             .with_isolated_desktop();
             let (mut client, mut server) = in_memory_pair(8);
             let producer = async {
-                let target = acquire_moving_patch(&scene, &mut reads, &injector, &mut server).await;
+                let target = acquire_moving_patch(
+                    &scene,
+                    &mut reads,
+                    &injector,
+                    &mut server,
+                    Duration::from_millis(5),
+                )
+                .await;
                 // No second model command is sent until the object has moved twice more.
                 for x in [90, 100] {
                     scene.x.store(x, Ordering::Release);
@@ -1431,7 +1443,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn retiring_a_track_fences_pointer_updates_before_the_ordered_marker() {
+        async fn retiring_a_track_after_history_eviction_fences_pointer_updates() {
             let (samples, mut reads) = tokio::sync::mpsc::unbounded_channel();
             let scene = Arc::new(MovingPatch {
                 x: AtomicUsize::new(40),
@@ -1451,7 +1463,16 @@ mod tests {
             .with_isolated_desktop();
             let (mut client, mut server) = in_memory_pair(8);
             let producer = async {
-                acquire_moving_patch(&scene, &mut reads, &injector, &mut server).await;
+                // Every sample of the initial movement is outside the three-second
+                // replay horizon when the model finally names the original marker.
+                acquire_moving_patch(
+                    &scene,
+                    &mut reads,
+                    &injector,
+                    &mut server,
+                    Duration::from_millis(3_400),
+                )
+                .await;
                 server.retire_through(1);
                 scene.x.store(90, Ordering::Release);
                 assert!(
@@ -1468,7 +1489,7 @@ mod tests {
                     .await
                     .unwrap();
             };
-            let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(6), async {
                 tokio::join!(
                     executor.run_goal(&mut client, "Follow", ExecutionMode::Act, 5),
                     producer
