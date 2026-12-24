@@ -8,6 +8,8 @@ The source comparison focuses on the macOS desktop paths. The
 [A1 and E4 retest](#targeted-a1-and-e4-retest), [visual-control experiment](#visual-control-experiment)
 and [one-step watch experiments](#live-one-step-watch-experiments)
 compare builds of **this** client, not the three products head to head.
+The [decision-age audit](#decision-age-audit) informs the next
+[visual reliability plan](../design/implementation-roadmap.md#visual-reliability-plan).
 
 **Recommendation:** keep the Rust executor, SkyLink and Copilot `/responses`. Retire
 old work before starting new work, then overlap speech, visual observation and
@@ -933,3 +935,47 @@ changed. Before considering rollout, require a usable observer response
 within budget, repeated paired correct picks and reliable placement after
 a grasp. The page-local evidence does not replace native desktop or speech
 acceptance.
+
+## Decision-age audit
+
+**2026-12-24, before the next implementation pass.** A timestamp can be
+newer than the last request and still be too old to follow the object.
+The [first tracker](#visual-control-experiment) samples locally during
+inference, but starts matching a *new* target only when `track` arrives.
+It needs the original anchor and an unbroken sequence of observations.
+At [`e5818a1`](https://github.com/Yanhu007/open-skydive/tree/e5818a1b7151d82f9af4274f3cc496e0ffc2a8ab),
+the [motion window](../../crates/skydive-platform/src/observation.rs)
+retains at most 60 thumbnails from the last three seconds. The
+[matcher](../../crates/skydive-platform/src/visual_control.rs) rejects gaps
+over 250 ms. Increasing the number of images in the next model request
+cannot reconstruct a dropped interval.
+
+We rechecked the A1 recordings from the [two live cohorts](#live-one-step-watch-experiments).
+Pair each delivered `track` with its ordered command boundary, not a later
+synthetic `move`. Convert receipt time to the sensor clock using the goal
+submission timestamp and subtract that command's `source_ms`. Count only
+the matched ladders. The Sol-configured rows describe the whole arm, **not**
+commands from Sol. All observed `track` lines came from the primary.
+
+| Revision and arm | Tracks received | Older than 3 s | Older than 3.25 s | Median age | Sleep-only responses / attempts | Model image parts |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `46239b8` Terra | 23 | 8 | 8 | 1,798 ms | 84/151 | 545 |
+| `46239b8` Terra + Sol | 19 | 17 | 17 | 4,828 ms | 51/134 | 474 |
+| `e5818a1` Terra | 13 | 6 | 6 | 2,752 ms | 34/78 | 281 |
+| `e5818a1` Terra + Sol | 10 | 9 | 8 | 6,064.5 ms | 28/71 | 254 |
+
+These are **exposure counts, not observed identity errors**. Age beyond
+the horizon plus the gap allowance is especially risky; actual eviction
+depends on the last poll. A sleep can be necessary. A missing command is
+not a zero-latency response. On the retest, 44/72 and 46/62 requests with a
+known first command took over three seconds in the two candidate arms.
+Just shortening the 12 s adaptive timeout will not fix ordinary late
+anchors. Just enlarging the image buffer also increases replay work at
+dispatch, where the newest position matters most.
+
+The next experiment should do useful local motion work **before** a point
+is named, carry only bounded evidence across the gap and verify the
+selected point on fresh pixels. Independently compare pre-command refresh
+and the image budget after a passive wait. Reject uncertain identity
+rather than substituting the nearest object. Measure first **correct**
+input and final placement separately from faster observation or more moves.

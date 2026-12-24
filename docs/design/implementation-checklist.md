@@ -225,6 +225,12 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
   - [x] Return frame-matched drag displacement, shorten unchanged repeat cue waits and require new visual evidence on recovery. [Fixed-input checks](../research/miniskydive-realtime-comparison.md#position-feedback-and-repeat-waits) separate these effects from live success.
   - [x] Add an optional [one-step watch](protocol-and-host-integration.md#one-step-watch) after a passive wait, with a bounded handoff to the primary for all activations and verification.
   - [x] Isolate the watch socket, limit missed deadlines per goal and [compare the two routing policies on the same build](../research/miniskydive-realtime-comparison.md#live-one-step-watch-experiments). The observer did not deliver a usable command in either cohort.
+  - [x] Carry forward all five open outcomes in the [visual reliability plan](implementation-roadmap.md#visual-reliability-plan) using the [decision-age audit](../research/miniskydive-realtime-comparison.md#decision-age-audit).
+  - [ ] **P0-A** Prepare bounded local trajectories before receiving the tracking point.
+  - [ ] **P0-B** Refresh late pre-command decisions using motion and evidence age.
+  - [ ] **P0-C** Reduce redundant image and wait work without dropping unique evidence.
+  - [ ] **P1-A** Verify alignment through final placement, including loss and reacquisition.
+  - [ ] **P1-B** Demonstrate nonblocking observation with primary-only input authority and a measurable correct-completion benefit.
   - [ ] Demonstrate repeatable faster correct picks and successful moving-object manipulation before enabling visual controls by default. The [paired experiment](../research/miniskydive-realtime-comparison.md#visual-control-experiment) improved correct answers per minute but did not meet either gate.
   - [x] **P2** Implement six matched profiles, timed reference and recorded PCM tracks, and separate cold, warm and zero-model results. [Offline measurements](../research/miniskydive-realtime-comparison.md#matched-replay-in-open-skydive) do not justify changing the production defaults.
   - [x] Compare [live text instructions on Skydive-Arena](../research/miniskydive-realtime-comparison.md#text-instruction-trials-on-skydive-arena) against `main`, separating official success from time to a results screen.

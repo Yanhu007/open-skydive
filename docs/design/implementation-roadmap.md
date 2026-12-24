@@ -147,6 +147,64 @@ and visual controls off by default. Compare the watch on and off at the same
 revision. Judge correct picks, verified manipulation and total time, not
 faster first tokens or [shorter waits in isolation](../research/miniskydive-realtime-comparison.md#position-feedback-and-repeat-waits).
 
+### Visual reliability plan
+
+This continues the [realtime control plan](#realtime-control-plan); it does
+not reopen completed infrastructure or treat implementation as acceptance.
+Preserve interruption, human priority, Guardian, tagged input, capture
+masking, display fences, HUD/MCP steering and one command producer. The
+[drag and hold fixes](../research/miniskydive-realtime-comparison.md#drag-dependent-tasks)
+enabled C2 delivery (0/4 to 4/4) and later delivered ten E4 holds, not ten
+successful grasps. Keep experimental behavior off by default.
+
+| Earlier commitment | Evidence before this pass | Work still required |
+| --- | --- | --- |
+| P0 dynamic target tracking | Sampling and tracking shipped behind a switch. The [default retest](../research/miniskydive-realtime-comparison.md#targeted-a1-and-e4-retest) tied at 9/40; the [later tracker](../research/miniskydive-realtime-comparison.md#visual-control-experiment) reached 16/40 vs 10/40 but took longer. | P0-A below. Track identity, not just the pointer. |
+| P0 timing across gestures | Real drags, holds, cue checks and [position feedback](../research/miniskydive-realtime-comparison.md#position-feedback-and-repeat-waits) exist. One verified E4 lift ended in a drop. | Preserve the existing gates in P0. P1-A must close the remaining manipulation loop. |
+| P1 stale decisions and timeouts | Target rejection, fresh retries and an opt-in 12 s refresh exist. A2 first passed 1/4. One live command took 75.321 s. | Promote recovery to P0-B and avoid repeated work in P0-C. |
+| P1 fast and slow models | The [live experiments](../research/miniskydive-realtime-comparison.md#live-one-step-watch-experiments) are complete, not successful: no usable watcher command in either cohort. | P1-B is conditional on the P0 baseline. No automatic rollout. |
+| P2 complete acceptance | Browser trials and deterministic replay are available, not native speech or dual-OS evidence. | P2 remains open, including the full recording and user-interruption gates. |
+
+**Execution order.** Start with the [decision-age audit](../research/miniskydive-realtime-comparison.md#decision-age-audit)
+and Terra alone. Measure the following separately before combining changes:
+
+1. **P0-A: prepare trajectories during inference.** Track a bounded set of
+   distinctive local patches while waiting. Associate the returned anchor
+   with the original image and confirm the current position. Never post
+   predicted coordinates or act without an explicit command. Exercise
+   long delays, crossings, lost targets, cancellation and display changes.
+2. **P0-B: refresh obsolete decisions.** Use the age and motion of the
+   evidence, not first-token time, to bound the wait for the first usable
+   command. Allow one fresh replacement, never replay dispatched input or
+   discard a speech anchor, held gesture, pending approval or verification.
+   Distinguish this from transport retries and executor nacks.
+3. **P0-C: reduce redundant inference work.** Measure local reads, images
+   per request, repeated waits and inspections, reconnects and missing usage.
+   Preserve the current image and unique temporal evidence. Never reuse an
+   unfinished response or mask a real transition to save work.
+4. **P1-A: verify each manipulation.** Position, confirm alignment, grasp,
+   observe the lift, transport, verify the destination, release and check
+   placement. Make these general feedback primitives, not puzzle-specific
+   scripts. A dropped item is a failure, not a successful handoff.
+5. **P1-B: evaluate parallel observation.** Only after P0, compare an
+   independently cancellable observer against Terra alone. The primary
+   must not wait for the observer. No second input authority. Require useful
+   evidence within budget, no lower success and faster correct completion.
+6. **P2: validate release readiness.** Run matched Arena trials, the full
+   15-task WAA suite and standalone desktop recordings, then verify real
+   microphone, local ASR, steering and interruption on macOS and Windows.
+   Follow the [native acceptance matrix](evaluation-and-benchmarks.md#41-four-gate-evaluation-matrix-g0g3).
+
+**Proposed promotion gates, not measured results:** A1 above 50% correct
+and consistently above `main`, with at least 20% lower median reaction
+time on the same jointly correct rounds; A2 at least 80% official passes;
+E4 verified correct sorting, not just lifting. Require zero stale, duplicate
+or unauthorized inputs. Counterbalance order and match prompt, script hash
+and seed within each comparison. Repeat on held-out seeds in separate
+windows. Report failures, wall time per correct answer, matched sample
+size, P50/P95 and cost. An empty or sparse overlap cannot pass the speed
+gate. Retest affected tasks after each change; reserve full acceptance for P2.
+
 ---
 
 ## 4. `skydive-lab` Acceptance Criteria & Benchmarks
