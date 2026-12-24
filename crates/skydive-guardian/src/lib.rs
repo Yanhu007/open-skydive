@@ -74,6 +74,28 @@ mod tests {
         );
         let cleanup = policy.evaluate(&CommandBody::Release, &self_ctx);
         assert_eq!(cleanup.outcome, SafetyOutcome::Allowed);
+        let gated = skydive_proto::parse_dsl_line("press Return when blue 10,10 50,50 300")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            policy.evaluate(&gated, &pw_ctx).outcome,
+            SafetyOutcome::Blocked
+        );
+        let focused = ActionContext {
+            focused_element: Some(sample_node("Send", "Button", false)),
+            ..ActionContext::default()
+        };
+        assert_eq!(
+            policy.evaluate(&gated, &focused).outcome,
+            SafetyOutcome::ConfirmRequired
+        );
+        let track = CommandBody::Track {
+            point: Point::new(320.0, 470.0),
+        };
+        assert_eq!(
+            policy.evaluate(&track, &self_ctx).outcome,
+            SafetyOutcome::Blocked
+        );
     }
 
     #[test]

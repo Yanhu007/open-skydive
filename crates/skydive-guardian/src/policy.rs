@@ -189,7 +189,7 @@ impl Tier1Policy {
                 self.evaluate_text(content, ctx)
             }
             CommandBody::Hotkey { keys } => evaluate_hotkey(keys),
-            CommandBody::Hold { target } => {
+            CommandBody::Hold { target } | CommandBody::KeyOnCue { key: target, .. } => {
                 let decision = self.evaluate_text(target, ctx);
                 if decision.outcome != SafetyOutcome::Allowed {
                     return decision;
@@ -245,7 +245,7 @@ impl Tier1Policy {
     ) -> GuardianDecision {
         let is_return_press = matches!(
             command,
-            CommandBody::Press { key } | CommandBody::Hold { target: key }
+            CommandBody::Press { key } | CommandBody::Hold { target: key } | CommandBody::KeyOnCue { key, .. }
                 if key.eq_ignore_ascii_case("return") || key.eq_ignore_ascii_case("enter")
         );
         let candidate = if is_return_press {

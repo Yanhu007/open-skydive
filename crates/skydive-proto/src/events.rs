@@ -313,6 +313,17 @@ pub struct CommandTiming {
     pub exec_ms: u32,
 }
 
+/// A measured position on one specific observation, never a predicted click target.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TrackedTarget {
+    pub capture_ntp_ms: u64,
+    pub frame_generation: u64,
+    pub display_id: u16,
+    pub point: Point,
+    /// Normalized display units per second.
+    pub velocity: Point,
+}
+
 /// Per-command execution outcome reported back to `skydive-server`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommandExecutionResult {
@@ -323,6 +334,9 @@ pub struct CommandExecutionResult {
     /// Adjusted coordinate if `< 1 ms` AX/UIA magnetic snap moved the click point.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapped_point: Option<Point>,
+    /// Present on the final result only while a live track is still valid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracked_target: Option<TrackedTarget>,
     /// Error description if `ok == false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -408,6 +422,9 @@ pub enum ClientEvent {
         /// Interim speech is preview-only. A final input is required to commit a goal.
         #[serde(default)]
         partial: bool,
+        /// The submitting executor explicitly supports scoped pointer tracking and cue-gated input.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        visual_control: bool,
         /// Optional target OS identifier (`"windows"`, `"linux"`, `"macos"`) for cross-OS remote sessions.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_os: Option<String>,
@@ -528,6 +545,7 @@ mod tests {
             mode: ExecutionMode::Act,
             steer: true,
             partial: false,
+            visual_control: false,
             target_os: Some("windows".to_owned()),
             desktop_state: None,
         };

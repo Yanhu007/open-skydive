@@ -72,6 +72,7 @@ mod tests {
                 mode: ExecutionMode::Act,
                 steer: true,
                 partial: false,
+                visual_control: false,
                 target_os: None,
                 desktop_state: None,
             })

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use skydive_proto::{ContextFrame, MAX_CONTEXT_FRAMES, Point};
+use skydive_proto::{ContextFrame, MAX_CONTEXT_FRAMES, Point, TrackedTarget};
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
@@ -18,6 +18,7 @@ use crate::secure_mask::{
 };
 use crate::settlement::SettlementDetector;
 use crate::traits::{AccessibilityProvider, PlatformError, ScreenCaptureProvider};
+use crate::visual_control::{MAX_GAP_MS, TRACK_POLL, TargetTrack};
 
 const PREVIEW_EDGE: u32 = 320;
 const PULL_TIMEOUT: Duration = Duration::from_secs(1);
@@ -188,10 +189,12 @@ pub(crate) struct MotionWindow {
     after: u64,
     next: tokio::time::Instant,
     samples: VecDeque<CapturedRgbaFrame>,
+    continuous: bool,
+    pub target: Option<TargetTrack>,
 }
 
 impl MotionWindow {
-    pub fn new(scope: CaptureScope, reference: &CapturedRgbaFrame) -> Self {
+    pub fn new(scope: CaptureScope, reference: &CapturedRgbaFrame, continuous: bool) -> Self {
         let mut detector = SettlementDetector::default();
         detector.push_rgba_frame(
             reference.width as usize,
@@ -202,32 +205,79 @@ impl MotionWindow {
             scope,
             detector,
             after: reference.capture_ntp_ms,
-            next: tokio::time::Instant::now() + MOTION_POLL,
+            next: tokio::time::Instant::now() + if continuous { TRACK_POLL } else { MOTION_POLL },
             samples: VecDeque::new(),
+            continuous,
+            target: None,
         }
+    }
+
+    /// The model names a point on the decision frame, not the frame at token
+    /// arrival. Replay the gap privately; never inject historical positions.
+    pub async fn acquire(
+        &mut self,
+        reference: &CapturedRgbaFrame,
+        point: Point,
+    ) -> Result<TrackedTarget, PlatformError> {
+        let mut track = TargetTrack::new(reference, point, self.scope.generation)?;
+        for sample in &self.samples {
+            track.advance(sample)?;
+            tokio::task::yield_now().await;
+        }
+        let latest = thumbnail(&self.scope.sample(true).await?);
+        track.advance(&latest)?;
+        self.after = latest.capture_ntp_ms;
+        let resolved = track.measured;
+        self.target = Some(track);
+        Ok(resolved)
     }
 
     pub async fn sample(
         &mut self,
         fence: &DisplayFrameFence,
         human: &AtomicBool,
-    ) -> Result<(), PlatformError> {
+    ) -> Result<Option<TrackedTarget>, PlatformError> {
         tokio::time::sleep_until(self.next).await;
         if human.load(Ordering::Acquire) || self.scope.generation != fence.current_generation() {
             return Err(PlatformError::StaleTarget);
         }
+        let started = tokio::time::Instant::now();
         let frame = self.scope.sample(false).await?;
         let now = current_unix_ms();
         self.samples
             .retain(|sample| now.saturating_sub(sample.capture_ntp_ms) <= MOTION_HORIZON_MS);
-        self.next = tokio::time::Instant::now() + MOTION_POLL * 2;
+        self.next = if self.continuous {
+            started + TRACK_POLL
+        } else {
+            tokio::time::Instant::now() + MOTION_POLL * 2
+        };
+        if self.continuous
+            && (frame.capture_ntp_ms > now || now.saturating_sub(self.after) > MAX_GAP_MS)
+        {
+            return Err(PlatformError::StaleTarget);
+        }
         if frame.capture_ntp_ms <= self.after
             || now.saturating_sub(frame.capture_ntp_ms) > MOTION_HORIZON_MS
         {
-            return Ok(());
+            return Ok(None);
         }
         self.after = frame.capture_ntp_ms;
         let small = thumbnail(&frame);
+        if self.continuous {
+            let mut update = None;
+            if let Some(target) = &mut self.target {
+                let old = target.measured.point;
+                target.advance(&small)?;
+                if target.measured.point != old {
+                    update = Some(target.measured);
+                }
+            }
+            if self.samples.len() == 60 {
+                self.samples.pop_front();
+            }
+            self.samples.push_back(small);
+            return Ok(update);
+        }
         // Persistent animation counts here even when the settlement detector
         // has stopped treating it as a reason to block the next command.
         let diff =
@@ -240,7 +290,7 @@ impl MotionWindow {
             }
             self.samples.push_back(small);
         }
-        Ok(())
+        Ok(None)
     }
 
     pub fn into_samples(self, generation: u64) -> VecDeque<CapturedRgbaFrame> {

@@ -5,11 +5,13 @@
 //! - Never leaves stale full-resolution screenshots in historical turns.
 //! - Images live ONLY in the active tail observation item.
 
+use std::fmt::Write as _;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use serde_json::{Value, json};
-use skydive_proto::{ContextFrame, ExecutionMode, ReasoningEffort};
+use skydive_proto::{ContextFrame, ExecutionMode, ReasoningEffort, TrackedTarget};
 
 /// Default periodic compaction cadence (`K = 48` turns) to avoid KV-cache thrashing on 50-step tasks.
 pub const DEFAULT_COMPACTION_INTERVAL: usize = 48;
@@ -92,6 +94,9 @@ pub fn system_prompt_for_os(target_os: Option<&str>) -> &'static str {
 /// Temporal vision bundle attached ONLY to the active tail observation turn.
 #[derive(Debug, Clone, Default)]
 pub struct TemporalVisionBundle {
+    /// The current executor elected to run bounded visual controls.
+    pub visual_control: bool,
+    pub tracked_target: Option<TrackedTarget>,
     /// Sensor time of the image used for grounding (zero for untimed inputs).
     pub capture_ntp_ms: u64,
     /// Sensor time of the preceding keyframe when it is included.
@@ -306,7 +311,22 @@ impl ConversationPrefix {
             Some(ax) => format!("Current desktop observation (with AX/UIA inspect):\n{ax}"),
             None => "Current desktop observation. Emit next atomic DSL lines.".to_owned(),
         };
-        if tail
+        if tail.visual_control && !tail.curr_screen_webp.is_empty() {
+            prompt_text.push_str(
+                "\nLive visual controls (normalized 0..1000):\n\
+                 - When asked to follow a moving object, emit `track x,y` ALONE at its center as soon as identified. Track the object carrying a temporary cue, not the cue. Local tracking moves only the pointer, following the same patch while you think for up to 8 seconds. `sleep 150` keeps tracking. Do not restart a valid track. When activation is allowed, use an explicit coordinate on the current screen. An intermediate result is not the end of a multi-step task.\n\
+                 - For timed interactions, position first (lead the moving target), then operate. Use `press KEY when COLOR x1,y1 x2,y2 timeout_ms` for a requested visual signal rather than guessing with a delay. Only a NEW color match taps. Use a tight box on the indicator (each side 1..200), red/yellow/green/cyan/blue/magenta and 1..5000 ms. You may precede it with a drag or hold/sleep/release. For immediate follow-up on a second visible transition, add `hold KEY duration_ms when COLOR x1,y1 x2,y2 timeout_ms` (1..3000 ms, auto-release). Otherwise stop and verify the effect before the next operation. For ordinary tasks use standard commands.",
+            );
+            if let Some(target) = tail.tracked_target {
+                let _ = write!(
+                    prompt_text,
+                    "\nActive track on the CURRENT screen: {:.0},{:.0}; recent velocity {:.0},{:.0} units/s. This is a visual estimate, not permission to activate.",
+                    target.point.x, target.point.y, target.velocity.x, target.velocity.y
+                );
+            } else {
+                prompt_text.push_str("\nNo active track. Disregard earlier tracking positions.");
+            }
+        } else if tail
             .context_frames
             .iter()
             .any(|sample| !sample.speech_onset)

@@ -179,10 +179,26 @@ mod tests {
         tail.context_frames[0].speech_onset = false;
         let (moving, _) = prefix.build_responses_payload(&tail);
         assert!(moving.to_string().contains("For a tracking task"));
+        assert!(!moving.to_string().contains("track x,y"));
+        tail.visual_control = true;
+        tail.tracked_target = Some(skydive_proto::TrackedTarget {
+            capture_ntp_ms: 1_092,
+            frame_generation: 1,
+            display_id: 0,
+            point: skydive_proto::Point::new(245.0, 382.0),
+            velocity: skydive_proto::Point::new(-125.0, 0.0),
+        });
+        let (tracking, _) = prefix.build_responses_payload(&tail);
+        assert!(
+            tracking
+                .to_string()
+                .contains("CURRENT screen: 245,382; recent velocity -125,0")
+        );
         prefix.append_completed_step("Editor", "Tab", 23);
         let (next, _) = prefix.build_responses_payload(&TemporalVisionBundle::default());
         assert!(!next.to_string().contains("Speech onset preview"));
         assert!(!next.to_string().contains("For a tracking task"));
+        assert!(!next.to_string().contains("recent velocity"));
         assert!(!next.to_string().contains("input_image"));
     }
 

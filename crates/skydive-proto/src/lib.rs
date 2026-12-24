@@ -13,12 +13,14 @@ pub use ax_compactor::{
     is_electron_or_chromium_app,
 };
 
-pub use dsl::{CommandBody, DslLineStream, DslParseError, format_dsl_line, parse_dsl_line};
+pub use dsl::{
+    CommandBody, CueColor, DslLineStream, DslParseError, VisualCue, format_dsl_line, parse_dsl_line,
+};
 pub use events::{
     ApprovalScope, ClientEvent, CommandExecutionResult, CommandTiming, CommandUpdate,
     CommandUpdateOp, InspectScope, InteractiveNode, MAX_MEMORY_ATTACHMENT_BYTES,
     MemoryHistoryEntry, NackReason, RectPx, SafetyOutcome, SafetyTier, ServerEvent,
-    SessionCapabilities, StageTimings,
+    SessionCapabilities, StageTimings, TrackedTarget,
 };
 pub use frame::{
     AudioOpusPayload, ContextFrame, CursorCropPayload, ENVELOPE_HEADER_LEN, Envelope,

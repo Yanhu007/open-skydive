@@ -466,6 +466,7 @@ impl DesktopCommandHandle {
                 mode,
                 steer,
                 partial: false,
+                visual_control: false,
                 target_os: Some(std::env::consts::OS.to_owned()),
                 desktop_state: None,
             })
@@ -594,6 +595,7 @@ impl DesktopSessionController {
                 mode,
                 steer,
                 partial: false,
+                visual_control: false,
                 target_os: Some(std::env::consts::OS.to_owned()),
                 desktop_state: None,
             })

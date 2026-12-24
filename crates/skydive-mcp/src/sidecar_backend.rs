@@ -180,6 +180,7 @@ impl SidecarMcpBackend {
                 mode,
                 steer: false,
                 partial: false,
+                visual_control: false,
                 target_os: Some(std::env::consts::OS.to_owned()),
                 desktop_state: None,
             })

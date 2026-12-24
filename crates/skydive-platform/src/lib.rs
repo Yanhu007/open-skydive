@@ -30,6 +30,7 @@ pub mod settlement;
 pub mod speech;
 pub mod trace_log;
 pub mod traits;
+mod visual_control;
 pub mod voice;
 #[cfg(target_os = "windows")]
 pub mod windows;

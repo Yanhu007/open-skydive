@@ -233,6 +233,7 @@ pub async fn run_local_sidecar_ttfa_benchmark() -> Duration {
             mode: ExecutionMode::Act,
             steer: false,
             partial: false,
+            visual_control: false,
             target_os: None,
             desktop_state: None,
         })
@@ -423,7 +424,7 @@ mod tests {
 
     mod executor {
         use std::sync::Mutex;
-        use std::sync::atomic::Ordering;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         use skydive_platform::{
             AccessibilityProvider, AccessibilitySnapshot, CapturedRgbaFrame, ClientExecutor,
@@ -459,6 +460,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(format!("move({x:.0},{y:.0})"));
+                self.moved.notify_one();
                 Ok(())
             }
             fn click(&self, _b: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError> {
@@ -1200,6 +1202,408 @@ mod tests {
             assert_eq!(*injector.events.lock().unwrap(), ["press(Space)"]);
         }
 
+        struct MovingPatch {
+            x: AtomicUsize,
+            samples: tokio::sync::mpsc::UnboundedSender<usize>,
+        }
+        impl ScreenCaptureProvider for MovingPatch {
+            fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+                let center = self.x.load(Ordering::Acquire);
+                let mut rgba = vec![0; 161 * 97 * 4];
+                for y in 42..=54 {
+                    for x in center - 6..=center + 6 {
+                        let i = (y * 161 + x) * 4;
+                        rgba[i..i + 4].copy_from_slice(&[240, 50, 110, 255]);
+                    }
+                }
+                self.samples.send(center).unwrap();
+                Ok(CapturedRgbaFrame {
+                    display_id,
+                    width: 161,
+                    height: 97,
+                    rgba,
+                    capture_ntp_ms: skydive_platform::current_unix_ms(),
+                })
+            }
+        }
+        async fn acquire_moving_patch(
+            scene: &MovingPatch,
+            reads: &mut tokio::sync::mpsc::UnboundedReceiver<usize>,
+            injector: &RecordingInjector,
+            server: &mut ServerTransport,
+        ) -> skydive_proto::TrackedTarget {
+            assert!(matches!(
+                server.recv_event().await,
+                Some(ClientEvent::InputTextAppend {
+                    visual_control: true,
+                    ..
+                })
+            ));
+            let start = server.try_take_screen_frame().unwrap();
+            for x in [50, 60, 70, 80] {
+                scene.x.store(x, Ordering::Release);
+                while tokio::time::timeout(Duration::from_millis(500), reads.recv())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "motion buffer did not see {x}, elapsed {} ms",
+                            skydive_platform::current_unix_ms()
+                                .saturating_sub(start.capture_ntp_ms)
+                        )
+                    })
+                    .unwrap()
+                    != x
+                {}
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let mut track = ready(
+                1,
+                CommandBody::Track {
+                    point: Point::new(250.0, 500.0),
+                },
+            );
+            if let ServerEvent::ComputerCommands { updates, .. } = &mut track {
+                updates[0].input_video_capture_ntp_ms = start.capture_ntp_ms;
+            }
+            server.send_event(track).await.unwrap();
+            tokio::select! {
+                () = injector.moved.notified() => {},
+                event = server.recv_event() => panic!("unexpected track response {event:?}"),
+            }
+            assert_eq!(*injector.events.lock().unwrap(), ["move(960,540)"]);
+            server.send_event(boundary(1)).await.unwrap();
+            let Some(ClientEvent::ComputerCommandResults { results, .. }) =
+                tokio::time::timeout(Duration::from_millis(700), server.recv_event())
+                    .await
+                    .expect("missing first boundary")
+            else {
+                panic!("expected track result")
+            };
+            let target = results[0].tracked_target.unwrap();
+            assert_eq!(target.point, Point::new(500.0, 500.0));
+            assert_eq!(
+                target.capture_ntp_ms,
+                server.try_take_screen_frame().unwrap().capture_ntp_ms
+            );
+            target
+        }
+
+        #[tokio::test]
+        async fn tracking_catches_up_before_moving_and_follows_while_the_model_is_busy() {
+            let (samples, mut reads) = tokio::sync::mpsc::unbounded_channel();
+            let scene = Arc::new(MovingPatch {
+                x: AtomicUsize::new(40),
+                samples,
+            });
+            let injector = Arc::new(RecordingInjector::default());
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig {
+                    visual_control: true,
+                    ..Default::default()
+                },
+                mapper(),
+                injector.clone(),
+                None,
+                Some(scene.clone()),
+            )
+            .with_isolated_desktop();
+            let (mut client, mut server) = in_memory_pair(8);
+            let producer = async {
+                let target = acquire_moving_patch(&scene, &mut reads, &injector, &mut server).await;
+                // No second model command is sent until the object has moved twice more.
+                for x in [90, 100] {
+                    scene.x.store(x, Ordering::Release);
+                    tokio::time::timeout(Duration::from_millis(600), injector.moved.notified())
+                        .await
+                        .unwrap_or_else(|_| {
+                            panic!(
+                                "missed target at {x}: {:?}",
+                                injector.events.lock().unwrap()
+                            )
+                        });
+                }
+                server
+                    .send_event(ready(
+                        2,
+                        CommandBody::Click {
+                            button: MouseButton::Left,
+                            point: Some(target.point),
+                        },
+                    ))
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    tokio::time::timeout(Duration::from_millis(700), server.recv_event())
+                        .await
+                        .expect("missing stale decision rejection"),
+                    Some(ClientEvent::ComputerInputNack {
+                        reason: skydive_proto::NackReason::StaleFrame,
+                        ..
+                    })
+                ));
+                server
+                    .send_event(ServerEvent::SessionClosed {
+                        code: "stop".into(),
+                        reason: "user".into(),
+                        message: "End".into(),
+                    })
+                    .await
+                    .unwrap();
+            };
+            let (outcome, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(
+                    executor.run_goal(&mut client, "Follow the marker", ExecutionMode::Act, 5),
+                    producer
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(outcome.status, ExecutorStatus::PausedByUser);
+            assert_eq!(
+                *injector.events.lock().unwrap(),
+                ["move(960,540)", "move(1079,540)", "move(1199,540)"]
+            );
+        }
+
+        #[tokio::test]
+        async fn retiring_a_track_fences_pointer_updates_before_the_ordered_marker() {
+            let (samples, mut reads) = tokio::sync::mpsc::unbounded_channel();
+            let scene = Arc::new(MovingPatch {
+                x: AtomicUsize::new(40),
+                samples,
+            });
+            let injector = Arc::new(RecordingInjector::default());
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig {
+                    visual_control: true,
+                    ..Default::default()
+                },
+                mapper(),
+                injector.clone(),
+                None,
+                Some(scene.clone()),
+            )
+            .with_isolated_desktop();
+            let (mut client, mut server) = in_memory_pair(8);
+            let producer = async {
+                acquire_moving_patch(&scene, &mut reads, &injector, &mut server).await;
+                server.retire_through(1);
+                scene.x.store(90, Ordering::Release);
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(160), injector.moved.notified())
+                        .await
+                        .is_err()
+                );
+                server
+                    .send_event(ServerEvent::SessionClosed {
+                        code: "stop".into(),
+                        reason: "user".into(),
+                        message: "End".into(),
+                    })
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(
+                    executor.run_goal(&mut client, "Follow", ExecutionMode::Act, 5),
+                    producer
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.status, ExecutorStatus::PausedByUser);
+            assert_eq!(*injector.events.lock().unwrap(), ["move(960,540)"]);
+        }
+
+        struct Indicator {
+            injector: Arc<RecordingInjector>,
+            reads: AtomicUsize,
+            sustained: bool,
+            second_transition: bool,
+        }
+        impl ScreenCaptureProvider for Indicator {
+            fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+                let mut frame = StaticCapture.capture_display(display_id)?;
+                // An unrelated, already illuminated part of the region is never a trigger.
+                for x in 28..=35 {
+                    let i = (28 * 64 + x) * 4;
+                    frame.rgba[i..i + 3].copy_from_slice(&[10, 220, 40]);
+                }
+                Ok(frame)
+            }
+            fn capture_fresh(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+                let mut frame = self.capture_display(display_id)?;
+                let events = self.injector.events.lock().unwrap();
+                if events.iter().any(|s| s == "up(A)") {
+                    let n = self.reads.fetch_add(1, Ordering::AcqRel);
+                    if n == 1 || self.sustained && n >= 3 {
+                        for x in 28..=35 {
+                            let i = (32 * 64 + x) * 4;
+                            frame.rgba[i..i + 3].copy_from_slice(&[10, 220, 40]);
+                        }
+                    }
+                    // A cue that predates the tap must not authorize the follow-up.
+                    if !self.second_transition || events.iter().any(|s| s == "press(Space)") {
+                        for x in 28..=35 {
+                            let i = (34 * 64 + x) * 4;
+                            frame.rgba[i..i + 3].copy_from_slice(&[230, 190, 10]);
+                        }
+                    }
+                }
+                Ok(frame)
+            }
+        }
+        #[tokio::test]
+        async fn cue_tap_waits_for_stable_evidence_after_a_gesture_and_discards_the_tail() {
+            for (sustained, second_transition) in [(true, true), (true, false), (false, false)] {
+                let injector = Arc::new(RecordingInjector::default());
+                let scene = Arc::new(Indicator {
+                    injector: injector.clone(),
+                    reads: AtomicUsize::new(0),
+                    sustained,
+                    second_transition,
+                });
+                let at_tap = Arc::new(AtomicUsize::new(0));
+                let marker = at_tap.clone();
+                let mut executor = ClientExecutor::new(
+                    ExecutorConfig {
+                        visual_control: true,
+                        max_settle_wait_ms: 120,
+                        ..Default::default()
+                    },
+                    mapper(),
+                    injector.clone(),
+                    None,
+                    Some(scene.clone()),
+                )
+                .with_isolated_desktop()
+                .with_event_observer(Arc::new(move |e| {
+                    if matches!(
+                        e,
+                        skydive_platform::ExecutorEvent::Applied(CommandBody::KeyOnCue {
+                            hold_ms: None,
+                            ..
+                        })
+                    ) {
+                        marker.store(scene.reads.load(Ordering::Acquire), Ordering::Release);
+                    }
+                }));
+                let steps = [
+                    "drag 100,100 150,120",
+                    "hold A",
+                    "sleep 80",
+                    "release",
+                    "press Space when green 420,420 580,580 400",
+                    "hold B 100 when yellow 420,420 580,580 300",
+                    "press Tab",
+                ]
+                .map(|s| skydive_proto::parse_dsl_line(s).unwrap().unwrap());
+                let runner = ScriptedTurnRunner::new(vec![
+                    steps.to_vec(),
+                    vec![CommandBody::Done {
+                        summary: "Observed".into(),
+                    }],
+                ]);
+                let (mut client, server) = in_memory_pair(16);
+                let actor = tokio::spawn(
+                    SessionActor::new(SessionConfig::sidecar("cue"), server, Arc::new(runner))
+                        .run(),
+                );
+                let result = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    executor.run_goal(&mut client, "Coordinate movement", ExecutionMode::Act, 5),
+                )
+                .await
+                .unwrap();
+                drop(client);
+                actor.await.unwrap().unwrap();
+                assert_eq!(
+                    injector.drag.lock().unwrap().last().unwrap().0,
+                    DragPhase::Up
+                );
+                let events = injector.events.lock().unwrap();
+                if second_transition {
+                    assert_eq!(
+                        *events,
+                        ["down(A)", "up(A)", "press(Space)", "down(B)", "up(B)"]
+                    );
+                    assert!(at_tap.load(Ordering::Acquire) >= 5);
+                } else if sustained {
+                    assert_eq!(*events, ["down(A)", "up(A)", "press(Space)"]);
+                } else {
+                    assert_eq!(*events, ["down(A)", "up(A)"]);
+                }
+                if !second_transition {
+                    assert!(
+                        result
+                            .trace
+                            .iter()
+                            .any(|t| t.contains("visual cue not confirmed"))
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn stopping_a_conditional_hold_releases_it_without_waiting_for_its_duration() {
+            let injector = Arc::new(RecordingInjector::default());
+            let source = Arc::new(Indicator {
+                injector: injector.clone(),
+                reads: AtomicUsize::new(0),
+                sustained: true,
+                second_transition: false,
+            });
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig {
+                    visual_control: true,
+                    ..Default::default()
+                },
+                mapper(),
+                injector.clone(),
+                None,
+                Some(source),
+            )
+            .with_isolated_desktop();
+            let steps = [
+                "hold A",
+                "release",
+                "hold B 2800 when green 420,420 580,580 1000",
+            ]
+            .map(|s| skydive_proto::parse_dsl_line(s).unwrap().unwrap());
+            let runner = ScriptedTurnRunner::new(vec![steps.to_vec()]);
+            let (mut client, server) = in_memory_pair(16);
+            let controls = client.control_sender();
+            let actor = tokio::spawn(
+                SessionActor::new(SessionConfig::sidecar("stop-cue"), server, Arc::new(runner))
+                    .run(),
+            );
+            let stop = async {
+                loop {
+                    injector.down.notified().await;
+                    if injector.held.lock().unwrap().as_deref() == Some("B") {
+                        break;
+                    }
+                }
+                controls.send(ClientEvent::SessionStop).await.unwrap();
+                Instant::now()
+            };
+            let (result, stopped) = tokio::time::timeout(Duration::from_secs(4), async {
+                tokio::join!(
+                    executor.run_goal(&mut client, "Watch", ExecutionMode::Act, 5),
+                    stop
+                )
+            })
+            .await
+            .unwrap();
+            assert!(stopped.elapsed() < Duration::from_millis(300));
+            assert_eq!(result.status, ExecutorStatus::PausedByUser);
+            assert_eq!(
+                *injector.events.lock().unwrap(),
+                ["down(A)", "up(A)", "down(B)", "up(B)"]
+            );
+            actor.await.unwrap().unwrap();
+        }
+
         #[tokio::test]
         async fn moving_target_requires_a_new_decision_before_click_at_native_cursor() {
             struct MovingTarget;
@@ -1362,6 +1766,7 @@ mod tests {
                         mode: ExecutionMode::Act,
                         steer: true,
                         partial: false,
+                        visual_control: false,
                         target_os: None,
                         desktop_state: None,
                     })

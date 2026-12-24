@@ -14,7 +14,7 @@ use skydive_guardian::{ActionContext, GuardianEngine};
 use skydive_proto::{
     AxDiffTracker, ClientEvent, CommandBody, CommandUpdate, CommandUpdateOp, InspectScope,
     MouseButton, Point, ReasoningEffort, SafetyOutcome, SafetyTier, ScreenFramePayload,
-    ServerEvent, ServerMode, SessionCapabilities, format_ax_diff, format_dsl_line,
+    ServerEvent, ServerMode, SessionCapabilities, TrackedTarget, format_ax_diff, format_dsl_line,
 };
 use skydive_transport::{ServerTransport, TransportError};
 use tokio::sync::mpsc;
@@ -243,6 +243,36 @@ impl SessionState {
     }
 }
 
+#[derive(Debug, Default)]
+struct VisualControl {
+    enabled: bool,
+    pending: Option<TrackedTarget>,
+}
+
+impl VisualControl {
+    fn take_for(&mut self, frame: Option<&ScreenFramePayload>) -> (bool, Option<TrackedTarget>) {
+        let pending = self.pending.take();
+        let Some(frame) = frame.filter(|f| {
+            self.enabled
+                && !f.webp_bytes.is_empty()
+                && f.frame_generation != 0
+                && f.capture_ntp_ms != 0
+        }) else {
+            return (false, None);
+        };
+        let target = pending.filter(|t| {
+            t.capture_ntp_ms == frame.capture_ntp_ms
+                && t.frame_generation == frame.frame_generation
+                && t.display_id == frame.display_id
+                && (0.0..=1000.0).contains(&t.point.x)
+                && (0.0..=1000.0).contains(&t.point.y)
+                && t.velocity.x.is_finite()
+                && t.velocity.y.is_finite()
+        });
+        (true, target)
+    }
+}
+
 /// Stateful per-session orchestrator actor.
 #[derive(Debug)]
 pub struct SessionActor {
@@ -257,6 +287,7 @@ pub struct SessionActor {
     instant_router: InstantRouter,
     prefix: Option<ConversationPrefix>,
     prev_keyframe: Option<ScreenFramePayload>,
+    visual: VisualControl,
     latest_action_ctx: ActionContext,
     ax_diff_tracker: AxDiffTracker,
     pending_inspect_summary: Option<String>,
@@ -300,6 +331,7 @@ impl SessionActor {
             instant_router: InstantRouter::for_current_os(),
             prefix: None,
             prev_keyframe: None,
+            visual: VisualControl::default(),
             latest_action_ctx: ActionContext::default(),
             ax_diff_tracker: AxDiffTracker::new(),
             pending_inspect_summary: None,
@@ -365,6 +397,7 @@ impl SessionActor {
 
     fn clear_pending_batch(&mut self) {
         self.guardian.cancel_pending();
+        self.visual.pending = None;
         self.held_telemetry = None;
         self.pending_inspects.clear();
         self.last_turn_dsl.clear();
@@ -429,6 +462,7 @@ impl SessionActor {
                     mode,
                     steer,
                     partial,
+                    visual_control,
                     target_os,
                 } => {
                     self.submission_seq += 1;
@@ -464,6 +498,8 @@ impl SessionActor {
                         prefix.append_steer(&text);
                     } else {
                         self.prev_keyframe = None;
+                        self.visual.enabled =
+                            visual_control && mode == skydive_proto::ExecutionMode::Act;
                         let mut goal = text.clone();
                         if let Some(state) = desktop_state {
                             goal.push_str("\n[Desktop state: ");
@@ -554,6 +590,9 @@ impl SessionActor {
                         }
                     }
                     self.clear_pending_batch();
+                    if self.visual.enabled && results.iter().all(|r| r.ok) {
+                        self.visual.pending = results.last().and_then(|r| r.tracked_target);
+                    }
                     self.state = if self.goal_completed {
                         SessionState::Idle
                     } else {
@@ -773,6 +812,7 @@ impl SessionActor {
         let curr_webp = frame
             .as_ref()
             .map_or_else(Bytes::new, |f| f.webp_bytes.clone());
+        let (visual_control, tracked_target) = self.visual.take_for(frame);
         let crop_webp = self
             .transport
             .try_take_cursor_crop()
@@ -820,7 +860,7 @@ impl SessionActor {
                 && prefix.reasoning_effort() == ReasoningEffort::Low
                 && self.pending_inspect_summary.is_none()
                 && crop_webp.is_none();
-            let static_turn = routine && context_frames.is_empty();
+            let static_turn = routine && context_frames.is_empty() && tracked_target.is_none();
             let speech_anchor = context_frames.iter().any(|frame| frame.speech_onset);
             let refresh_stalled_motion = self.policy == TurnPolicy::Adaptive
                 && routine
@@ -847,6 +887,8 @@ impl SessionActor {
             self.last_turn_truncated_count = 0;
             let prev = previous.as_ref().filter(|_| !single_frame);
             let tail = TemporalVisionBundle {
+                visual_control,
+                tracked_target,
                 capture_ntp_ms,
                 prev_capture_ntp_ms: prev.map(|(ts, _)| *ts),
                 context_frames: if single_frame {
@@ -876,6 +918,8 @@ impl SessionActor {
             let mut saw_inspect = false;
             let mut saw_non_inspect = false;
             let mut saw_mutating_action = false;
+            let mut positioning = false;
+            let mut awaiting_cue_followup = false;
             let mut saw_local_verify = false;
             let mut saw_nav_action = false;
             let mut saw_non_nav_edit = false;
@@ -962,7 +1006,7 @@ impl SessionActor {
                         // A lone wait on a moving screen needs new pixels. An immediately
                         // following action can still form a batch; never cut a held gesture.
                         let motion_wait = matches!(cmd, CommandBody::Sleep { .. })
-                            && !context_frames.is_empty()
+                            && (!context_frames.is_empty() || tracked_target.is_some())
                             && !speech_anchor
                             && !saw_inspect
                             && !saw_mutating_action;
@@ -975,6 +1019,37 @@ impl SessionActor {
                         // app/window-launch boundary, drop speculative trailing commands so the
                         // model observes the settled screenshot before continuing.
                         if batch_truncated {
+                            truncated_commands_dropped = true;
+                            continue;
+                        }
+                        if cmd.requires_visual_control() && !visual_control {
+                            parse_errors.push(
+                                "Visual controls are unavailable on this client or frame.".into(),
+                            );
+                            batch_truncated = true;
+                            continue;
+                        }
+                        // A gesture can be followed by a cue-gated tap, but a blind
+                        // activation or a new anchor needs a new observation first.
+                        if (awaiting_cue_followup
+                            && !matches!(
+                                cmd,
+                                CommandBody::KeyOnCue {
+                                    hold_ms: Some(_),
+                                    ..
+                                }
+                            ))
+                            || (matches!(cmd, CommandBody::Track { .. }) && saw_non_inspect)
+                            || (positioning
+                                && matches!(
+                                    cmd,
+                                    CommandBody::Press { .. }
+                                        | CommandBody::Click { .. }
+                                        | CommandBody::ClickElement { .. }
+                                        | CommandBody::Hotkey { .. }
+                                ))
+                        {
+                            batch_truncated = true;
                             truncated_commands_dropped = true;
                             continue;
                         }
@@ -1181,16 +1256,31 @@ impl SessionActor {
                         match decision.outcome {
                             SafetyOutcome::Allowed => {
                                 let inspecting = matches!(cmd, CommandBody::Inspect);
+                                let visual_boundary = cmd.requires_visual_control();
+                                awaiting_cue_followup =
+                                    matches!(cmd, CommandBody::KeyOnCue { hold_ms: None, .. });
+                                positioning |= visual_control
+                                    && matches!(
+                                        cmd,
+                                        CommandBody::Drag { .. } | CommandBody::Hold { .. }
+                                    );
                                 self.emit_ready_command(cmd, capture_ntp_ms, frame_generation)
                                     .await?;
-                                if inspecting || motion_wait {
+                                if awaiting_cue_followup {
+                                    // Give the model time to finish the optional conditional
+                                    // follow-up while the client is watching for the first cue.
+                                    observation_deadline =
+                                        Some(tokio::time::Instant::now() + Duration::from_secs(1));
+                                } else if inspecting || motion_wait || visual_boundary {
                                     observation_deadline.get_or_insert_with(|| {
                                         tokio::time::Instant::now() + OBSERVATION_DRAIN_GRACE
                                     });
                                 } else {
                                     observation_deadline = None;
                                 }
-                                if triggers_boundary_after_emit {
+                                if triggers_boundary_after_emit
+                                    || (visual_boundary && !awaiting_cue_followup)
+                                {
                                     batch_truncated = true;
                                 }
                             }
@@ -1231,6 +1321,9 @@ impl SessionActor {
                     }
                     StreamedTurnItem::ParseError(err) => {
                         tracing::warn!(error = %err, "skipping malformed DSL line from upstream stream");
+                        if visual_control {
+                            batch_truncated = true;
+                        }
                         if parse_errors.len() < 3 {
                             parse_errors.push(err.to_string());
                         }
@@ -1363,6 +1456,7 @@ impl SessionActor {
                 | CommandBody::Text { .. }
                 | CommandBody::TextElement { .. }
                 | CommandBody::Press { .. }
+                | CommandBody::KeyOnCue { .. }
                 | CommandBody::Hold { .. }
                 | CommandBody::Hotkey { .. }
                 | CommandBody::Drag { .. }

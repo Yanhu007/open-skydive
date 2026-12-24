@@ -86,6 +86,7 @@ mod tests {
                 mode: ExecutionMode::Act,
                 steer: false,
                 partial: false,
+                visual_control: false,
                 target_os: None,
                 desktop_state: None,
             })
@@ -152,6 +153,7 @@ mod tests {
                 mode: ExecutionMode::Act,
                 steer: true,
                 partial: false,
+                visual_control: false,
                 target_os: None,
                 desktop_state: None,
             })
@@ -244,6 +246,7 @@ mod tests {
                 mode: ExecutionMode::Act,
                 steer: false,
                 partial: false,
+                visual_control: false,
                 target_os: None,
                 desktop_state: None,
             })
@@ -270,6 +273,7 @@ mod tests {
                     command_id: "cmd-1".to_owned(),
                     ok: true,
                     snapped_point: None,
+                    tracked_target: None,
                     error: None,
                     timing: CommandTiming::default(),
                 }],
@@ -294,6 +298,7 @@ mod tests {
                     command_id: "cmd-2".to_owned(),
                     ok: true,
                     snapped_point: None,
+                    tracked_target: None,
                     error: None,
                     timing: CommandTiming::default(),
                 }],
@@ -332,6 +337,7 @@ mod tests {
                 mode: ExecutionMode::Act,
                 steer: false,
                 partial: false,
+                visual_control: false,
                 target_os: None,
                 desktop_state: None,
             })
@@ -382,6 +388,7 @@ mod tests {
                 mode: ExecutionMode::Act,
                 steer: false,
                 partial: false,
+                visual_control: false,
                 target_os: None,
                 desktop_state: Some("frontmost=Browser | visible_windows=Editor, Calendar".into()),
             })
@@ -486,6 +493,7 @@ mod tests {
                 mode: ExecutionMode::Act,
                 steer,
                 partial: false,
+                visual_control: false,
                 target_os: None,
                 desktop_state: None,
             }
@@ -718,6 +726,133 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
+        async fn track_is_a_boundary_and_only_a_matching_observation_gets_motion() {
+            use skydive_proto::{CommandExecutionResult, TrackedTarget};
+            for sensor_time in [40, 41] {
+                let (runner, mut turns) = mpsc::unbounded_channel();
+                let (mut client, server) = in_memory_pair(16);
+                let actor = SessionActor::new(
+                    SessionConfig::sidecar("track").with_instant_router(false),
+                    server,
+                    Arc::new(GatedRunner(runner)),
+                );
+                let task = tokio::spawn(actor.run());
+                let _ = client.recv_event().await;
+                client.push_screen_frame(frame(20, 1));
+                let mut input = voice_input(false);
+                if let ClientEvent::InputTextAppend { visual_control, .. } = &mut input {
+                    *visual_control = true;
+                }
+                client.send_event(input).await.unwrap();
+                let _ = client.recv_event().await;
+                let mut first = turns.recv().await.unwrap();
+                assert!(first.observation.visual_control);
+                assert!(first.observation.tracked_target.is_none());
+                for cmd in [
+                    CommandBody::Track {
+                        point: Point::new(240.0, 500.0),
+                    },
+                    CommandBody::Click {
+                        button: MouseButton::Left,
+                        point: None,
+                    },
+                ] {
+                    first
+                        .commands
+                        .send(StreamedTurnItem::Command(cmd))
+                        .await
+                        .unwrap();
+                }
+                let Some(ServerEvent::ComputerCommands { batch_seq, updates }) =
+                    client.recv_event().await
+                else {
+                    panic!("expected a track command")
+                };
+                assert!(matches!(
+                    updates[0].command,
+                    Some(CommandBody::Track { .. })
+                ));
+                assert!(matches!(
+                    timeout(Duration::from_secs(1), client.recv_event())
+                        .await
+                        .unwrap(),
+                    Some(ServerEvent::TelemetryFrame { .. })
+                ));
+                first.release.closed().await;
+                client.push_screen_frame(frame(40, 1));
+                let measured = TrackedTarget {
+                    capture_ntp_ms: sensor_time,
+                    frame_generation: 1,
+                    display_id: 0,
+                    point: Point::new(430.0, 500.0),
+                    velocity: Point::new(120.0, 0.0),
+                };
+                client
+                    .send_event(ClientEvent::ComputerCommandResults {
+                        batch_seq,
+                        settled_in_ms: 20,
+                        results: vec![CommandExecutionResult {
+                            command_id: updates[0].id.clone(),
+                            ok: true,
+                            error: None,
+                            snapped_point: None,
+                            tracked_target: Some(measured),
+                            timing: skydive_proto::CommandTiming::default(),
+                        }],
+                    })
+                    .await
+                    .unwrap();
+                let next = turns.recv().await.unwrap();
+                assert_eq!(
+                    next.observation.tracked_target,
+                    (sensor_time == 40).then_some(measured)
+                );
+                client.send_event(ClientEvent::SessionStop).await.unwrap();
+                task.await.unwrap().unwrap();
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn blind_tap_after_positioning_requires_a_new_decision_only_when_opted_in() {
+            for enabled in [false, true] {
+                let (mut client, server) = in_memory_pair(16);
+                let runner = ScriptedTurnRunner::new(vec![vec![
+                    CommandBody::Drag {
+                        from: Point::new(150.0, 340.0),
+                        to: Point::new(330.0, 390.0),
+                    },
+                    CommandBody::Press { key: "Tab".into() },
+                ]]);
+                let task = tokio::spawn(
+                    SessionActor::new(
+                        SessionConfig::sidecar("position").with_instant_router(false),
+                        server,
+                        Arc::new(runner),
+                    )
+                    .run(),
+                );
+                let _ = client.recv_event().await;
+                client.push_screen_frame(frame(10, 1));
+                let mut input = voice_input(false);
+                if let ClientEvent::InputTextAppend { visual_control, .. } = &mut input {
+                    *visual_control = enabled;
+                }
+                client.send_event(input).await.unwrap();
+                let _ = client.recv_event().await;
+                let mut executed = Vec::new();
+                while let Some(ServerEvent::ComputerCommands { updates, .. }) =
+                    client.recv_event().await
+                {
+                    executed.extend(updates.into_iter().filter_map(|item| item.command));
+                }
+                assert!(matches!(executed[0], CommandBody::Drag { .. }));
+                assert_eq!(executed.len(), if enabled { 1 } else { 2 });
+                client.send_event(ClientEvent::SessionStop).await.unwrap();
+                task.await.unwrap().unwrap();
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
         async fn motion_wait_stops_a_stalled_trailer_but_does_not_cut_a_held_key() {
             let (runner, mut turns) = mpsc::unbounded_channel();
             let (mut client, server) = in_memory_pair(16);
@@ -853,6 +988,7 @@ mod tests {
                         command_id: id,
                         ok: true,
                         snapped_point: None,
+                        tracked_target: None,
                         error: None,
                         timing: skydive_proto::CommandTiming::default(),
                     }],
@@ -1123,6 +1259,7 @@ mod tests {
                 mode: ExecutionMode::Act,
                 steer: false,
                 partial: false,
+                visual_control: false,
                 target_os: Some("windows".to_owned()),
                 desktop_state: None,
             })
@@ -1183,6 +1320,7 @@ mod tests {
                 mode: ExecutionMode::Act,
                 steer: false,
                 partial: false,
+                visual_control: false,
                 target_os: Some("windows".to_owned()),
                 desktop_state: None,
             })
@@ -1256,6 +1394,7 @@ mod tests {
                 mode: ExecutionMode::Act,
                 steer: false,
                 partial: false,
+                visual_control: false,
                 target_os: Some("windows".to_owned()),
                 desktop_state: None,
             })
@@ -1318,6 +1457,7 @@ mod tests {
                 mode: ExecutionMode::Act,
                 steer: false,
                 partial: false,
+                visual_control: false,
                 target_os: Some("linux".to_owned()),
                 desktop_state: None,
             })
@@ -1434,6 +1574,7 @@ mod tests {
                 mode: ExecutionMode::Act,
                 steer: false,
                 partial: false,
+                visual_control: false,
                 target_os: Some("windows".to_owned()),
                 desktop_state: None,
             })
@@ -1454,6 +1595,7 @@ mod tests {
                     command_id: "cmd-1".to_owned(),
                     ok: true,
                     snapped_point: None,
+                    tracked_target: None,
                     error: None,
                     timing: CommandTiming::default(),
                 }],
@@ -1531,6 +1673,7 @@ mod tests {
                 mode: ExecutionMode::Act,
                 steer: false,
                 partial: false,
+                visual_control: false,
                 target_os: Some("windows".to_owned()),
                 desktop_state: None,
             })
@@ -1603,6 +1746,7 @@ mod tests {
                 mode: ExecutionMode::Act,
                 steer: false,
                 partial: false,
+                visual_control: false,
                 target_os: Some("linux".to_owned()),
                 desktop_state: None,
             })
@@ -1674,6 +1818,7 @@ mod tests {
                 mode: ExecutionMode::Act,
                 steer: false,
                 partial: false,
+                visual_control: false,
                 target_os: Some("windows".to_owned()),
                 desktop_state: None,
             })
@@ -1776,6 +1921,7 @@ mod tests {
                 mode: ExecutionMode::Act,
                 steer: false,
                 partial: false,
+                visual_control: false,
                 target_os: Some("windows".to_owned()),
                 desktop_state: None,
             })
