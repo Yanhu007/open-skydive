@@ -190,7 +190,7 @@ pub(crate) struct MotionWindow {
     next: tokio::time::Instant,
     samples: VecDeque<CapturedRgbaFrame>,
     continuous: bool,
-    pub target: Option<TargetTrack>,
+    pub target: Option<Box<TargetTrack>>,
 }
 
 impl MotionWindow {
@@ -219,7 +219,7 @@ impl MotionWindow {
         reference: &CapturedRgbaFrame,
         point: Point,
     ) -> Result<TrackedTarget, PlatformError> {
-        let mut track = TargetTrack::new(reference, point, self.scope.generation)?;
+        let mut track = Box::new(TargetTrack::new(reference, point, self.scope.generation)?);
         for sample in &self.samples {
             track.sample(sample)?;
             tokio::task::yield_now().await;

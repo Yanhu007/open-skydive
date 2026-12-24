@@ -69,6 +69,7 @@ pub(crate) struct TargetTrack {
     dimensions: (u32, u32),
     started: u64,
     last_motion: u64,
+    tentative: Option<(u64, i64, i64)>,
     anchor: Point,
     moved: bool,
     pub measured: TrackedTarget,
@@ -115,6 +116,7 @@ impl TargetTrack {
             dimensions: (frame.width, frame.height),
             started: frame.capture_ntp_ms,
             last_motion: frame.capture_ntp_ms,
+            tentative: None,
             anchor: point,
             moved: false,
             measured: TrackedTarget {
@@ -138,6 +140,26 @@ impl TargetTrack {
 
     fn stationary(&self) -> bool {
         self.measured.capture_ntp_ms - self.last_motion >= 200
+    }
+
+    fn confirm_departure(&mut self, at: u64, dx: i64, dy: i64) -> bool {
+        // A single displacement from rest can be an occluder. Require a
+        // second distinct frame with a consistent direction before following.
+        let tentative = self.tentative.replace((at, dx, dy));
+        tentative.is_some_and(|(before, ax, ay)| {
+            let dot = ax * dx + ay * dy;
+            at > before && dot > 0 && (ax * dy - ay * dx).abs() * 2 <= dot
+        })
+    }
+
+    fn patch_error(&self, frame: &CapturedRgbaFrame, x: u32, y: u32) -> u32 {
+        let origin = ((y - RADIUS) * frame.width + x - RADIUS) as usize;
+        let error: u32 = self
+            .template
+            .iter()
+            .map(|&(offset, color)| difference(rgb(frame, origin + offset), color).min(255))
+            .sum();
+        error / u32::try_from(self.template.len()).expect("bounded template")
     }
 
     /// A brief occlusion can expose a look-alike moving in the other direction.
@@ -197,15 +219,7 @@ impl TargetTrack {
             u32::try_from((cross.abs() + travel / 2) / travel).expect("thumbnail offset")
         };
         let distance = |x: u32, y: u32| x.abs_diff(px) + y.abs_diff(py) + 4 * lateral(x, y);
-        let cost = |x: u32, y: u32| {
-            let origin = ((y - RADIUS) * frame.width + x - RADIUS) as usize;
-            let error: u32 = self
-                .template
-                .iter()
-                .map(|&(offset, color)| difference(rgb(frame, origin + offset), color).min(255))
-                .sum();
-            error / u32::try_from(self.template.len()).expect("bounded template") + distance(x, y)
-        };
+        let cost = |x: u32, y: u32| self.patch_error(frame, x, y) + distance(x, y);
         // Coarse search, then refine at sensor resolution. Competing matches
         // outside the winning neighborhood are not interchangeable targets.
         let mut candidates = Vec::new();
@@ -233,13 +247,23 @@ impl TargetTrack {
         let along = (i64::from(x) - i64::from(lx)) * dx + (i64::from(y) - i64::from(ly)) * dy;
         if residual > 76
             || lateral(x, y) > 8
-            || (self.stationary() && distance(x, y) > RADIUS / 2)
             || residual * 5 >= self.contrast * 4
             || (travel > 6 && along < -2 * travel)
             || rival.is_some_and(|(score, _, _)| score <= error + 4)
         {
             return Err(PlatformError::StaleTarget);
         }
+        if self.stationary()
+            && distance(x, y) > RADIUS / 2
+            && !self.confirm_departure(
+                frame.capture_ntp_ms,
+                i64::from(x) - i64::from(lx),
+                i64::from(y) - i64::from(ly),
+            )
+        {
+            return Err(PlatformError::StaleTarget);
+        }
+        self.tentative = None;
         let point = Point::new(
             x as f32 * 1000.0 / (frame.width - 1) as f32,
             y as f32 * 1000.0 / (frame.height - 1) as f32,
@@ -403,6 +427,9 @@ mod tests {
         assert!(!track.sample(&scene(400, &[(80, 48)])).unwrap());
         assert_eq!(track.measured.capture_ntp_ms, 400);
         assert!(track.moved_since_decision());
+        assert!(!track.sample(&scene(450, &[(80, 60)])).unwrap());
+        assert!(track.sample(&scene(500, &[(80, 68)])).unwrap());
+        assert_eq!(track.measured.capture_ntp_ms, 500);
     }
 
     #[test]
