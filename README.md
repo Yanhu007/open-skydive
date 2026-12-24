@@ -16,7 +16,7 @@ OpenAI's official `Skydive.app` demonstrated a step-change in interactive Comput
 
 - **Line-Streamed Action & Annotation DSL (25 Commands)**: One atomic command per line (`move`, `click`, `drag`, `scroll`, `text`, `press`, `hotkey`, `hold`, `release`, `sleep`, `open_app`, `focus_app`, `open_uri`, `verify_uia`, `inspect`, `confirm`, `done`, `label`, `box`, `circle`, `line`, `arrow`, `platter`, `ink`, `clear`). Actions dispatch on every completed newline token over persistent **`ws:/responses`** (with automatic HTTP/2 POST SSE fallback and `reasoning.effort: "low"` default, escalating to `medium` on `nack`/errors).
 - **Zero-Transcode `SkyLink v1` Transport & Zero-WebP Settlement**: 8-byte binary multiplexing envelope carrying ordered lossless control JSON alongside newest-frame-replacement WebP frames (`1280px` default) and `2×` cursor crops—eliminating H.264 encode/jitter/decode latency and YUV 4:2:0 text blur, with zero-WebP RGBA `16×16` dirty-tile settlement (`diff_rgba_frame`).
-- **Append-Only KV-Cache Prefix + Adaptive Tail Vision Bundle**: Historical turns retain compact deterministic action/outcome text with zero stale images (`prompt_cache_key: "open-skydive-v1"`). The active tail includes the current frame, the previous keyframe when available, and optional cursor crop and AX/UIA context.
+- **Append-Only KV-Cache Prefix + Adaptive Tail Vision Bundle**: Historical turns retain compact deterministic action/outcome text with zero stale images (`prompt_cache_key: "open-skydive-v1"`). The active tail distinguishes the current frame and optional cursor crop from the earlier keyframe, speech onset and time-spaced motion previews. Only the current screen is used for action coordinates.
 - **Dual-OS Native Acceleration & Zero Self-Occlusion**:
   - **Windows 11**: `DXGI Desktop Duplication + D3D11` 30 fps capture ring (with GDI fallback), `IUIAutomation` COM hit-testing (`< 1 ms` magnetic snap on controls `<= 160×64 px`), IME-immune `KEYEVENTF_UNICODE` + atomic clipboard fallback, and `WDA_EXCLUDEFROMCAPTURE`.
   - **macOS (`arm64`)**: `CoreGraphics` excluded-window capture + `NSWindowSharingNone`, magic-tagged `CGEvent` with 20-unit UTF-16 CJK chunking, `AXUIElement`, `CGEventTap` `< 5 ms` yield, and `NSApplicationActivationPolicyAccessory`.
@@ -177,8 +177,12 @@ cargo run -p skydive-lab --bin skydive-lab -- eval-waa --live --record-video
 ```
 
 See [replay inputs and metric definitions](./docs/design/evaluation-and-benchmarks.md#matched-realtime-replay),
-[offline scheduling measurements](./docs/research/miniskydive-realtime-comparison.md#matched-replay-in-open-skydive)
-and the separate [live text-instruction comparison on Skydive-Arena](./docs/research/miniskydive-realtime-comparison.md#text-instruction-trials-on-skydive-arena).
+[offline scheduling measurements](./docs/research/miniskydive-realtime-comparison.md#matched-replay-in-open-skydive),
+the [live text-instruction comparison on Skydive-Arena](./docs/research/miniskydive-realtime-comparison.md#text-instruction-trials-on-skydive-arena)
+and the [targeted A1 and E4 retest](./docs/research/miniskydive-realtime-comparison.md#targeted-a1-and-e4-retest).
+`SKYDIVE_MOTION_SAMPLING=1` on the client enables additional capture during
+model waits after motion or an idle wait. It is off by default and independent
+of the adaptive reasoning policy.
 
 | Benchmark Suite | Scope | Verified Baseline (`gpt-6.1-terra`) |
 | --- | --- | --- |

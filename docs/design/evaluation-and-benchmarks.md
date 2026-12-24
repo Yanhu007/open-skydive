@@ -119,6 +119,11 @@ has inspection context and cannot recursively trigger the same refresh.
 No profile removes safety checks. The offline pixel policy has
 fixed simulated model delays; it tests scheduling and request shape, not whether
 one reasoning effort or frame count makes a real model faster or more accurate.
+Set `SKYDIVE_MOTION_SAMPLING=1` on the executor to test additional in-flight
+sampling independently of the profiles. Report its setting for each cohort.
+Do not pool results across builds or count a failed task's time to settlement
+as completion time. For repeated scored rounds, report accuracy and total wall
+time per correct answer alongside latency on the jointly correct subset.
 
 **Reading the JSON.** Exit code 0 means every trial passed its oracle, 1 means
 at least one failed, and 2 is a setup or argument error. Inspect `samples` as well

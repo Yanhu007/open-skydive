@@ -18,8 +18,8 @@ To minimize Time-to-First-Action (TTFA) on Copilot `ws:/responses` (and HTTP/2 `
 | `focus #<id>` *(Stage 11.4)* | Focus compacted AX/UIA element `#<id>` semantically | Enables reliable background-first field targeting without cursor warping |
 | `press <Key>` | Single key tap (e.g., `Return`, `Tab`, `Escape`, `ArrowDown`) | Normalizes cross-platform key names (`CmdOrCtrl` -> `Cmd` / `Ctrl`); clears stale modifiers |
 | `hotkey <Mod+Key>` | Shortcut chord (e.g., `cmd+k`, `ctrl+shift+p`, `win+r`) | Checked by `Guardian` Tier-1 before injection |
-| `hold <KeyOrButton>` / `release` | `hold` is parsed but not injected by `ClientExecutor`; `release` requests input cleanup | Do not rely on a persistent key press. `drag` owns and releases its left-button press independently. |
-| `sleep <ms>` | Explicit bounded wait (`0..5000 ms` in the DSL) | The Rust client caps the wait at 350 ms and wakes on visual change. An idle wait does not start a full click-confirmation timeout. |
+| `hold <Key>` / `release` | Press one keyboard key until release within the current batch | Act mode only. Use `hotkey` for chords and `drag` for a held left button. |
+| `sleep <ms>` | Explicit bounded wait (`0..5000 ms` in the DSL) | Ordinary waits wake on visual change and are capped at 350 ms. During a key hold, motion does not shorten the requested wait; the five-second total hold limit still applies. |
 | `open_app "<app>"` | Launch or foreground a desktop application directly via OS shell | Faster and more reliable than visual launcher navigation |
 | `focus_app "<window_title>"` | Bring an existing visible window matching substring to foreground | Promotes occluded windows via Z-order (`AttachThreadInput` on Windows) |
 | `open_uri "<uri>"` | Open an OS URI or Settings deep-link (`ms-settings:...`, URLs) | Uses native `ShellExecuteW` on Windows without leaking keystrokes; auto-attaches UIA snapshot |
@@ -35,6 +35,18 @@ native events or ordered `RemoteControlAction::Drag` messages. Custom injectors
 without drag support return an explicit error instead of reporting a hover as a
 successful drag. A remote peer must support all three phases and release held
 buttons if its connection closes.
+
+For sustained input, emit `hold S`, `sleep 1000`, `release` on separate lines
+of **one** response. The executor starts the key-down immediately. Sleep and
+pointer operations can follow a hold; a second key, chord, text or application
+command requires release first. This prevents building unchecked shortcuts.
+The executor releases before a new batch, inspection, approval or terminal
+state, on error or cancellation, and when the running future is dropped. It
+also checks for human takeover, display changes and a five-second deadline
+while waiting for input from the model. The deadline includes generation time.
+Held keys use `InputInjector::hold_key` and `release_all` (remote `HoldKey` and
+`ReleaseAll`). A backend without hold support returns an error. A remote host
+must also release its own keys on disconnect.
 
 ### 1.2 Screen Overlay, Teaching & Ink Grammar
 
@@ -89,7 +101,13 @@ before the current frame discards unpaired previews. Sidecar replacement operate
 the current frame and its previews as a unit. Keep distinct chronological previews
 with a maximum edge of 320 px, matching display and generation, and a capture time
 strictly before the current image. A crop must match the current capture timestamp.
-The previous keyframe is suppressed across generation or display changes.
+The previous keyframe is suppressed across generation or display changes and
+when it would repeat or follow the earliest preview. The model sees ages
+relative to the current capture, not the wall clock of the server. A cursor
+crop is explicitly labeled as part of the current capture.
+`SKYDIVE_MOTION_SAMPLING=1` on the client can include thumbnails captured
+while waiting for a decision. It does not increase the three-preview wire
+limit, send live media to an in-flight request, or enable the adaptive policy.
 
 ### 2.2 Core Control Events (`skydive-proto::events`)
 
@@ -122,8 +140,11 @@ WebSocket response is discarded with its connection. This does not promise that 
 provider stops billing immediately.
 
 After dispatching `inspect`, the actor allows 250 ms for normal provider completion
-and socket reuse. If the old response is still generating, it is dropped rather
-than waiting for further actions based on the old screen. The ordered batch
+and socket reuse. The same grace applies to an observation-only `sleep` with
+motion previews and no speech anchor. Unlike `inspect`, a wait still permits
+an immediate action within the grace period. Waiting after a mutation (including
+a held key) does not start this timer. If the old response is still generating
+at expiry, it is dropped rather than blocking fresh evidence. The ordered batch
 still requires execution results. On this path `stage_timings.observation_cutoff_ms`
 records elapsed time since the turn began; zero TTFT and usage on that telemetry
 frame mean **unavailable**, not a zero-cost inference.

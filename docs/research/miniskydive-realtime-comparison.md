@@ -4,8 +4,9 @@
 [open-skydive at `ac1ae71`](https://github.com/Yanhu007/open-skydive/tree/ac1ae71dec446ff6b9a97d99b20284a3a28dbfbc),
 and the original [Skydive announcement](https://openai.com/index/meet-skydive/).
 The source comparison focuses on the macOS desktop paths. The
-[live text-instruction trials](#text-instruction-trials-on-skydive-arena) compare
-two builds of **this** client, not the three products head to head.
+[live text-instruction trials](#text-instruction-trials-on-skydive-arena) and
+[A1 and E4 retest](#targeted-a1-and-e4-retest) compare builds of **this** client,
+not the three products head to head.
 
 **Recommendation:** keep the Rust executor, SkyLink and Copilot `/responses`. Retire
 old work before starting new work, then overlap speech, visual observation and
@@ -311,7 +312,7 @@ quality remain unverified. No cross-product parity claim follows from these data
 
 ## Text-instruction trials on Skydive-Arena
 
-**The latest build reached the A1 results screen sooner in all four pairs,
+**The drag fix at `45b50bc` reached the A1 results screen sooner in all four pairs,
 but it answered fewer rounds correctly.** It also passed A2 in one of four trials
 and C2 in all four, where `main` had no passes. A shorter
 run, a faster correct answer and completing a previously blocked task are not
@@ -445,8 +446,9 @@ successful completion times.
 E4 exposed a separate limitation: the traces contained 34 `hold S` commands on
 `main` and 20 on the branch, but no key-down input reached the page. The
 [executor](https://github.com/Yanhu007/open-skydive/blob/45b50bc7e85d00000eb8d8a36cf0dd7f52979d1e/crates/skydive-platform/src/executor.rs#L1452-L1455)
-accepts `hold` without implementing a held key. The drag fix does not implement
-keyboard holds, and the browser adapter deliberately did not fill that gap.
+in that build accepted `hold` without implementing a held key. The browser
+adapter deliberately did not fill that gap. See the [retest after the keyboard
+fix](#targeted-a1-and-e4-retest).
 
 ### Policy experiments, not baseline results
 
@@ -517,3 +519,117 @@ Two isolated experiments clarify what can change independently of live model spe
   18.317 s. Adaptive requested fresh evidence once, sent only the correct key at
   12.180 s and used five attempts rather than four. This single scripted example
   demonstrates replacement and its cost, not a measured reduction in model latency.
+
+## Targeted A1 and E4 retest
+
+**The default build tied `main` on A1 accuracy and spent less time per correct
+answer in aggregate. The pair with a long delay on `main` contributed more
+than the entire net saving.** This is not evidence of a repeatable speedup.
+
+On December 23-24, 2026 we repeated the [text-and-pixels protocol](#text-instruction-trials-on-skydive-arena)
+on [the same Arena revision](https://github.com/MiG-NJU/MiniSkydive/tree/cfda1e9ccc6607627a0d1f816f83040b16af5dff/skydive-arena)
+with fresh runs of [`main` at `ac1ae71`](https://github.com/Yanhu007/open-skydive/tree/ac1ae71dec446ff6b9a97d99b20284a3a28dbfbc)
+and [`78caacd`](https://github.com/Yanhu007/open-skydive/tree/78caacd6bc1c63bbd40adf2f98f82a394b5c51bf).
+Both used `gpt-6.1-terra`, a warmed connection and the default policy. No
+earlier results are pooled here. Only A1 and E4 were repeated after these fixes.
+
+### A1: matched ladders with extra capture off
+
+| Pair | First build | `main`: seconds / correct / timeouts | `78caacd`: seconds / correct / timeouts |
+| --- | --- | ---: | ---: |
+| 1 | `main` | 140.032 / 2 / 0 | 150.354 / 2 / 0 |
+| 2 | Branch | 137.501 / 3 / 0 | 146.442 / 3 / 0 |
+| 3 | `main` | 159.943 / 3 / 0 | 145.985 / 1 / 0 |
+| 4 | Branch | 204.104 / 1 / 5 | 142.207 / 3 / 0 |
+
+Both answered **9/40** correctly. Mean submission-to-results time fell from
+**160.40 to 146.25 s** (8.8%), or **71.29 to 65.00 s per correct answer**
+including all mistakes and timeouts. Mean score rose from 167.25 to 190.00.
+Of the five baseline timeouts, four became wrong answers and one became correct.
+Only two matched picks were correct on both builds: `78caacd` was 1.318 s faster
+on one and 3.851 s slower on the other, measured from the official pick cue.
+
+In pair 4, the second baseline request took **124.426 s** to deliver its first
+parsed command. Its reported first-token time was 2.817 s. That clock is local
+to the [successful transport attempt](https://github.com/Yanhu007/open-skydive/blob/ac1ae71dec446ff6b9a97d99b20284a3a28dbfbc/crates/skydive-copilot/src/client.rs#L209-L240);
+the trace does not separate connection, retry and provider delays. This valid
+run stays in the totals.
+As a sensitivity check only, omitting **both** sides of pair 4 reverses the
+comparison: 145.83 vs 147.59 s per ladder and 8/30 vs 6/30 correct. The same
+ten scripts were repeated four times, not 40 independent problems.
+
+| A1 metric | `main` | `78caacd` |
+| --- | ---: | ---: |
+| Submission to first browser input, median | 2.787 s | 2.593 s |
+| First output, median / P95 | 1,495 / 2,230 ms | 1,503 / 3,167 ms |
+| Completed response to next request, median | 541.5 ms | 382 ms |
+| Request start to next request start, median | 2,385 ms | 2,264 ms |
+| Requests with reported TTFT / all attempts | 184 / 186 | 199 / 230 |
+| Image parts / pointer moves | 468 / 21 | 720 / 78 |
+| Mean pointer follow | 11.79% | 26.09% |
+
+The default client selected 191 post-action previews, a median 186 ms before
+the current frame. None of these requests had two motion previews. The model
+received relative times and tracking instructions on moving screens. More
+pointer movement and closer following are not proof of correct identification.
+There were 27 observation cutoffs: the last observed command was `inspect`
+in 17 cases and `sleep` in ten. Unfinished responses have no reported TTFT
+or usage; they are not free requests.
+
+### Separating sampling from waiting
+
+An initial [`22c6c7a`](https://github.com/Yanhu007/open-skydive/tree/22c6c7a31922cc18b69d22494b97563a0060c337)
+pilot stayed in the old response for 118.623 s after a `sleep 300` command.
+Eight rounds timed out. The [observation cutoff](../design/protocol-and-host-integration.md#23-interrupting-a-turn)
+now lets a passive wait on a moving screen end a stalled response after a
+250 ms grace period. This does not shorten a wait during a held gesture or
+bound the time to the first command.
+
+In a separate four-pair comparison, [`34b9cb1`](https://github.com/Yanhu007/open-skydive/tree/34b9cb107c65f4343c20e21c5c526341a29a1f80)
+also sampled during inference. It sent 298 previews, with two in 133 of 179
+requests. Compared with its own `main` runs, accuracy went from 7/40 to 6/40,
+timeouts from 8 to 13 and seconds per correct answer from 99.10 to 118.02.
+Two candidate executors stopped early without a recorded cause; the page
+continued to score and all timeouts count. One baseline executor also stopped
+early. The prompt and run window changed between builds, so this is not a
+one-variable ablation. Extra capture remains opt-in via `SKYDIVE_MOTION_SAMPLING=1`.
+
+In a separate no-model replay of the same waiting sequence, turning on extra
+capture in `78caacd` produced two previews in four of six requests. The oldest
+was 2.396 s before the current frame. This verifies that the next request can
+see changes during a wait, not that the model can track them correctly.
+
+### E4: keyboard delivery fixed, no successful sort
+
+We ran L1 baseline first and L2 branch first with the official `live-01` seed.
+The [official simulator](https://github.com/MiG-NJU/MiniSkydive/blob/cfda1e9ccc6607627a0d1f816f83040b16af5dff/skydive-arena/robot/simulation.js#L294-L334)
+scores final object positions. A belt can empty without a single correct sort.
+
+| Level / build | `hold` commands | Down/up pairs in Arena | Gripper closes / lifts | Sorted | End condition |
+| --- | ---: | ---: | ---: | ---: | --- |
+| L1 `main` | 15 | 0 | 1 / 0 | 0/3 | Three missed |
+| L1 `78caacd` | 3 | 3 | 1 / 0 | 0/3 | Three missed |
+| L2 `main` | 14 | 0 | 3 / 0 | 0/4 | Four missed |
+| L2 `78caacd` | 7 | 7 | 1 / 0 | 0/4 | Time limit; two missed, two pending |
+
+The branch delivered all ten holds (eight `S`, two `W`). Browser and Arena
+durations agreed within 1 ms; the median browser hold was 1,072.5 ms. In both
+branch runs the gripper closed and reopened **before** the first drag. On L1
+it closed 25.822 s after submission, reopened at 31.552 s and began dragging
+at 31.993 s. On L2 those times were 18.129, 21.890 and 24.612 s. Neither
+run closed the gripper again. The next problem is coordinating positioning
+and grasping as the target moves, not a missing key-down. Neither build
+passed either level, so there is no successful completion-time comparison.
+
+In separate fixed-input replays, both builds received the same recorded
+`hold S`, `sleep`, `release` sequence per level. `main` delivered no key-down;
+`78caacd` held for 1,003 and 1,501 ms against requests for 1,000 and 1,500 ms.
+The final gripper heights were 30 cm on `main` and 12 cm on the branch.
+These checks exercise the real executor with a page-local injector, not
+native OS input or independent task completion.
+
+The first L1 pair was excluded after macOS Secure Input interrupted the branch.
+The following L2 attempt stopped before submission. Both levels were run
+again in the original order after observation was available. The earlier
+`34b9cb1` experiment delivered 11/11 holds but also sorted 0/7 objects; its
+first L2 pair was repeated because a baseline request lacked a current image.
