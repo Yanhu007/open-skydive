@@ -193,8 +193,10 @@ drags can report an observed displacement, not just the pointer endpoint.
 An optional [one-step watch](./docs/design/protocol-and-host-integration.md#one-step-watch)
 also requires `SKYDIVE_FAST_MODEL=gpt-6-sol` or `gpt-5.4-nano` on the Copilot
 runner. It cannot click, type, approve or finish a task. In the
-[A1 and E4 experiment](./docs/research/miniskydive-realtime-comparison.md#visual-control-experiment),
-the branch answered more rounds correctly but did not finish the ladder faster.
+[live comparison and retest](./docs/research/miniskydive-realtime-comparison.md#live-one-step-watch-experiments),
+Sol returned no usable command before the deadline. These trials and the
+[earlier tracking experiment](./docs/research/miniskydive-realtime-comparison.md#visual-control-experiment)
+do not establish a repeatable speedup on correct answers. Both features remain off by default.
 
 | Benchmark Suite | Scope | Verified Baseline (`gpt-6.1-terra`) |
 | --- | --- | --- |

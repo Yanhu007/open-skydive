@@ -5,7 +5,8 @@
 and the original [Skydive announcement](https://openai.com/index/meet-skydive/).
 The source comparison focuses on the macOS desktop paths. The
 [live text-instruction trials](#text-instruction-trials-on-skydive-arena),
-[A1 and E4 retest](#targeted-a1-and-e4-retest) and [visual-control experiment](#visual-control-experiment)
+[A1 and E4 retest](#targeted-a1-and-e4-retest), [visual-control experiment](#visual-control-experiment)
+and [one-step watch experiments](#live-one-step-watch-experiments)
 compare builds of **this** client, not the three products head to head.
 
 **Recommendation:** keep the Rust executor, SkyLink and Copilot `/responses`. Retire
@@ -773,3 +774,162 @@ reported zero movement despite visible movement. A stationary border could
 dominate the large, sparse template. A separate moving-handle regression
 reproduced the error. The denser central template is limited to drag
 feedback; pointer tracking and its activation guards are unchanged.
+
+## Live one-step watch experiments
+
+**December 24, 2026.** We tested two separate questions: how the visual
+build compared with `main`, and whether delegating an observation to
+`gpt-6-sol` improved that **same build**. We used the site's official
+results, not the model's completion claims, and the
+[same text-and-pixels protocol](#text-instruction-trials-on-skydive-arena).
+
+All three arms used the original Chinese Agent prompt, standard reasoning
+policy, a prewarmed primary connection and the same unmodified
+[Arena `cfda1e9`](https://github.com/MiG-NJU/MiniSkydive/tree/cfda1e9ccc6607627a0d1f816f83040b16af5dff/skydive-arena).
+The reference was [`main` at `ac1ae71`](https://github.com/Yanhu007/open-skydive/tree/ac1ae71dec446ff6b9a97d99b20284a3a28dbfbc).
+Both candidate arms set `SKYDIVE_VISUAL_CONTROL=1`. **Terra** used
+`gpt-6.1-terra` throughout. **Terra + Sol** also set
+`SKYDIVE_FAST_MODEL=gpt-6-sol`. The [watch](../design/protocol-and-host-integration.md#one-step-watch)
+could request a wait, follow a patch or hand back control. Only the primary
+could issue an activation or a terminal. The production defaults are not
+either of these experimental configurations.
+
+### Shared connection: 21 trials
+
+The first cohort used [`46239b8`](https://github.com/Yanhu007/open-skydive/tree/46239b829c474ff56ecadb23bc0ad67527a3f9b9).
+Each arm ran first, second and third once on A1. We kept all three
+ten-round ladders per arm, both A2 L1 trials and E4 L1 and L2. One `main`
+pointer move arrived 5 ms after the first A2 results screen was visible.
+The browser adapter rejected it; the official failure was already final.
+
+| Measure | `main` | Terra | Terra + Sol |
+| --- | ---: | ---: | ---: |
+| A1 correct / attempts | 8/30 | 8/30 | 5/30 |
+| A1 mean submission to results | 180.03 s | 176.20 s | 170.82 s |
+| A1 total seconds per correct answer | 67.51 | 66.08 | 102.49 |
+| A1 timeouts | 1 | 4 | 0 |
+| A1 mean pointer follow | 5.31% | 35.17% | 11.84% |
+| A2 passed | 0/2 | 0/2 | 2/2 |
+| E4 sorted | 0/7 | 0/7 | 0/7 |
+| All tasks: model requests / complete usage reports | 171 / 165 | 222 / 171 | 192 / 105 |
+| All tasks: local reads / model image parts | 748 / 416 | 12,574 / 808 | 11,552 / 692 |
+
+Terra finished two of three ladders sooner than `main`. In the three matched
+rounds both answered correctly, Terra was faster by a median of 1.410 s.
+But omitting the second ladder reversed the direction of both mean wall time
+and time per correct answer. On the third ladder one Terra request reported
+4.207 s to first output but took **75.321 s** from request start to the first
+parsed `track`. The executor rejected the obsolete position and the server
+requested a fresh observation. These clocks have different origins: the latter
+includes connection work. There is no evidence assigning the whole gap to
+inference. The adaptive 12 s pre-command refresh was **not** enabled.
+
+The shared-connection watcher produced **no parsed line in 29 attempts**
+(24 A1, two A2, three E4). Every attempt ended without a completed response
+or parse error, followed by a primary inspection request 2.537-2.638 s
+after watch start (median 2.564 s). This matches the 2.5 s cutoff plus
+refresh work. The 27 following primary requests with observed first lines
+took a median 4.866 s to that line, versus 2.039 s for 81 following a
+completed request in the same arm. These are different decisions, not an
+isolated measurement of handshake cost. Incomplete usage is not zero cost.
+
+The two A2 passes in that arm took **37.996 s** and **61.183 s** end to end,
+with three accepted strokes each. The simulator clocks were 32.75 s and
+54.73 s. Neither baseline passed, and Sol emitted no action: this is not
+evidence of faster completion or a Sol success. E4 L2 recorded a grasp at
+19.234 s and a lift at 23.722 s on its event clock. The object was released
+at 52.257 s and scored as dropped at 52.762 s. The gripper used an ordinary
+Space press. None of the five conditional requests across the two candidate
+arms fired. The application did not credit a sort.
+
+### Why isolate the watch socket
+
+The shared client removes a WebSocket from the pool during an in-flight
+response. Dropping an unfinished watch correctly discarded that socket,
+but it was also the primary's only warm connection. Do not put an unfinished
+stream back in the pool. Instead, give the observer its own socket, prewarm
+only its handshake during eligible primary work and stop delegating after
+two missed deadlines per goal. A gated loopback test holds the watch open,
+cancels it, reuses the original primary connection and checks revocation
+against the shared token provider.
+
+Six separate, unscored red/green indicator requests illustrate why first
+output alone was a poor routing criterion. Sol's first tokens arrived at
+1.323 and 1.181 s, but its two requested lines arrived at 3.305 and 3.161 s,
+outside the watch budget. `gpt-5.4-nano` returned `track` in both states
+instead of the requested wait and handoff. Terra waited on red but inspected
+on green rather than issuing the requested Tab. These probes had no actuator
+and no actor cutoff; each model saw each state only once. We did not use
+the probe times as Arena scores or change the primary model.
+
+### Independent connections: 12-trial retest
+
+**A1 reached results sooner, but there were no jointly correct picks with
+`main` and the observer still delivered no command.** We repeated only the
+affected tasks with [independent sockets and a per-goal deadline budget at
+`e5818a1`](https://github.com/Yanhu007/open-skydive/tree/e5818a1b7151d82f9af4274f3cc496e0ffc2a8ab).
+There were two A1 ladders in opposite order, one A2 L1 and one E4 L1 per
+arm. All included attempts ran to a visible result. Do not pool these
+with the 21 earlier trials: even `main`'s median time to its first parsed
+line on A1 changed from 1.723 s to 4.417 s between windows.
+
+| Measure | `main` | Terra | Terra + Sol configured |
+| --- | ---: | ---: | ---: |
+| A1 first ladder: seconds / correct | 210.359 / 1 | 199.636 / 1 | 209.264 / 1 |
+| A1 second ladder: seconds / correct | 244.149 / 0 | 219.664 / 2 | 205.355 / 4 |
+| A1 mean seconds / total correct | 227.25 / 1 of 20 | 209.65 / 3 of 20 | 207.31 / 5 of 20 |
+| A1 timeouts | 10 | 5 | 5 |
+| A1 total seconds per correct answer | 454.51 | 139.77 | 82.92 |
+| A1 local capture reads / model image parts | 94 / 74 | 5,995 / 281 | 6,368 / 254 |
+| A2 passed (time on success) | 0/1 | 0/1 | 1/1 (44.255 s) |
+| E4 sorted | 0/3 | 0/3 | 0/3 |
+| All tasks: model requests / complete usage reports | 47 / 43 | 101 / 63 | 92 / 47 |
+
+Both candidate arms reached the A1 results screen sooner in both orders,
+by **7.7%** and **8.8%** on average versus `main`. The difference between
+the two candidates was just 1.1%, with each faster once. On their only
+two jointly correct picks, the Sol-configured arm was slower both times
+(median difference +5.535 s). The throughput ratio against `main` depends
+on a single correct baseline pick. More than three times as many image parts
+went to each candidate as to `main`. Neither correct-answer latency nor
+cost per successful task has a reliable improvement here.
+
+All **five** Sol attempts (four A1 and one E4) hit the 2.5 s deadline. The
+limit kept **14** further eligible A1 turns on Terra. That is a count of
+skipped delegations, not saved time. Of the five primary requests after a
+timeout, three reported 1.055-1.546 s of connection work. The preceding
+*primary* waits in all three had not completed. One other primary reported
+zero connect time and one lacked final timings. Isolating the observer
+protects an existing primary socket; it cannot restore one already dropped
+by a primary cutoff.
+
+The A2 pass used three strokes and 39.1 s of simulator time. **No Sol request
+was made in that run.** E4 returned three drag estimates across nine held
+gestures; all three conditional requests failed to trigger and there was
+no lift. Only the last qualifying mutation can produce an estimate. An
+offset is not proof of a successful manipulation.
+
+**Interrupted attempt.** In the first attempt at the second A1 group,
+macOS Secure Input blocked observation 135.981 s after submission. `main`
+made two requests without current images at 136.075 s and 157.884 s and
+stopped for confirmation at 172.924 s. No approval was granted. We retained
+the official result (1/10, seven timeouts) outside the comparison. After
+observation was available and the user authorized resumption, we reran the
+entire group in the original order: `main`, Terra, Terra + Sol. The replacement
+baseline scored **0/10**. No valid wrong answer or timeout was discarded.
+
+**Separate timing check.** An offline replay on `e5818a1` delayed a fixed
+`track` using the earlier 75.321 s request as a reference. On a moving
+screen, the standard policy requested new pixels after 75.426 s, rejecting
+the stale input. The existing opt-in adaptive policy refreshed after
+12.001 s and started the replacement request at 12.061 s. Neither moved
+the pointer. This checks cancellation and recovery, not task success.
+
+**Decision:** keep visual control and watch delegation opt-in. During the
+live trials the new builds never reused the same sensor timestamp on
+consecutive requests, including 15 fresh retries in the first cohort and
+10 in the retest. This is a freshness check, not evidence that the application
+changed. Before considering rollout, require a usable observer response
+within budget, repeated paired correct picks and reliable placement after
+a grasp. The page-local evidence does not replace native desktop or speech
+acceptance.

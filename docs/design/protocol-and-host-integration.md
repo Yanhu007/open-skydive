@@ -136,6 +136,14 @@ also returns to the primary via a fresh inspection, without replaying the
 proposal. Provider failures remain explicit errors. A successful watch
 returns to the primary on the next settled screen; watches never chain.
 
+The runner maintains a separate watch WebSocket. It may prewarm its
+vision-enabled handshake during an eligible primary request, without
+submitting a second prompt or delaying the primary. Both sockets use the
+same request-scoped token provider and generation checks. Dropping an
+unfinished watch discards only its socket. Two missed watch deadlines
+disable further delegation and watch prewarming for that goal. A normal
+handoff does not consume this budget. Steering and resuming do not reset it.
+
 ### 1.2 Screen Overlay, Teaching & Ink Grammar
 
 `open-skydive` treats visual communication on the user's screen as a first-class action modality—enabling both **execution transparency** ("what I'm clicking next") and **guided teaching mode** ("circle where the user should click"):
