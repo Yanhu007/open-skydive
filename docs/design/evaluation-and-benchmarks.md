@@ -135,10 +135,21 @@ commands from triggered inputs and the application's own outcome. An expected
 timeout in a negative control must produce no input. Scripted probes can show
 what the executor supports but are not independent task successes.
 
+For an isolated routing comparison, keep `SKYDIVE_VISUAL_CONTROL=1` and the
+primary model fixed and vary only `SKYDIVE_FAST_MODEL` on the live Copilot
+runner. A comparison with `main` measures the whole build, not the router.
+`calls.fast_model` appears only when used. Count `fast_watches` and
+`fast_handoffs` (watches returning without dispatch) alongside all attempted
+requests, including those interrupted before usage arrived. `fresh_retries`
+counts new inspection requests for a retry, not all nacks. `coalesced_waits`
+counts discarded repeat sleeps in one stream; `drag_measurements` counts
+accepted next-frame estimates, not completed drops. Offline runs do not
+contact a watch model even when the environment variable is set.
+
 ```sh
 cargo test -p skydive-platform --lib visual_control
-cargo test -p skydive-lab --lib -- tracking_catches retiring_a_track cue_tap conditional_hold
-cargo test -p skydive-server --lib -- track_is_a_boundary blind_tap_after_positioning
+cargo test -p skydive-lab --lib -- tracking_catches retiring_a_track cue_tap conditional_hold drag_feedback unchanged_cue
+cargo test -p skydive-server --lib -- track_is_a_boundary blind_tap_after_positioning watch visual_recovery visual_wait
 ```
 
 **Reading the JSON.** Exit code 0 means every trial passed its oracle, 1 means

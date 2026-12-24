@@ -142,6 +142,11 @@ interrupt to fence, decision-frame age, ACK and confirmed state. Count stale inj
 after cancellation (must be zero), duplicate actions and task completion. Keep the
 [existing system and real-device gates](evaluation-and-benchmarks.md#4-local-development--dual-os-real-device-evaluation-workflow).
 
+**Visual follow-up.** Keep the [one-step watch](protocol-and-host-integration.md#one-step-watch)
+and visual controls off by default. Compare the watch on and off at the same
+revision. Judge correct picks, verified manipulation and total time, not
+faster first tokens or [shorter waits in isolation](../research/miniskydive-realtime-comparison.md#position-feedback-and-repeat-waits).
+
 ---
 
 ## 4. `skydive-lab` Acceptance Criteria & Benchmarks

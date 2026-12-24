@@ -188,7 +188,11 @@ of the adaptive reasoning policy.
 [pointer tracking and visually timed keys](./docs/design/protocol-and-host-integration.md#visual-controls).
 It uses a denser local sampling window while waiting for a model decision.
 `track` never clicks. A conditional key requires a visible change in the
-specified region; timeout does not fall back to an unconditional key. In the
+specified region; timeout does not fall back to an unconditional key. Short
+drags can report an observed displacement, not just the pointer endpoint.
+An optional [one-step watch](./docs/design/protocol-and-host-integration.md#one-step-watch)
+also requires `SKYDIVE_FAST_MODEL=gpt-6-sol` or `gpt-5.4-nano` on the Copilot
+runner. It cannot click, type, approve or finish a task. In the
 [A1 and E4 experiment](./docs/research/miniskydive-realtime-comparison.md#visual-control-experiment),
 the branch answered more rounds correctly but did not finish the ladder faster.
 

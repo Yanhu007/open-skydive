@@ -73,6 +73,17 @@ track. Re-observe rather than retargeting a click. The server accepts a
 `tracked_target` measurement only on the matching current image. Motion
 estimates stay outside the stored prefix.
 
+For a short `drag` (2-64 thumbnail pixels on the longer axis), the final
+successful result may carry `drag_feedback`. Its `from` and `to` are the
+requested points; `observed` is where the grab-point patch was found on
+the settled image. An optional `destination` is an independent match for
+the original endpoint patch. All coordinates use the same normalized space.
+The executor requires matching app, geometry, display and generation and a
+new sample within two seconds. A missing or ambiguous source omits the
+measurement. The server checks the last mutation and current frame identity
+before returning a remaining offset to the primary. This does not confirm
+success or authorize a corrective gesture.
+
 For example, after positioning a control, tap when an indicator turns blue
 and hold a different key only if a second indicator then turns yellow:
 
@@ -96,6 +107,34 @@ the second condition is checked against the thumbnail that confirmed the tap.
 Both commands pass Guardian separately. No chords or overlapping holds. Failure,
 timeout, cancellation or takeover prevents the dependent input. The actor allows
 up to one second for the optional continuation, not an extra sleep at execution.
+
+After a timeout the executor retains only the last failed region locally
+for comparison, valid for 15 seconds. A repeat of the same color covering
+at least half of the larger region can fail early after 350 ms and two
+fresh observations if the region is still unchanged. A potential first hit
+or a significant pixel change cancels the shortcut. A mutation, app change
+or cancellation invalidates it. Both timeout paths report an error, never
+a synthetic key. The first timeout reports peak consecutive matching pixels
+and the required count.
+
+#### One-step watch
+
+With visual controls active, set `SKYDIVE_FAST_MODEL=gpt-6-sol` or
+`SKYDIVE_FAST_MODEL=gpt-5.4-nano` on the **Copilot runner**. Other values
+warn and disable delegation. This is independent of `SKYDIVE_MODEL`: the
+primary must be `gpt-6.1-terra`. Other providers and offline policies do not
+participate.
+
+Only a successful standalone `sleep` on a routine primary turn can arm the
+watch. Require a newer same-scope screen with temporal evidence. Exclude
+speech anchors, inspection context, crops, active target or drag feedback,
+pending selective verification and recovery. The watch request uses a
+minimal-effort clone, not a change to the stored prefix. It can dispatch
+one `sleep` or `track` through the normal guards. `inspect` means handoff.
+An out-of-scope line, malformed or empty output, or a 2.5 s decision timeout
+also returns to the primary via a fresh inspection, without replaying the
+proposal. Provider failures remain explicit errors. A successful watch
+returns to the primary on the next settled screen; watches never chain.
 
 ### 1.2 Screen Overlay, Teaching & Ink Grammar
 
@@ -190,8 +229,10 @@ provider stops billing immediately.
 
 After dispatching `inspect`, the actor allows 250 ms for normal provider completion
 and socket reuse. The same grace applies to an observation-only `sleep` with
-motion previews and no speech anchor. Unlike `inspect`, a wait still permits
-an immediate action within the grace period. Waiting after a mutation (including
+motion previews and no speech anchor. By default a wait still permits
+an immediate action within the grace period. With visual controls, a leading
+`sleep` ends the batch: coalesce duplicate waits and discard speculative input.
+Waiting after a mutation (including
 a held key) does not start this timer. If the old response is still generating
 at expiry, it is dropped rather than blocking fresh evidence. The ordered batch
 still requires execution results. On this path `stage_timings.observation_cutoff_ms`
@@ -203,6 +244,12 @@ command on a moving screen. After 12 seconds it sends `computer.inspect.started`
 instead of issuing a command or reporting a completed batch. The matching fresh
 observation opens a new turn. This does not apply to static, speech-anchored,
 inspection or recovery requests and never retries dispatched input.
+
+With visual controls and no speech anchor, an empty or invalid response or
+a challenged terminal requests a new observation before the one allowed
+retry. Preserve the challenge when attaching the inspection result. A missing,
+old or mismatched screen on visual recovery or watch handoff produces
+`stale_observation`, not a decision on the old screenshot.
 
 - A replacement input receives `input.accepted` and, for an outstanding batch, a
   `computer.commands` update with `op: "cancelled"` and no command. A committed `steer`

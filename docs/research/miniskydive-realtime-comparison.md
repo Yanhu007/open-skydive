@@ -735,3 +735,41 @@ release after 1,103 ms. The display briefly showed a grasp but the object
 slipped during the lift. With an absent first cue, neither action ran.
 No probe coordinates, signals or scripts entered the scored model runs or
 production code. These are browser input checks, not native desktop acceptance.
+
+## Position feedback and repeat waits
+
+**December 24, 2026.** The [revised executor](https://github.com/Yanhu007/open-skydive/tree/46239b829c474ff56ecadb23bc0ad67527a3f9b9)
+cut a redundant wait without pressing a key. This is an actuator measurement,
+**not** an E4 pass or a comparison with `main`.
+
+We replayed the same fixed actions on the original E4 L1 page against
+[`48f0430`](https://github.com/Yanhu007/open-skydive/tree/48f043068e829dffe3effab13e5402495bae2b8f).
+Both versions had visual controls on. Start, wait for the opening animation,
+drag, return an empty model response, then request the same absent signal
+twice (1.4 s and 5 s limits). A scripted stop ends the probe. No live model
+or answer key is involved. The three final pairs used alternating order.
+
+| Three pairs (medians for time and reads) | Previous visual build | Revised visual build |
+| --- | ---: | ---: |
+| Full scripted sequence | 13.682 s | 8.634 s |
+| First wait | 1,402 ms | 1,401 ms |
+| Repeated wait | 5,001 ms | 372 ms |
+| Page capture reads | 159 | 100 |
+| Empty responses retried on the same sensor timestamp | 3/3 | 0/3 |
+| Keys triggered across all six waits per build | 0 | 0 |
+
+Wait times run from the executor receiving the command to processing its
+batch boundary. The revised build measured horizontal displacements of
+6.3, 3.1 and 3.1 normalized units for a requested 42-unit drag. In the first
+of these runs the browser pointer moved 57 horizontal pixels. An independent
+full-resolution patch comparison estimated 10 pixels of movement, versus
+two thumbnail pixels (about 8.6 screen pixels) from the executor. Neither
+measurement establishes that a specific object was held.
+
+Three earlier development pairs are separate. The first drag was rejected
+on both sides because the target changed during startup. After refreshing
+the opening image, two runs of [`17b8fa0`](https://github.com/Yanhu007/open-skydive/tree/17b8fa0b74ad196ebc729fbf0474e841f0b1b0e1)
+reported zero movement despite visible movement. A stationary border could
+dominate the large, sparse template. A separate moving-handle regression
+reproduced the error. The denser central template is limited to drag
+feedback; pointer tracking and its activation guards are unchanged.
