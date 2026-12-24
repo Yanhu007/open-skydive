@@ -173,15 +173,24 @@ impl TargetTrack {
         );
         let (px, py) = pixel(frame, predicted);
         let (lx, ly) = pixel(frame, last.point);
-        let dx = px as f32 - lx as f32;
-        let dy = py as f32 - ly as f32;
-        let travel = dx.hypot(dy);
+        let dx = i64::from(px) - i64::from(lx);
+        let dy = i64::from(py) - i64::from(ly);
+        let travel = (dx * dx + dy * dy).isqrt();
         let reach = (u32::try_from(dt).expect("bounded sample gap") / 3 + 7).min(48);
         let x0 = px.saturating_sub(reach).max(RADIUS);
         let y0 = py.saturating_sub(reach).max(RADIUS);
         let x1 = (px + reach).min(frame.width - RADIUS - 1);
         let y1 = (py + reach).min(frame.height - RADIUS - 1);
-        let distance = |x: u32, y: u32| x.abs_diff(px) + y.abs_diff(py);
+        // Timing jitter shifts a moving patch along its path. An equally
+        // similar patch across that path is more likely a different object.
+        let lateral = |x: u32, y: u32| {
+            if travel < 5 {
+                return 0;
+            }
+            let cross = (i64::from(x) - i64::from(lx)) * dy - (i64::from(y) - i64::from(ly)) * dx;
+            u32::try_from((cross.abs() + travel / 2) / travel).expect("thumbnail offset")
+        };
+        let distance = |x: u32, y: u32| x.abs_diff(px) + y.abs_diff(py) + 4 * lateral(x, y);
         let cost = |x: u32, y: u32| {
             let origin = ((y - RADIUS) * frame.width + x - RADIUS) as usize;
             let error: u32 = self
@@ -215,10 +224,11 @@ impl TargetTrack {
             .min()
             .map(refine);
         let residual = error - distance(x, y);
-        let along = (x as f32 - lx as f32) * dx + (y as f32 - ly as f32) * dy;
-        if error > 76
+        let along = (i64::from(x) - i64::from(lx)) * dx + (i64::from(y) - i64::from(ly)) * dy;
+        if residual > 76
+            || lateral(x, y) > 8
             || residual * 5 >= self.contrast * 4
-            || (travel > 6.0 && along < -2.0 * travel)
+            || (travel > 6 && along < -2 * travel)
             || rival.is_some_and(|(score, _, _)| score <= error + 4)
         {
             return Err(PlatformError::StaleTarget);
@@ -369,6 +379,24 @@ mod tests {
         assert!(target.measured.velocity.x > 1000.0);
         assert!(target.advance(&scene(550, &[])).is_err());
         assert_eq!(target.measured.capture_ntp_ms, 500);
+    }
+
+    #[test]
+    fn crossing_lookalike_does_not_pull_the_track_off_course() {
+        let mut track =
+            TargetTrack::new(&scene(100, &[(40, 48)]), Point::new(250.0, 500.0), 1).unwrap();
+        track.advance(&scene(150, &[(50, 48)])).unwrap();
+        track.advance(&scene(200, &[(60, 48)])).unwrap();
+        // The original accelerates and dims a little, while the distractor
+        // exactly matches the original appearance but is off the trajectory.
+        let mut crossed = scene(250, &[(85, 48), (70, 59)]);
+        for row in 42..=54 {
+            for col in 79..=91 {
+                crossed.rgba[(row * 161 + col) * 4] -= 48;
+            }
+        }
+        track.advance(&crossed).unwrap();
+        assert_eq!(track.measured.point, Point::new(531.25, 500.0));
     }
 
     #[test]
