@@ -14,7 +14,7 @@ OpenAI's official `Skydive.app` demonstrated a step-change in interactive Comput
 
 `open-skydive` provides a clean-room, MIT-licensed solution running on standard **GitHub Copilot API (`gpt-6.1-terra`)** credentials in either **Local Sidecar** or **Remote Server** mode:
 
-- **Line-Streamed Action & Annotation DSL (25 Commands)**: One atomic command per line (`move`, `click`, `drag`, `scroll`, `text`, `press`, `hotkey`, `hold`, `release`, `sleep`, `open_app`, `focus_app`, `open_uri`, `verify_uia`, `inspect`, `confirm`, `done`, `label`, `box`, `circle`, `line`, `arrow`, `platter`, `ink`, `clear`). Actions dispatch on every completed newline token over persistent **`ws:/responses`** (with automatic HTTP/2 POST SSE fallback and `reasoning.effort: "low"` default, escalating to `medium` on `nack`/errors).
+- **Line-Streamed Action & Annotation DSL**: One atomic command per line (`move`, `click`, `drag`, `scroll`, `text`, `press`, `hotkey`, `hold`, `release`, `sleep`, `open_app`, `focus_app`, `open_uri`, `verify_uia`, `inspect`, `confirm`, `done`, `label`, `box`, `circle`, `line`, `arrow`, `platter`, `ink`, `clear`). Actions dispatch on every completed newline token over persistent **`ws:/responses`** (with automatic HTTP/2 POST SSE fallback and `reasoning.effort: "low"` default, escalating to `medium` on `nack`/errors).
 - **Zero-Transcode `SkyLink v1` Transport & Zero-WebP Settlement**: 8-byte binary multiplexing envelope carrying ordered lossless control JSON alongside newest-frame-replacement WebP frames (`1280px` default) and `2×` cursor crops—eliminating H.264 encode/jitter/decode latency and YUV 4:2:0 text blur, with zero-WebP RGBA `16×16` dirty-tile settlement (`diff_rgba_frame`).
 - **Append-Only KV-Cache Prefix + Adaptive Tail Vision Bundle**: Historical turns retain compact deterministic action/outcome text with zero stale images (`prompt_cache_key: "open-skydive-v1"`). The active tail distinguishes the current frame and optional cursor crop from the earlier keyframe, speech onset and time-spaced motion previews. Only the current screen is used for action coordinates.
 - **Dual-OS Native Acceleration & Zero Self-Occlusion**:
@@ -30,7 +30,7 @@ OpenAI's official `Skydive.app` demonstrated a step-change in interactive Comput
 
 | Area | Implemented Capabilities |
 | --- | --- |
-| **Core Protocol & Orchestrator** | 25-command streaming DSL (`skydive-proto`, incl. `open_app`, `focus_app`, `open_uri`, `verify_uia`), `SkyLink v1` 8-byte binary mux (`skydive-transport`), persistent **`ws:/responses`** client with HTTP/2 SSE fallback, `prompt_cache_key`, `SKYDIVE_MODEL` override, and `K=48` KV-cache compaction (`skydive-copilot`), `SessionActor` with [in-flight control and batch cancellation](./docs/design/protocol-and-host-integration.md#23-interrupting-a-turn), `nack -> inspect` escalation, empty-turn retry, consecutive-`inspect` loop guard, and same-turn `done` guard (`skydive-server`). |
+| **Core Protocol & Orchestrator** | Streaming DSL (`skydive-proto`, incl. `open_app`, `focus_app`, `open_uri`, `verify_uia`), `SkyLink v1` 8-byte binary mux (`skydive-transport`), persistent **`ws:/responses`** client with HTTP/2 SSE fallback, `prompt_cache_key`, `SKYDIVE_MODEL` override, and `K=48` KV-cache compaction (`skydive-copilot`), `SessionActor` with [in-flight control and batch cancellation](./docs/design/protocol-and-host-integration.md#23-interrupting-a-turn), `nack -> inspect` escalation, empty-turn retry, consecutive-`inspect` loop guard, and same-turn `done` guard (`skydive-server`). |
 | **Windows 11 Native Backend** | Per-Monitor DPI v2 `CoordinateMapper` + `LiveCoordinateMapper`, **`DXGI Desktop Duplication + D3D11`** GPU capture in 30 fps `PersistentCaptureRing` (with automatic GDI fallback), `IUIAutomation` COM semantic layer (incl. below-the-fold `Text` nodes & `IsPassword`), native `ShellExecuteW` `open_uri` + Z-order `focus_app`, magic-tagged `Win32InputInjector` (chunked Unicode + VK digit/math + atomic clipboard fallback), and `WH_MOUSE_LL`/`WH_KEYBOARD_LL` physical yield monitor (6 px jitter deadzone, post-injection rebound filter, double-`Esc`). |
 | **macOS (`arm64`) Native Backend** | `CoreGraphics` Retina multi-monitor topology + excluded-window capture (`NSWindowSharingNone`), magic-tagged `CGEvent` input injection (20-unit UTF-16 CJK/Emoji chunking & stale-modifier clearing), `AXUIElement` `< 1 ms` magnetic snap & `inspect_frontmost`, `NSApplicationActivationPolicyAccessory` (zero menu-bar theft), and `CGEventTap` `< 5 ms` physical yield + double-`Esc`. |
 | **Desktop Shell & CLIs** | Runnable Tauri v2 dual-window `skydive-desktop` (top non-activating HUD pill + 60/120 fps click-through Canvas overlay + `GuardianCard` + Device Code banner + **`--overlay-daemon`** UDP bridge auto-spawned by `skydive-mcp`), `skydive-cli` (`login` / `inspect` / `run`), `skydive-server` (`/healthz` + `/v1/skylink` WS), and `skydive-mcp` (`stdio` + Streamable HTTP `POST /mcp` + dynamic `host/update_auth` + PiP/overlay JSON-RPC notifications). |
@@ -184,6 +184,14 @@ and the [targeted A1 and E4 retest](./docs/research/miniskydive-realtime-compari
 model waits after motion or an idle wait. It is off by default and independent
 of the adaptive reasoning policy.
 
+`SKYDIVE_VISUAL_CONTROL=1` on the client opts eligible Act goals into
+[pointer tracking and visually timed keys](./docs/design/protocol-and-host-integration.md#visual-controls).
+It uses a denser local sampling window while waiting for a model decision.
+`track` never clicks. A conditional key requires a visible change in the
+specified region; timeout does not fall back to an unconditional key. In the
+[A1 and E4 experiment](./docs/research/miniskydive-realtime-comparison.md#visual-control-experiment),
+the branch answered more rounds correctly but did not finish the ladder faster.
+
 | Benchmark Suite | Scope | Verified Baseline (`gpt-6.1-terra`) |
 | --- | --- | --- |
 | **System Acceptance (`skydive-lab`)** | 6 deterministic OS benchmarks (Windows 11 & macOS `arm64`) | **6 / 6 PASS** on both OSes (Multi-DPI `64/64`, Self-occlusion `0 px`, Yield `< 0.01 ms`) |
@@ -199,7 +207,7 @@ of the adaptive reasoning policy.
 ```text
 open-skydive/
 ├── crates/
-│   ├── skydive-proto/          # 25-command streaming action/annotation DSL, SkyLink v1 binary framing, Host RPC types
+│   ├── skydive-proto/          # Streaming action/annotation DSL, SkyLink v1 binary framing, Host RPC types
 │   ├── skydive-transport/      # Newest-frame replacement slot, Sidecar channels, StreamMux, Remote WS client
 │   ├── skydive-platform/       # Windows (DXGI+D3D11, IUIAutomation, SendInput, Hooks) & macOS (CG, AXUIElement, CGEvent, CGEventTap) + Trace/Recorder
 │   ├── skydive-guardian/       # Two-tier synchronous safety stack (Tier-1 policy + Tier-2 classifier + approvals)
@@ -226,7 +234,7 @@ open-skydive/
 | [MiniSkydive Realtime Comparison](./docs/research/miniskydive-realtime-comparison.md) | Duplex scheduling, timing evidence, benchmark limitations and the [realtime control plan](./docs/design/implementation-roadmap.md#realtime-control-plan) |
 | [Fast-Loop Model Benchmark & Latency Roadmap](./docs/research/fast-loop-model-benchmark.md) | 9-model Copilot `/responses` TTFT benchmark, `gpt-6.1-terra` default (`SKYDIVE_MODEL` overrides), and `ws:/responses` + DXGI status |
 | [System Architecture & Core Engines](./docs/design/architecture.md) | Dual-plane topology, `SkyLink v1` rationale, five core engines, MultiDisplay + Fence, Guardian, and observability |
-| [Wire Protocol, DSL & Host Integration](./docs/design/protocol-and-host-integration.md) | 25-command streaming DSL grammar, `SkyLink v1` binary/JSON schemas, MCP tools, and Host RPC |
+| [Wire Protocol, DSL & Host Integration](./docs/design/protocol-and-host-integration.md) | Streaming DSL grammar, `SkyLink v1` binary/JSON schemas, MCP tools, and Host RPC |
 | [Workspace Layout & Implementation Roadmap](./docs/design/implementation-roadmap.md) | Crate dependency graph, Phase 1 / Phase 1.5 / Phase 2 milestones, and acceptance thresholds |
 | [Implementation Plan & Delivery Checklist](./docs/design/implementation-checklist.md) | Stage 0–12 granular delivery progress audited against commit history |
 | [Community Evaluation & Benchmarks](./docs/design/evaluation-and-benchmarks.md) | Four-tier Computer Use benchmark taxonomy, dual-OS real-device workflow, and recorded baselines |

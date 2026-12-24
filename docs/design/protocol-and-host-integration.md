@@ -4,7 +4,7 @@
 
 ## 1. Line-Streamed Action & Annotation DSL (`skydive-proto::dsl`)
 
-To minimize Time-to-First-Action (TTFA) on Copilot `ws:/responses` (and HTTP/2 `POST /responses` fallback), `gpt-6.1-terra` outputs one atomic command per line. Every DSL command (**25 commands total**) has a 1-to-1 lossless bidirectional mapping to the structured JSON `CommandBody` AST transmitted over `SkyLink v1`.
+To minimize Time-to-First-Action (TTFA) on Copilot `ws:/responses` (and HTTP/2 `POST /responses` fallback), `gpt-6.1-terra` outputs one atomic command per line. DSL commands map to the structured JSON `CommandBody` AST transmitted over `SkyLink v1`.
 
 ### 1.1 Pointer, Keyboard, Native OS Fast-Path & Control Grammar
 
@@ -47,6 +47,55 @@ while waiting for input from the model. The deadline includes generation time.
 Held keys use `InputInjector::hold_key` and `release_all` (remote `HoldKey` and
 `ReleaseAll`). A backend without hold support returns an error. A remote host
 must also release its own keys on disconnect.
+
+#### Visual controls
+
+Set `SKYDIVE_VISUAL_CONTROL=1` **on the executor** to enable this experiment.
+The client opts in on a new Act goal with normalized coordinates, authorized
+capture, secure masking and a single active image, not a composed display strip.
+Native input also requires a known foreground app. An absent capability means
+off; steering does not opt a running goal in. Use updated peers at both ends.
+
+| Syntax | Effect |
+| --- | --- |
+| `track x,y` | Follow a distinctive visible patch with the pointer for up to eight seconds from its decision frame. Emit alone. It never clicks. |
+| `press KEY when COLOR x1,y1 x2,y2 timeout_ms` | Tap one key only on a confirmed color transition inside the indicated region. |
+| `hold KEY duration_ms when COLOR x1,y1 x2,y2 timeout_ms` | On a confirmed transition, hold one key for 1-3,000 ms, then release automatically. |
+
+`track` uses the decision timestamp, display and generation. No pointer moves
+are replayed from old frames. `sleep` and `inspect` can retain a live track.
+After at least 200 ms at rest, a large displacement needs a second matching
+direction. A brief occlusion can suppress updates for up to 150 ms; a gap
+between measurements longer than 250 ms ends the track. Movement beyond eight
+normalized units since the decision, uncertainty or a lost target invalidates
+a dependent activation. An implicit cursor click is not permitted on a live
+track. Re-observe rather than retargeting a click. The server accepts a
+`tracked_target` measurement only on the matching current image. Motion
+estimates stay outside the stored prefix.
+
+For example, after positioning a control, tap when an indicator turns blue
+and hold a different key only if a second indicator then turns yellow:
+
+```text
+drag 200,310 260,330
+press Space when blue 420,410 475,475 1800
+hold Right 400 when yellow 530,410 580,475 700
+```
+
+Each region has sides of 1-200 normalized units. Use `red`, `yellow`, `green`,
+`cyan`, `blue` or `magenta`, and a timeout of 1-5,000 ms. A color already
+present at a pixel in the reference is not evidence of a transition. At least
+three pixels and 2% of eligible pixels must match at the same locations on
+two fresh samples no more than 150 ms apart. References over eight seconds old
+are rejected. This detects colors, not meaning.
+Keep the box tight to avoid unrelated changes.
+
+After positioning, unguarded taps, clicks and hotkeys require a new observation.
+Only one conditional hold can follow a conditional tap in the same response;
+the second condition is checked against the thumbnail that confirmed the tap.
+Both commands pass Guardian separately. No chords or overlapping holds. Failure,
+timeout, cancellation or takeover prevents the dependent input. The actor allows
+up to one second for the optional continuation, not an extra sleep at execution.
 
 ### 1.2 Screen Overlay, Teaching & Ink Grammar
 
@@ -123,9 +172,9 @@ limit, send live media to an in-flight request, or enable the adaptive policy.
 - `error` / `session.closed`: `{ code, reason, message }`
 
 #### Client -> Server (`ClientEvent`)
-- `input.text.append`: `{ client_event_id, submission_id, text, mode: "act" | "guide" | "dry_run", steer: bool, partial?: bool, target_os?: string, desktop_state?: string }`. Optional desktop metadata goes to the model prefix, never to the instant command parser.
+- `input.text.append`: `{ client_event_id, submission_id, text, mode: "act" | "guide" | "dry_run", steer: bool, partial?: bool, visual_control?: bool, target_os?: string, desktop_state?: string }`. Optional desktop metadata goes to the model prefix, never to the instant command parser.
 - `voice.barge_in`: `{ speech_start_ntp_ms }` (a control event, not audio transcription)
-- `computer.command.results`: `{ batch_seq, settled_in_ms, results: [{ command_id, ok, snapped_point?, error?, timing }] }`
+- `computer.command.results`: `{ batch_seq, settled_in_ms, results: [{ command_id, ok, snapped_point?, tracked_target?, error?, timing }] }`. Only the final result can carry `tracked_target: { capture_ntp_ms, display_id, frame_generation, point, velocity }` in normalized units and units per second.
 - `computer.input.nack`: `{ batch_seq, aborted_from_command_id, reason: "human_takeover" | "window_changed" | "modal_detected" | "guardian_denied" | "stale_frame" }` *(used by `DisplayFrameFence` on cross-display generation mismatch)*
 - `computer.inspect.result`: `{ id, frontmost_app, window_bounds, focused_element, interactive_nodes[], ax_diff? }`
 - `computer.safety.decision`: `{ check_id, approved: bool, scope: "once" | "session" }`

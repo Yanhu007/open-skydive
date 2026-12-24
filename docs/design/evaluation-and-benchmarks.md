@@ -125,6 +125,22 @@ Do not pool results across builds or count a failed task's time to settlement
 as completion time. For repeated scored rounds, report accuracy and total wall
 time per correct answer alongside latency on the jointly correct subset.
 
+**Visual-control retests.** Keep `SKYDIVE_VISUAL_CONTROL=1` separate from
+`SKYDIVE_MOTION_SAMPLING=1`: it enables denser local sampling and new commands,
+not just a different image budget. Report local captures separately from image
+parts sent to the model. For `track`, distinguish model requests, accepted
+commands, measured positions on subsequent decisions and actual pointer events.
+A tracked turn is not a correct answer. For conditional keys, distinguish
+commands from triggered inputs and the application's own outcome. An expected
+timeout in a negative control must produce no input. Scripted probes can show
+what the executor supports but are not independent task successes.
+
+```sh
+cargo test -p skydive-platform --lib visual_control
+cargo test -p skydive-lab --lib -- tracking_catches retiring_a_track cue_tap conditional_hold
+cargo test -p skydive-server --lib -- track_is_a_boundary blind_tap_after_positioning
+```
+
 **Reading the JSON.** Exit code 0 means every trial passed its oracle, 1 means
 at least one failed, and 2 is a setup or argument error. Inspect `samples` as well
 as `summaries`; the latter use nearest-rank P50/P95 with a count for each available

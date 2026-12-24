@@ -4,9 +4,9 @@
 [open-skydive at `ac1ae71`](https://github.com/Yanhu007/open-skydive/tree/ac1ae71dec446ff6b9a97d99b20284a3a28dbfbc),
 and the original [Skydive announcement](https://openai.com/index/meet-skydive/).
 The source comparison focuses on the macOS desktop paths. The
-[live text-instruction trials](#text-instruction-trials-on-skydive-arena) and
-[A1 and E4 retest](#targeted-a1-and-e4-retest) compare builds of **this** client,
-not the three products head to head.
+[live text-instruction trials](#text-instruction-trials-on-skydive-arena),
+[A1 and E4 retest](#targeted-a1-and-e4-retest) and [visual-control experiment](#visual-control-experiment)
+compare builds of **this** client, not the three products head to head.
 
 **Recommendation:** keep the Rust executor, SkyLink and Copilot `/responses`. Retire
 old work before starting new work, then overlap speech, visual observation and
@@ -633,3 +633,105 @@ The following L2 attempt stopped before submission. Both levels were run
 again in the original order after observation was available. The earlier
 `34b9cb1` experiment delivered 11/11 holds but also sorted 0/7 objects; its
 first L2 pair was repeated because a baseline request lacked a current image.
+
+## Visual control experiment
+
+**December 24, 2026. With visual controls enabled, the branch answered six
+more A1 rounds correctly but took 4.5% longer per ladder. E4 still had no
+successful sorts.** Keep the feature off by default.
+
+We compared fresh runs of [`main` at `ac1ae71`](https://github.com/Yanhu007/open-skydive/tree/ac1ae71dec446ff6b9a97d99b20284a3a28dbfbc)
+and [`48f0430`](https://github.com/Yanhu007/open-skydive/tree/48f043068e829dffe3effab13e5402495bae2b8f)
+using the [same text-and-pixels protocol](#text-instruction-trials-on-skydive-arena).
+We rechecked the 61 files from [Arena `cfda1e9`](https://github.com/MiG-NJU/MiniSkydive/tree/cfda1e9ccc6607627a0d1f816f83040b16af5dff/skydive-arena).
+All 12 scored trials used a warm connection, `gpt-6.1-terra`, standard reasoning,
+the official Chinese Agent instructions and a 1366x768 Chrome viewport.
+Only the candidate set `SKYDIVE_VISUAL_CONTROL=1`. No trials were excluded.
+This compares whole builds, not the switch in isolation. Earlier runs used
+different revisions and time windows; they are not pooled with this comparison.
+
+### A1: more correct answers per minute, not faster individual picks
+
+| Pair | First build | `main`: seconds / correct | Visual control: seconds / correct |
+| --- | --- | ---: | ---: |
+| 1 | `main` | 159.921 / 2 | 170.718 / 4 |
+| 2 | Branch | 148.269 / 4 | 152.790 / 3 |
+| 3 | `main` | 154.735 / 2 | 151.747 / 4 |
+| 4 | Branch | 148.373 / 2 | 163.632 / 5 |
+
+The candidate improved accuracy from **10/40 to 16/40** (25% to 40%) and mean
+score from 178.50 to 306.75 out of 1,000. Ten incorrect answers became correct
+and four correct answers became incorrect. Neither build timed out. Dividing
+all 611.298 vs 638.887 seconds by the respective number of correct answers
+gives **61.13 vs 39.93 seconds per correct answer** (34.7% less). Dropping
+each matched ladder pair in turn still favored the candidate on this measure.
+
+Mean submission-to-results time rose from **152.82 to 159.72 s**. Only one
+of four ladders finished sooner. Of the six matched rounds both answered
+correctly, three were faster and three slower. The median paired difference
+in official `rtMs` was **+905.5 ms** (candidate minus baseline). We repeated
+the same ten scripts, so this does not establish a general accuracy gain or
+lower response latency.
+
+| A1 observation | `main` | Visual control |
+| --- | ---: | ---: |
+| Mean official pointer follow | 18.03% | 32.98% |
+| Pointer moves / moves during first-command waits | 26 / 0 | 156 / 100 |
+| Request start to next request start, median | 3,563 ms | 2,304 ms |
+| First output, median / P95 | 1,472 / 1,982 ms | 1,491 / 3,145 ms |
+| Requests with TTFT / total attempts | 162 / 165 | 167 / 233 |
+| Local capture reads / model image parts | 724 / 412 | 10,273 / 876 |
+
+We counted pointer moves only inside requests with a known first parsed
+command, excluding 100 ms at each end of the interval. This verifies that
+pointer updates overlap inference, not that each move follows the correct
+object. The candidate received 43 `track` commands; 40 requests included
+positions matching 38 distinct decision frames. A track can span turns, and
+retries can reuse a frame. Twelve commands arrived over three seconds after
+the source image, beyond the local history window. Never issue a blind click
+to recover from a lost track.
+
+The median interval between local reads on the candidate was 51 ms. The
+additional reads are local, but the model still received 2.13 times as many
+image parts, and 54 observation cutoffs had no complete usage report. Do not
+infer total token cost or enable dense capture globally from these results.
+
+### E4: the condition was never confirmed
+
+Both builds sorted **0/7** objects across L1 and L2. The candidate delivered
+23 held drags and all six ordinary keyboard holds, with hold durations within
+1 ms of the official key events. Its five conditional taps all waited for
+green, three on L1 and two on L2. None fired. Both runs reached the time limit
+with two objects still pending in each. The baseline closed the gripper four
+times without lifting anything. On L2 the baseline executor requested approval
+at 32.002 s. We did not grant it; the page continued to judgment.
+
+| Level | Decision image age at conditional input | Wait limit | Local reads in window | Recorded frames with green / cyan |
+| --- | ---: | ---: | ---: | ---: |
+| L1 | 4,975 ms | 5 s | 50 | 0 / 25 |
+| L1 | 4,637 ms | 5 s | 51 | 0 / 25 |
+| L1 | 7,081 ms | 5 s | 50 | 0 / 25 |
+| L2 | 2,180 ms | 3 s | 30 | 0 / 14 |
+| L2 | 3,091 ms | 5 s | 51 | 0 / 25 |
+
+We separately rescanned the 114 recorded frames inside the requested regions
+using the same color classification and a three-pixel minimum. All showed cyan
+and none showed green. These are compressed, lower-rate replay samples, not
+the full sensor input. A brief transition could be missing. The evidence points
+to a positioning or timing problem, not a reason to treat cyan as permission to
+press. The next useful measurement is whether a positioning gesture actually
+reduces the visual offset to the moving target before waiting again.
+
+### Controlled probes, not scored runs
+
+With a fixed anchor taken from an earlier model move, three unscored replays
+of the first A1 script ended on the middle object, with 15, 13 and 16 pointer
+moves. The same prior `move` was a single jump. No pick was submitted.
+
+On E4, a separate scripted probe used **different, manually selected** color
+conditions to exercise both parts of the [visual sequence](../design/protocol-and-host-integration.md#visual-controls).
+The tap arrived at 21.620 s, followed by a key-down 282 ms later and a matching
+release after 1,103 ms. The display briefly showed a grasp but the object
+slipped during the lift. With an absent first cue, neither action ran.
+No probe coordinates, signals or scripts entered the scored model runs or
+production code. These are browser input checks, not native desktop acceptance.

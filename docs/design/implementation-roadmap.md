@@ -8,7 +8,7 @@
 open-skydive/
 ├── Cargo.toml                      # Workspace root (shared lints, release LTO, tokio/serde/tracing versions)
 ├── crates/
-│   ├── skydive-proto/              # Zero-IO wire types, 25-command streaming DSL parser, Host RPC schemas
+│   ├── skydive-proto/              # Zero-IO wire types, streaming DSL parser, Host RPC schemas
 │   ├── skydive-transport/          # RealtimeTransport: local channels + StreamMux & remote HTTP/2 WS binary mux
 │   ├── skydive-platform/           # OS abstraction traits + ClientExecutor + 16x16 settlement + DPI + Trace/Recorder
 │   │   ├── src/macos*.rs           # CoreGraphics excluded capture, CGEvent+UserData, AXUIElement, CGEventTap
