@@ -1238,24 +1238,31 @@ impl ClientExecutor {
                         motion.as_mut(),
                         batch_results.last_mut(),
                     ) {
-                        let previous = track.measured.point;
-                        if let Err(err) = track.advance(reference).and_then(|()| {
+                        let observed_at = reference.capture_ntp_ms;
+                        let update = track.sample(reference).and_then(|moved| {
                             if track_app != self.decision_app {
                                 return Err(PlatformError::StaleTarget);
                             }
-                            if previous == track.measured.point {
-                                self.check_visual_scope(track.measured.frame_generation)
-                            } else {
+                            if moved {
                                 self.follow_pointer(frame_id, transport, track.measured)
+                            } else {
+                                self.check_visual_scope(track.measured.frame_generation)
                             }
-                        }) {
+                        });
+                        if let Err(err) = update {
                             tracing::warn!(%err, "target lost at observation boundary");
                             last.ok = false;
                             last.error =
                                 Some("Visual track lost; reacquire on the current screen.".into());
                         } else {
-                            track.begin_turn();
-                            last.tracked_target = Some(track.measured);
+                            if track.measured.capture_ntp_ms == observed_at {
+                                track.begin_turn();
+                                last.tracked_target = Some(track.measured);
+                            } else {
+                                // The sampling gap may straddle a turn. Never publish the
+                                // previous measurement or act until a fresh decision.
+                                stale_track = true;
+                            }
                             window.target = Some(track);
                         }
                     }

@@ -68,6 +68,7 @@ pub(crate) struct TargetTrack {
     contrast: u32,
     dimensions: (u32, u32),
     started: u64,
+    last_motion: u64,
     anchor: Point,
     moved: bool,
     pub measured: TrackedTarget,
@@ -113,6 +114,7 @@ impl TargetTrack {
             contrast,
             dimensions: (frame.width, frame.height),
             started: frame.capture_ntp_ms,
+            last_motion: frame.capture_ntp_ms,
             anchor: point,
             moved: false,
             measured: TrackedTarget {
@@ -134,6 +136,10 @@ impl TargetTrack {
         self.moved
     }
 
+    fn stationary(&self) -> bool {
+        self.measured.capture_ntp_ms - self.last_motion >= 200
+    }
+
     /// A brief occlusion can expose a look-alike moving in the other direction.
     /// Keep the last confirmed trajectory, but never move or publish a prediction.
     pub fn sample(&mut self, frame: &CapturedRgbaFrame) -> Result<bool, PlatformError> {
@@ -146,7 +152,7 @@ impl TargetTrack {
                     && (1..=150)
                         .contains(&frame.capture_ntp_ms.saturating_sub(last.capture_ntp_ms))
                     && frame.capture_ntp_ms - self.started <= MAX_TRACK_AGE_MS
-                    && last.velocity.x.hypot(last.velocity.y) >= 100.0 =>
+                    && (self.stationary() || last.velocity.x.hypot(last.velocity.y) >= 100.0) =>
             {
                 self.moved = true;
                 Ok(false)
@@ -227,6 +233,7 @@ impl TargetTrack {
         let along = (i64::from(x) - i64::from(lx)) * dx + (i64::from(y) - i64::from(ly)) * dy;
         if residual > 76
             || lateral(x, y) > 8
+            || (self.stationary() && distance(x, y) > RADIUS / 2)
             || residual * 5 >= self.contrast * 4
             || (travel > 6 && along < -2 * travel)
             || rival.is_some_and(|(score, _, _)| score <= error + 4)
@@ -238,6 +245,9 @@ impl TargetTrack {
             y as f32 * 1000.0 / (frame.height - 1) as f32,
         );
         self.moved |= (point.x - self.anchor.x).hypot(point.y - self.anchor.y) > 8.0;
+        if (x, y) != (lx, ly) {
+            self.last_motion = frame.capture_ntp_ms;
+        }
         self.measured = TrackedTarget {
             point,
             velocity: Point::new(
@@ -379,6 +389,20 @@ mod tests {
         assert!(target.measured.velocity.x > 1000.0);
         assert!(target.advance(&scene(550, &[])).is_err());
         assert_eq!(target.measured.capture_ntp_ms, 500);
+    }
+
+    #[test]
+    fn a_distractor_crossing_a_stationary_patch_does_not_drag_it_away() {
+        let mut track =
+            TargetTrack::new(&scene(100, &[(80, 48)]), Point::new(500.0, 500.0), 1).unwrap();
+        for at in [150, 200, 250, 300] {
+            assert!(!track.sample(&scene(at, &[(80, 48)])).unwrap());
+        }
+        assert!(!track.sample(&scene(350, &[(88, 52)])).unwrap());
+        assert_eq!(track.measured.capture_ntp_ms, 300);
+        assert!(!track.sample(&scene(400, &[(80, 48)])).unwrap());
+        assert_eq!(track.measured.capture_ntp_ms, 400);
+        assert!(track.moved_since_decision());
     }
 
     #[test]
