@@ -134,6 +134,27 @@ impl TargetTrack {
         self.moved
     }
 
+    /// A brief occlusion can expose a look-alike moving in the other direction.
+    /// Keep the last confirmed trajectory, but never move or publish a prediction.
+    pub fn sample(&mut self, frame: &CapturedRgbaFrame) -> Result<bool, PlatformError> {
+        let last = self.measured;
+        match self.advance(frame) {
+            Ok(()) => Ok(self.measured.point != last.point),
+            Err(PlatformError::StaleTarget)
+                if frame.display_id == last.display_id
+                    && (frame.width, frame.height) == self.dimensions
+                    && (1..=150)
+                        .contains(&frame.capture_ntp_ms.saturating_sub(last.capture_ntp_ms))
+                    && frame.capture_ntp_ms - self.started <= MAX_TRACK_AGE_MS
+                    && last.velocity.x.hypot(last.velocity.y) >= 100.0 =>
+            {
+                self.moved = true;
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     #[allow(clippy::cast_precision_loss)]
     pub fn advance(&mut self, frame: &CapturedRgbaFrame) -> Result<(), PlatformError> {
         let last = self.measured;
@@ -151,11 +172,16 @@ impl TargetTrack {
             (last.point.y + last.velocity.y * seconds).clamp(0.0, 1000.0),
         );
         let (px, py) = pixel(frame, predicted);
+        let (lx, ly) = pixel(frame, last.point);
+        let dx = px as f32 - lx as f32;
+        let dy = py as f32 - ly as f32;
+        let travel = dx.hypot(dy);
         let reach = (u32::try_from(dt).expect("bounded sample gap") / 3 + 7).min(48);
         let x0 = px.saturating_sub(reach).max(RADIUS);
         let y0 = py.saturating_sub(reach).max(RADIUS);
         let x1 = (px + reach).min(frame.width - RADIUS - 1);
         let y1 = (py + reach).min(frame.height - RADIUS - 1);
+        let distance = |x: u32, y: u32| x.abs_diff(px) + y.abs_diff(py);
         let cost = |x: u32, y: u32| {
             let origin = ((y - RADIUS) * frame.width + x - RADIUS) as usize;
             let error: u32 = self
@@ -163,8 +189,7 @@ impl TargetTrack {
                 .iter()
                 .map(|&(offset, color)| difference(rgb(frame, origin + offset), color).min(255))
                 .sum();
-            error / u32::try_from(self.template.len()).expect("bounded template")
-                + x.abs_diff(px).max(y.abs_diff(py))
+            error / u32::try_from(self.template.len()).expect("bounded template") + distance(x, y)
         };
         // Coarse search, then refine at sensor resolution. Competing matches
         // outside the winning neighborhood are not interchangeable targets.
@@ -189,9 +214,11 @@ impl TargetTrack {
             .filter(|&&(_, cx, cy)| cx.abs_diff(x).max(cy.abs_diff(y)) >= 8)
             .min()
             .map(refine);
-        let residual = error - x.abs_diff(px).max(y.abs_diff(py));
+        let residual = error - distance(x, y);
+        let along = (x as f32 - lx as f32) * dx + (y as f32 - ly as f32) * dy;
         if error > 76
             || residual * 5 >= self.contrast * 4
+            || (travel > 6.0 && along < -2.0 * travel)
             || rival.is_some_and(|(score, _, _)| score <= error + 4)
         {
             return Err(PlatformError::StaleTarget);
@@ -342,6 +369,21 @@ mod tests {
         assert!(target.measured.velocity.x > 1000.0);
         assert!(target.advance(&scene(550, &[])).is_err());
         assert_eq!(target.measured.capture_ntp_ms, 500);
+    }
+
+    #[test]
+    fn short_occlusion_does_not_switch_to_an_opposing_distractor() {
+        let mut track =
+            TargetTrack::new(&scene(100, &[(40, 48)]), Point::new(250.0, 500.0), 1).unwrap();
+        assert!(track.sample(&scene(150, &[(50, 48)])).unwrap());
+        assert!(track.sample(&scene(200, &[(60, 48)])).unwrap());
+        let confirmed = track.measured;
+        assert!(!track.sample(&scene(250, &[(55, 48)])).unwrap());
+        assert_eq!(track.measured, confirmed);
+        assert!(track.sample(&scene(300, &[(45, 48), (80, 48)])).unwrap());
+        assert_eq!(track.measured.point, Point::new(500.0, 500.0));
+        assert!(!track.sample(&scene(350, &[])).unwrap());
+        assert!(track.sample(&scene(500, &[])).is_err());
     }
 
     #[test]

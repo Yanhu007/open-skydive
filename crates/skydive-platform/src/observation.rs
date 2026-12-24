@@ -221,7 +221,7 @@ impl MotionWindow {
     ) -> Result<TrackedTarget, PlatformError> {
         let mut track = TargetTrack::new(reference, point, self.scope.generation)?;
         for sample in &self.samples {
-            track.advance(sample)?;
+            track.sample(sample)?;
             tokio::task::yield_now().await;
         }
         let latest = thumbnail(&self.scope.sample(true).await?);
@@ -265,12 +265,10 @@ impl MotionWindow {
         let small = thumbnail(&frame);
         if self.continuous {
             let mut update = None;
-            if let Some(target) = &mut self.target {
-                let old = target.measured.point;
-                target.advance(&small)?;
-                if target.measured.point != old {
-                    update = Some(target.measured);
-                }
+            if let Some(target) = &mut self.target
+                && target.sample(&small)?
+            {
+                update = Some(target.measured);
             }
             if self.samples.len() == 60 {
                 self.samples.pop_front();
