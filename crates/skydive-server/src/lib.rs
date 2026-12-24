@@ -625,6 +625,7 @@ mod tests {
                     start_watch_test(visual, TurnPolicy::Standard).await;
                 let first = turns.recv().await.unwrap();
                 assert_eq!(first.model, DEFAULT_COPILOT_MODEL);
+                assert_eq!(first.observation.prewarm_watch, visual);
                 let wait = CommandBody::Sleep { ms: 150 };
                 first.emit(wait.clone()).await;
                 if visual {
@@ -709,6 +710,57 @@ mod tests {
                     (1, 1, 0)
                 );
             }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn slow_watches_stop_consuming_the_goal_budget() {
+            let (mut client, mut turns, task) = start_watch_test(true, TurnPolicy::Standard).await;
+            let wait = CommandBody::Sleep { ms: 150 };
+            for at in [40, 100] {
+                let primary = turns.recv().await.unwrap();
+                primary.emit(wait.clone()).await;
+                finish_one(&mut client, primary, wait.clone(), at).await;
+                let mut watch = turns.recv().await.unwrap();
+                assert!(watch.observation.fast_watch);
+                timeout(
+                    Duration::from_secs(3),
+                    reply_to_refresh(&mut client, at + 20),
+                )
+                .await
+                .unwrap();
+                watch.release.closed().await;
+                let repair = turns.recv().await.unwrap();
+                assert!(repair.observation.inspect_summary.is_some());
+                repair.emit(wait.clone()).await;
+                finish_one(&mut client, repair, wait.clone(), at + 40).await;
+            }
+            let idle = turns.recv().await.unwrap();
+            assert!(!idle.observation.prewarm_watch);
+            idle.emit(wait.clone()).await;
+            finish_one(&mut client, idle, wait, 160).await;
+            let mut skipped = turns.recv().await.unwrap();
+            assert_eq!(skipped.model, DEFAULT_COPILOT_MODEL);
+            assert!(!skipped.observation.prewarm_watch);
+
+            let mut input = voice_input(false);
+            if let ClientEvent::InputTextAppend { visual_control, .. } = &mut input {
+                *visual_control = true;
+            }
+            client.push_screen_frame(frame(180, 1));
+            client.send_event(input).await.unwrap();
+            skipped.release.closed().await;
+            let new_goal = turns.recv().await.unwrap();
+            assert!(new_goal.observation.prewarm_watch);
+            client.send_event(ClientEvent::SessionStop).await.unwrap();
+            let metrics = task.await.unwrap();
+            assert_eq!(
+                (
+                    metrics.fast_watches,
+                    metrics.fast_timeouts,
+                    metrics.fast_skipped
+                ),
+                (2, 2, 1)
+            );
         }
 
         #[tokio::test(start_paused = true)]

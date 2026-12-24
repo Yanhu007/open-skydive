@@ -120,6 +120,16 @@ impl CopilotResponsesClient {
         })
     }
 
+    /// Share request-scoped auth and the HTTP pool, but not a socket whose
+    /// unfinished response must be discarded when a watch is cancelled.
+    #[must_use]
+    pub fn with_independent_ws(&self) -> Self {
+        Self {
+            ws: Arc::new(Mutex::new(None)),
+            ..self.clone()
+        }
+    }
+
     /// Returns `true` when a warm persistent `ws:/responses` socket is currently pooled.
     pub async fn is_ws_warm(&self) -> bool {
         self.ws.lock().await.is_some()

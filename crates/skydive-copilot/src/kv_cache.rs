@@ -98,6 +98,8 @@ pub struct TemporalVisionBundle {
     pub visual_control: bool,
     pub tracked_target: Option<TrackedTarget>,
     pub drag_feedback: Option<DragFeedback>,
+    /// Transport hint only: open a watch socket during this primary turn.
+    pub prewarm_watch: bool,
     /// A single non-activating watch step delegated by the primary model.
     pub fast_watch: bool,
     /// Sensor time of the image used for grounding (zero for untimed inputs).

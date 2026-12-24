@@ -35,6 +35,7 @@ const OBSERVATION_DRAIN_GRACE: Duration = Duration::from_millis(250);
 /// transport's 120-second response timeout.
 const MOTION_DECISION_BUDGET: Duration = Duration::from_secs(12);
 const WATCH_BUDGET: Duration = Duration::from_millis(2_500);
+const WATCH_TIMEOUTS_PER_GOAL: u8 = 2;
 
 fn is_window_launch_hotkey(keys: &[String]) -> bool {
     let lower: Vec<String> = keys.iter().map(|k| k.to_ascii_lowercase()).collect();
@@ -212,6 +213,8 @@ pub struct SessionMetrics {
     pub fast_watches: usize,
     /// Watches that requested a fresh primary decision without dispatching.
     pub fast_handoffs: usize,
+    pub fast_timeouts: usize,
+    pub fast_skipped: usize,
     pub fresh_retries: usize,
     pub coalesced_waits: usize,
     pub drag_measurements: usize,
@@ -326,6 +329,7 @@ pub struct SessionActor {
     prefix: Option<ConversationPrefix>,
     prev_keyframe: Option<ScreenFramePayload>,
     visual: VisualControl,
+    watch_timeouts: u8,
     latest_action_ctx: ActionContext,
     ax_diff_tracker: AxDiffTracker,
     pending_inspect_summary: Option<String>,
@@ -370,6 +374,7 @@ impl SessionActor {
             prefix: None,
             prev_keyframe: None,
             visual: VisualControl::default(),
+            watch_timeouts: 0,
             latest_action_ctx: ActionContext::default(),
             ax_diff_tracker: AxDiffTracker::new(),
             pending_inspect_summary: None,
@@ -545,6 +550,7 @@ impl SessionActor {
                         prefix.append_steer(&text);
                     } else {
                         self.prev_keyframe = None;
+                        self.watch_timeouts = 0;
                         self.visual.enabled =
                             visual_control && mode == skydive_proto::ExecutionMode::Act;
                         let mut goal = text.clone();
@@ -957,18 +963,22 @@ impl SessionActor {
                     self.policy,
                     TurnPolicy::SelectiveVerification | TurnPolicy::Adaptive
                 );
-            let watch_model = self.runner.fast_watch_model().filter(|model| {
-                next == NextObservation::AfterWait
-                    && fresh
+            let observer = self.runner.fast_watch_model().filter(|model| {
+                visual_control
                     && routine
                     && !speech_anchor
                     && !verification_pending
                     && tracked_target.is_none()
                     && drag_feedback.is_none()
-                    && (!context_frames.is_empty() || previous.is_some())
                     && primary.model() == DEFAULT_COPILOT_MODEL
                     && *model != primary.model()
             });
+            let after_wait = next == NextObservation::AfterWait
+                && fresh
+                && (!context_frames.is_empty() || previous.is_some());
+            let budget_left = self.watch_timeouts < WATCH_TIMEOUTS_PER_GOAL;
+            metrics.fast_skipped += usize::from(observer.is_some() && after_wait && !budget_left);
+            let watch_model = observer.filter(|_| after_wait && budget_left);
             let fast_watch = watch_model.is_some();
             let mut prefix =
                 watch_model.map_or_else(|| primary.clone(), |model| primary.for_fast_watch(model));
@@ -1000,6 +1010,7 @@ impl SessionActor {
                 visual_control,
                 tracked_target,
                 drag_feedback,
+                prewarm_watch: observer.is_some() && !after_wait && budget_left,
                 fast_watch,
                 capture_ntp_ms,
                 prev_capture_ntp_ms: prev.map(|(ts, _)| *ts),
@@ -1081,6 +1092,8 @@ impl SessionActor {
                         // No command or approval to replay. The replacement has inspect
                         // context, so it cannot recursively refresh a slow provider.
                         if fast_watch {
+                            self.watch_timeouts += 1;
+                            metrics.fast_timeouts += 1;
                             return self.handoff_watch(metrics).await;
                         }
                         metrics.motion_refreshes += 1;
