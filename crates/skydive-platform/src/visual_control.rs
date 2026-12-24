@@ -13,6 +13,7 @@ pub(crate) const MAX_GAP_MS: u64 = 250;
 pub(crate) const MAX_TRACK_AGE_MS: u64 = 8_000;
 pub(crate) const MAX_POINTER_AGE_MS: u64 = 120;
 const RADIUS: u32 = 12;
+const DRAG_RADIUS: u32 = 7;
 
 #[derive(Default)]
 pub(crate) struct VisualFeedback {
@@ -79,6 +80,7 @@ fn difference(a: [u8; 3], b: [u8; 3]) -> u32 {
 /// location: every reported position must match pixels in the new frame.
 pub(crate) struct TargetTrack {
     template: Vec<(usize, [u8; 3])>,
+    radius: u32,
     contrast: u32,
     dimensions: (u32, u32),
     started: u64,
@@ -95,17 +97,27 @@ impl TargetTrack {
         point: Point,
         generation: u64,
     ) -> Result<Self, PlatformError> {
+        Self::from_patch(frame, point, generation, RADIUS, 2)
+    }
+
+    fn from_patch(
+        frame: &CapturedRgbaFrame,
+        point: Point,
+        generation: u64,
+        radius: u32,
+        stride: usize,
+    ) -> Result<Self, PlatformError> {
         if !(0.0..=1000.0).contains(&point.x) || !(0.0..=1000.0).contains(&point.y) {
             return Err(PlatformError::StaleTarget);
         }
         let (x, y) = pixel(frame, point);
-        if x < RADIUS || y < RADIUS || x + RADIUS >= frame.width || y + RADIUS >= frame.height {
+        if x < radius || y < radius || x + radius >= frame.width || y + radius >= frame.height {
             return Err(PlatformError::StaleTarget);
         }
-        let origin = ((y - RADIUS) * frame.width + x - RADIUS) as usize;
+        let origin = ((y - radius) * frame.width + x - radius) as usize;
         let mut template = Vec::new();
-        for dy in (0..=2 * RADIUS).step_by(2) {
-            for dx in (0..=2 * RADIUS).step_by(2) {
+        for dy in (0..=2 * radius).step_by(stride) {
+            for dx in (0..=2 * radius).step_by(stride) {
                 let offset = (dy * frame.width + dx) as usize;
                 template.push((offset, rgb(frame, origin + offset)));
             }
@@ -126,6 +138,7 @@ impl TargetTrack {
         }
         Ok(Self {
             template,
+            radius,
             contrast,
             dimensions: (frame.width, frame.height),
             started: frame.capture_ntp_ms,
@@ -167,7 +180,7 @@ impl TargetTrack {
     }
 
     fn patch_error(&self, frame: &CapturedRgbaFrame, x: u32, y: u32) -> u32 {
-        let origin = ((y - RADIUS) * frame.width + x - RADIUS) as usize;
+        let origin = ((y - self.radius) * frame.width + x - self.radius) as usize;
         let error: u32 = self
             .template
             .iter()
@@ -183,10 +196,10 @@ impl TargetTrack {
         reach: u32,
         penalty: impl Fn(u32, u32) -> u32,
     ) -> Result<(u32, u32), PlatformError> {
-        let x0 = px.saturating_sub(reach).max(RADIUS);
-        let y0 = py.saturating_sub(reach).max(RADIUS);
-        let x1 = (px + reach).min(frame.width - RADIUS - 1);
-        let y1 = (py + reach).min(frame.height - RADIUS - 1);
+        let x0 = px.saturating_sub(reach).max(self.radius);
+        let y0 = py.saturating_sub(reach).max(self.radius);
+        let x1 = (px + reach).min(frame.width - self.radius - 1);
+        let y1 = (py + reach).min(frame.height - self.radius - 1);
         let cost = |x: u32, y: u32| self.patch_error(frame, x, y) + penalty(x, y);
         // Coarse search, then refine both candidates at thumbnail resolution.
         let mut candidates = Vec::new();
@@ -331,10 +344,11 @@ impl DragProbe {
         if !(2..=64).contains(&span) {
             return None;
         }
-        let source = TargetTrack::new(before, from, generation).ok()?;
-        let destination = (span > 2 * RADIUS)
-            .then(|| TargetTrack::new(before, to, generation).ok())
-            .flatten();
+        // Dense sampling near the grab point prevents a stationary track or
+        // bezel from dominating the motion of a small handle.
+        let patch = |point| TargetTrack::from_patch(before, point, generation, DRAG_RADIUS, 1).ok();
+        let source = patch(from)?;
+        let destination = (span > 2 * DRAG_RADIUS).then(|| patch(to)).flatten();
         Some(Self {
             source,
             destination,
@@ -373,7 +387,7 @@ impl DragProbe {
         );
         let destination = self.destination.and_then(|patch| {
             let (dx, dy) = patch.locate(after, (u, v), 2 * RADIUS, |_, _| 0).ok()?;
-            (dx.abs_diff(mx).max(dy.abs_diff(my)) > RADIUS).then(|| {
+            (dx.abs_diff(mx).max(dy.abs_diff(my)) > DRAG_RADIUS).then(|| {
                 displaced(
                     self.to,
                     i64::from(dx) - i64::from(u),
@@ -627,6 +641,32 @@ mod tests {
                 .measure(&scene(510, &[(40, 48), (80, 48)]), 9)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn drag_feedback_follows_a_small_handle_not_its_stationary_frame() {
+        let handle = |at, center: usize| {
+            let mut frame = scene(at, &[]);
+            for y in 36..=60_usize {
+                for x in 28..=52_usize {
+                    let edge = x.abs_diff(40).max(y.abs_diff(48));
+                    if edge >= 10 || x.abs_diff(center) <= 2 && y.abs_diff(48) <= 2 {
+                        let index = (y * 161 + x) * 4;
+                        frame.rgba[index..index + 4].copy_from_slice(&[230, 230, 255, 255]);
+                    }
+                }
+            }
+            frame
+        };
+        let probe = DragProbe::new(
+            &handle(100, 40),
+            Point::new(250.0, 500.0),
+            Point::new(350.0, 500.0),
+            1,
+        )
+        .unwrap();
+        let feedback = probe.measure(&handle(250, 42), 1).unwrap();
+        assert_eq!(feedback.observed, Point::new(262.5, 500.0));
     }
 
     #[test]
