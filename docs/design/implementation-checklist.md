@@ -226,9 +226,10 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
   - [x] Add an optional [one-step watch](protocol-and-host-integration.md#one-step-watch) after a passive wait, with a bounded handoff to the primary for all activations and verification.
   - [x] Isolate the watch socket, limit missed deadlines per goal and [compare the two routing policies on the same build](../research/miniskydive-realtime-comparison.md#live-one-step-watch-experiments). The observer did not deliver a usable command in either cohort.
   - [x] Carry forward all five open outcomes in the [visual reliability plan](implementation-roadmap.md#visual-reliability-plan) using the [decision-age audit](../research/miniskydive-realtime-comparison.md#decision-age-audit).
-  - [ ] **P0-A** Prepare bounded local trajectories before receiving the tracking point.
-  - [ ] **P0-B** Refresh late pre-command decisions using motion and evidence age.
-  - [ ] **P0-C** Reduce redundant image and wait work without dropping unique evidence.
+  - [x] **P0-A implementation** Prepare local candidate paths before the tracking point arrives. Confirm the original patch and current pixels after history eviction.
+  - [x] **P0-B implementation** Bound routine moving-screen decisions by the visual evidence lifetime, then require a fresh replacement.
+  - [x] **P0-C first pass** Trim over-age keyframes on eligible waits and prewarm a missing primary socket during an optional watch.
+  - [ ] **P0 acceptance** Measure live target identity, repeated waits and inspections, capture cost and paired correct latency against the [promotion gates](implementation-roadmap.md#visual-reliability-plan). Controlled replay is not an Arena pass.
   - [ ] **P1-A** Verify alignment through final placement, including loss and reacquisition.
   - [ ] **P1-B** Demonstrate nonblocking observation with primary-only input authority and a measurable correct-completion benefit.
   - [ ] Demonstrate repeatable faster correct picks and successful moving-object manipulation before enabling visual controls by default. The [paired experiment](../research/miniskydive-realtime-comparison.md#visual-control-experiment) improved correct answers per minute but did not meet either gate.

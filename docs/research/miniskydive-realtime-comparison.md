@@ -979,3 +979,46 @@ selected point on fresh pixels. Independently compare pre-command refresh
 and the image budget after a passive wait. Reject uncertain identity
 rather than substituting the nearest object. Measure first **correct**
 input and final placement separately from faster observation or more moves.
+
+### First implementation and fixed-input checks
+
+**2026-12-25.** We ran eight unscored pairs on the original
+[A1 page](https://github.com/MiG-NJU/MiniSkydive/tree/cfda1e9ccc6607627a0d1f816f83040b16af5dff/skydive-arena).
+We verified all 61 suite files against the earlier manifest. Each pair
+used the same recorded commands and schedule, Chrome 159 at 1366x768,
+standard policy and visual controls enabled. The comparison is
+[`526a8ba`](https://github.com/Yanhu007/open-skydive/tree/526a8ba24845fcaa2b8a131d90d3d302db5f4704)
+versus [`30e219c`](https://github.com/Yanhu007/open-skydive/tree/30e219cd2fa5fa2c6d79ee9c0fa146541e510956),
+**not** `main`. The driver replayed fixed inputs rather than making live
+model requests. The only click in each run started the page. No pick was
+submitted and no script data was supplied to the tracker.
+
+| Probe | Previous visual build | First P0 build |
+| --- | --- | --- |
+| Original timing, one pair | 1,333 ms anchor age; pointer moved | 1,323 ms; pointer moved |
+| Same script with `track` and subsequent commands delayed 3 s, three pairs | 4,327-4,335 ms; 3 stale rejections, no moves | 4,320-4,327 ms; 3 reacquisitions, first move 94-98 ms after command output |
+| Delayed first command, one pair | Fresh observation requested after 75,427 ms; 1,207 local reads | Requested after 7,987 ms; 179 local reads |
+| Passive wait, three pairs | 4 image parts on the next request, 9 across the sequence | 3 on the next request, 8 across the sequence |
+
+In the late-anchor runs the selected patch began on the left. The new
+executor moved to approximately (689, 448) in the browser and finished
+near (689, 440), on the middle object in all three recordings. The
+archived official exports for this first script (`d5685b66`) independently
+identify the middle position. This is one repeated path, not three unseen
+examples or a measured gain in A1 accuracy. The client did not replay
+intermediate pointer positions.
+
+The stall probe used a fixed delay based on the earlier 75.321 s request.
+Neither build moved the pointer. The new build requested a replacement
+before receiving the obsolete line; its next request began at 8.054 s.
+All three history probes retained the current image and two motion
+previews and omitted only the older keyframe. The shorter wait and the
+smaller payload are separate effects. A gated WebSocket test also confirmed
+that a missing primary connection can be prewarmed during a watch without
+submitting another prompt. No live latency or token savings are inferred.
+
+**Still open:** evaluate the [promotion gates](../design/implementation-roadmap.md#visual-reliability-plan)
+on matched live tasks and unseen paths. Keep separate counts for rejected
+tracks, identity switches, late decisions, unproductive waits and repeated
+inspections. The manipulation loop, parallel observation experiment and
+dual-OS speech and desktop acceptance remain downstream work.

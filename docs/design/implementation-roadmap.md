@@ -205,6 +205,12 @@ windows. Report failures, wall time per correct answer, matched sample
 size, P50/P95 and cost. An empty or sparse overlap cannot pass the speed
 gate. Retest affected tasks after each change; reserve full acceptance for P2.
 
+**First checkpoint (2026-12-25):** P0-A and P0-B have working paths; P0-C
+has an initial history filter and reciprocal socket prewarm. The
+[eight fixed-input pairs](../research/miniskydive-realtime-comparison.md#first-implementation-and-fixed-input-checks)
+exercise those visual mechanisms without scoring task completion. Live
+acceptance, P1-A, P1-B and P2 are not complete.
+
 ---
 
 ## 4. `skydive-lab` Acceptance Criteria & Benchmarks

@@ -73,6 +73,15 @@ track. Re-observe rather than retargeting a click. The server accepts a
 `tracked_target` measurement only on the matching current image. Motion
 estimates stay outside the stored prefix.
 
+The local replay buffer still spans at most three seconds. If its oldest
+sample can no longer bridge the start of the decision, the executor may
+use one of up to six locally prepared paths. The original anchor must
+match, nearby paths must agree, and the selected patch must be confirmed
+on the last sample and on a fresh pull. A gap, ambiguity, expiry, major
+transition or foreground change invalidates this shortcut. Preparation
+alone never moves the pointer. No candidate image, path or new wire message
+is sent to the server.
+
 For a short `drag` (2-64 thumbnail pixels on the longer axis), the final
 successful result may carry `drag_feedback`. Its `from` and `to` are the
 requested points; `observed` is where the grab-point patch was found on
@@ -137,8 +146,9 @@ proposal. Provider failures remain explicit errors. A successful watch
 returns to the primary on the next settled screen; watches never chain.
 
 The runner maintains a separate watch WebSocket. It may prewarm its
-vision-enabled handshake during an eligible primary request, without
-submitting a second prompt or delaying the primary. Both sockets use the
+vision-enabled handshake during an eligible primary request or reopen a
+missing primary socket during a watch. Neither operation submits a second
+prompt or holds up the active turn. Both sockets use the
 same request-scoped token provider and generation checks. Dropping an
 unfinished watch discards only its socket. Two missed watch deadlines
 disable further delegation and watch prewarming for that goal. A normal
@@ -247,11 +257,19 @@ still requires execution results. On this path `stage_timings.observation_cutoff
 records elapsed time since the turn began; zero TTFT and usage on that telemetry
 frame mean **unavailable**, not a zero-cost inference.
 
-The opt-in adaptive profile can also drop a stalled decision *before* its first
-command on a moving screen. After 12 seconds it sends `computer.inspect.started`
-instead of issuing a command or reporting a completed batch. The matching fresh
-observation opens a new turn. This does not apply to static, speech-anchored,
-inspection or recovery requests and never retries dispatched input.
+On a routine moving screen, the opt-in adaptive profile can refresh once
+after 12 seconds without a first command. Visual control independently
+applies the eight-second reference lifetime when motion previews are
+present, except during inspection, recovery, speech, pending selective
+verification or drag feedback. The sidecar subtracts time since capture
+and skips inference entirely if that budget is already spent. Remote mode
+times from request start to avoid assuming synchronized clocks; the
+executor still checks the source timestamp. The earlier of the visual
+deadline and any watch budget wins.
+
+Expiry sends `computer.inspect.started` rather than a command or a completed
+batch. The replacement needs a matching newer observation and cannot start
+another motion refresh. Neither path retries dispatched input.
 
 With visual controls and no speech anchor, an empty or invalid response or
 a challenged terminal requests a new observation before the one allowed

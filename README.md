@@ -197,6 +197,9 @@ runner. It cannot click, type, approve or finish a task. In the
 Sol returned no usable command before the deadline. These trials and the
 [earlier tracking experiment](./docs/research/miniskydive-realtime-comparison.md#visual-control-experiment)
 do not establish a repeatable speedup on correct answers. Both features remain off by default.
+The [visual reliability plan](./docs/design/implementation-roadmap.md#visual-reliability-plan)
+tracks the remaining acceptance gates and the first changes for
+[late tracking decisions](./docs/research/miniskydive-realtime-comparison.md#decision-age-audit).
 
 | Benchmark Suite | Scope | Verified Baseline (`gpt-6.1-terra`) |
 | --- | --- | --- |

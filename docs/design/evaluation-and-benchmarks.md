@@ -111,8 +111,9 @@ and recovery context. `minimal_effort` requests `none` on routine static turns,
 `instant_router` enables deterministic routing, and
 `selective_verification` challenges unverified completion after selected mutations.
 `adaptive` combines the first two changes on static turns and verification, not
-routing. It keeps temporal context on dynamic turns. If an ordinary moving-screen
-request produces no parsed command for 12 seconds, only `adaptive` drops it and
+routing. It keeps temporal context on dynamic turns. Without visual
+controls, if an ordinary moving-screen request produces no parsed command
+for 12 seconds, only `adaptive` drops it and
 requests a fresh observation once. Static images, speech anchors, inspection,
 recovery and turns that already produced a command are exempt. The replacement
 has inspection context and cannot recursively trigger the same refresh.
@@ -146,13 +147,19 @@ eligible turns kept on the primary after the second timeout. Do not combine
 runs sharing a socket with runs using independent prewarmed sockets. `fresh_retries`
 counts new inspection requests for a retry, not all nacks. `coalesced_waits`
 counts discarded repeat sleeps in one stream; `drag_measurements` counts
-accepted next-frame estimates, not completed drops. Offline runs do not
-contact a watch model even when the environment variable is set.
+accepted next-frame estimates, not completed drops. `omitted_keyframes`
+counts prior screens outside the three-second horizon suppressed after a
+passive wait with two distinct recent previews. `motion_refreshes` also
+counts expiry of the [visual decision budget](protocol-and-host-integration.md#23-interrupting-a-turn),
+including an expired sidecar frame rejected before making a request.
+Offline runs do not contact a watch model even when the environment
+variable is set. Compare [fixed-input checks](../research/miniskydive-realtime-comparison.md#first-implementation-and-fixed-input-checks)
+separately from live decisions, task passes and provider usage.
 
 ```sh
 cargo test -p skydive-platform --lib visual_control
 cargo test -p skydive-lab --lib -- tracking_catches retiring_a_track cue_tap conditional_hold drag_feedback unchanged_cue
-cargo test -p skydive-server --lib -- track_is_a_boundary blind_tap_after_positioning watch visual_recovery visual_wait
+cargo test -p skydive-server --lib -- track_is_a_boundary blind_tap_after_positioning watch visual_recovery visual_wait visual_motion expired_sidecar
 ```
 
 **Reading the JSON.** Exit code 0 means every trial passed its oracle, 1 means
