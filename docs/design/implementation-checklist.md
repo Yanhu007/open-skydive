@@ -229,8 +229,11 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
   - [x] **P0-A implementation** Prepare local candidate paths before the tracking point arrives. Confirm the original patch and current pixels after history eviction.
   - [x] **P0-B implementation** Bound routine moving-screen decisions by the visual evidence lifetime, allow one fresh replacement and stop if that replacement also expires.
   - [x] **P0-C first pass** Trim over-age keyframes on eligible waits and prewarm a missing primary socket during an optional watch.
-  - [ ] **P0 acceptance** Measure live target identity, repeated waits and inspections, capture cost and paired correct latency against the [promotion gates](implementation-roadmap.md#visual-reliability-plan). Controlled replay is not an Arena pass.
+  - [x] **P0 measurement** Compare late first movements, official outcomes, repeated waits and inspections, local capture and paired reaction times in the [three-way live retest](../research/miniskydive-realtime-comparison.md#three-way-p0-retest).
+  - [ ] **P0 acceptance** Preserve identity from a confirmed movement through the actual input and meet the [promotion gates](implementation-roadmap.md#visual-reliability-plan). A first on-target sample is not a correct answer.
   - [x] **P1-A execution** Guard dependent gestures at both ends, retain bounded drag measurements through combined holds, require new pixels and challenge immediate completion after manipulation.
+  - [x] **P1-A correction** Preserve a disjoint second stroke only after checking the whole path on a fresh post-release screen. Keep the [blanket-boundary regression](../research/miniskydive-realtime-comparison.md#gesture-checkpoint-retest) separate from the corrected build.
+  - [x] Compare the [corrected build against `main`](../research/miniskydive-realtime-comparison.md#final-matched-text-comparison) in a new window, including both unapproved baseline stops and a paired sensitivity check.
   - [ ] **P1-A acceptance** Verify alignment through final placement, including loss and reacquisition, against the application's own outcome.
   - [ ] **P1-B** Demonstrate nonblocking observation with primary-only input authority and a measurable correct-completion benefit.
   - [ ] Demonstrate repeatable faster correct picks and successful moving-object manipulation before enabling visual controls by default. The [paired experiment](../research/miniskydive-realtime-comparison.md#visual-control-experiment) improved correct answers per minute but did not meet either gate.

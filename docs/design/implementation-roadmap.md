@@ -209,7 +209,32 @@ gate. Retest affected tasks after each change; reserve full acceptance for P2.
 has an initial history filter and reciprocal socket prewarm. The
 [eight fixed-input pairs](../research/miniskydive-realtime-comparison.md#first-implementation-and-fixed-input-checks)
 exercise those visual mechanisms without scoring task completion. Live
-acceptance, P1-A, P1-B and P2 are not complete.
+acceptance was still open at this checkpoint.
+
+**After the [three-way retest](../research/miniskydive-realtime-comparison.md#three-way-p0-retest)
+and [gesture retest](../research/miniskydive-realtime-comparison.md#gesture-checkpoint-retest):**
+the one-replacement timeout and manipulation checks are implemented. In the
+[final comparison](../research/miniskydive-realtime-comparison.md#final-matched-text-comparison)
+the corrected build scored 10/40 on A1, passed 2/5 A2 tasks and sorted
+0/7 E4 items. Only three A1 picks were jointly correct. Keep visual control
+and delegation opt-in. The next work is:
+
+1. **P0-A/B: retain a usable target through the action window.** For each
+   matched trajectory, distinguish a rejected anchor, first on-target move,
+   subsequent loss, observed readiness, first correct activation and final
+   result. In the three-way retest four late first moves hit the target but
+   none became correct answers. Do not convert a hit, a forecast or a past
+   position into input authority. Keep separate timing for replacement
+   expiry and a new decision after actual progress.
+2. **P1-A: verify progress, not just input delivery.** Keep the disjoint
+   stroke control alongside changed-path and interrupted-gesture cases.
+   Measure time to the second effective action and per-axis response during
+   transport. Compare the moving handle with the destination independently;
+   test a stalled axis, premature release, loss and reacquisition. Count only
+   the application's settled placement. Retest A2 and E4 after changes.
+3. **P0-C, then P1-B and P2:** compare calls, image parts and complete usage
+   per correct result before adding parallel inference. The nonblocking
+   observer and full native acceptance gates above remain outstanding.
 
 ---
 

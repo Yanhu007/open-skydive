@@ -1017,8 +1017,283 @@ smaller payload are separate effects. A gated WebSocket test also confirmed
 that a missing primary connection can be prewarmed during a watch without
 submitting another prompt. No live latency or token savings are inferred.
 
-**Still open:** evaluate the [promotion gates](../design/implementation-roadmap.md#visual-reliability-plan)
+**Open at this checkpoint:** evaluate the [promotion gates](../design/implementation-roadmap.md#visual-reliability-plan)
 on matched live tasks and unseen paths. Keep separate counts for rejected
 tracks, identity switches, late decisions, unproductive waits and repeated
 inspections. The manipulation loop, parallel observation experiment and
 dual-OS speech and desktop acceptance remain downstream work.
+
+## From late tracking to verified manipulation
+
+**2026-12-25.** We separated three questions: whether a late tracking point
+can still lead to a correct pick, whether a gesture has the intended effect,
+and whether the resulting build completes the *same* task faster than `main`.
+These are tests of open-skydive on
+[Skydive-Arena](https://github.com/MiG-NJU/MiniSkydive/tree/cfda1e9ccc6607627a0d1f816f83040b16af5dff/skydive-arena),
+not a performance comparison with either MiniSkydive's client or OpenAI.
+
+We checked all 61 original files against their previously recorded SHA-256
+digests. Each revision ran from its own release build, with a fresh Chrome
+159 profile at 1366x768, the page's Chinese Agent instruction, the standard
+policy and `gpt-6.1-terra` alone. `main` used its defaults. The other builds
+enabled `SKYDIVE_VISUAL_CONTROL=1`, not a second model. The adapter delivered
+rendered pixels and executed page-local inputs. Setup, external timing,
+recording and result export were outside the model. No DOM, event stream,
+seed, answer or audio channel was added to the request.
+
+Each comparison had a fixed order and seed list before starting it. We
+checked the instruction digest and official game key within each group, every A1
+`scriptHash`, the A2 generated gap layout and the E4 simulation seed.
+Repeated official seeds measure repeatability, not additional independent
+tasks. Do not pool comparisons from different windows. The browser timer
+starts at instruction submission after connection prewarm and ends at
+visible results. A1 additionally uses the
+[official `rtMs`](https://github.com/MiG-NJU/MiniSkydive/blob/cfda1e9ccc6607627a0d1f816f83040b16af5dff/skydive-arena/cups.html#L1263-L1281)
+on jointly correct rounds. A2 requires `pass` and `end.data.win`; E4
+requires the [settled item classification and official pass](https://github.com/MiG-NJU/MiniSkydive/blob/cfda1e9ccc6607627a0d1f816f83040b16af5dff/skydive-arena/robot/simulation.js#L294-L334).
+An early stop, a partial score or an executor acknowledgment is never a
+successful completion time.
+
+### Three-way P0 retest
+
+**Tracking improved, but P0 did not beat the previous visual build on
+correct answers or time.** The 27 scored trials used four A1 ladders
+and five A2 L1 starts per arm. A1 used the official seed twice plus
+`motion-25-north` and `motion-25-east` (30 distinct scripts in 40 rounds).
+A2 used `live-01` twice plus `draw-25-north`, `draw-25-east` and
+`draw-25-west`. Each arm ran first three times. All nine groups matched.
+
+| Measure | `main` (`ac1ae71`) | Before (`526a8ba`) | P0 (`30e219c`) |
+| --- | ---: | ---: | ---: |
+| A1 correct | 7/40 | 11/40 | 11/40 |
+| A1 timeouts | 10 | 5 | 8 |
+| A1 mean points / 1,000 | 132.75 | 192.50 | 187.25 |
+| A1 mean seconds to results | 189.79 | 184.48 | 187.76 |
+| A1 total seconds per correct answer | 108.453 | 67.085 | 68.278 |
+| Official mean follow | 9.74% | 17.21% | 23.23% |
+| A1 requests / reported usage | 130 / 126 | 171 / 102 | 178 / 109 |
+| A1 first parsed command P50 / P95 (ms) | 1,528 / 7,426 | 3,180 / 7,388 | 2,394 / 7,136 |
+| A1 calls with a parsed command | 99 | 157 | 161 |
+| A1 local reads / image parts sent | 588 / 336 | 11,176 / 629 | 10,896 / 627 |
+| A1 adjacent sleeps / adjacent inspections | 38 / 2 | 27 / 0 | 22 / 0 |
+| A2 drag commands / browser downs / final strokes | 44 / 0 / 0 | 30 / 14 / 14 | 35 / 6 / 5 |
+| A2 official passes | 0/5 | 3/5 | 0/5 |
+
+On just **three** jointly correct A1 rounds versus `main`, P0 was faster
+three times. The median paired difference was -439 ms, a median ratio
+of 0.943, short of a 20% reduction. On the **five** jointly correct rounds
+versus `526a8ba`, P0 was faster twice; the median paired difference was
+**+655 ms**. Each comparison split the four whole-ladder wins 2-2. The
+first two baseline ladders took 230.54 and 234.62 s, the last two 147.28
+and 146.73 s. Even with prewarm and rotated order, this is not an isolated
+measurement of model or network latency.
+
+The older visual build moved the pointer on 8/26 `track` commands; 18 were
+followed by an inspection without a move. P0 moved on 16/29, with 13 such
+rejections. Of anchors older than 3.25 s, **0/16 versus 4/16** produced a
+first movement in the command batch. For those four P0 movements we could
+uniquely match the coordinates to changes in the
+[official pointer trace](https://github.com/MiG-NJU/MiniSkydive/blob/cfda1e9ccc6607627a0d1f816f83040b16af5dff/skydive-arena/cups.html#L1065-L1074)
+during the shuffle. We derived the viewport offset from the exported
+pointer-downs after the run and excluded non-unique matches. All four
+first positions were on target, 73-99 ms after command receipt. **None
+became a correct answer:** two rounds timed out and two ended in a wrong
+pick. A hit at one sample is not evidence of identity through the entire
+path. The first matched hit came only 139 ms before selection opened.
+
+P0 omitted seven old keyframes on A1, but sent only two fewer image parts
+overall than the previous visual build. On completed requests, connection
+work was reported on 34/109 versus 36/102. Consecutive waits in the
+executor log are not necessarily wasted. Incomplete provider usage prevents
+a token-cost comparison. The five motion refreshes were separate decisions,
+not a recursive inspection loop. Two replacements then took **10.247 s**
+and **15.161 s** to return a command: ordinary inspection context excluded
+them from the original time limit. `e54469c` bounds the replacement itself,
+not the total number of distinct decisions in a multi-step task.
+
+The three A2 wins took **39.833 s, 38.122 s and 46.013 s**, respectively,
+on the three custom layouts. There is no jointly successful time comparison.
+P0 used **no** motion refresh or history omission in these five A2 trials;
+the loss of passes cannot be attributed to either of those paths firing.
+One extra attempt, on `526a8ba` at the start of the third A2 group, hit
+macOS Secure Input 5.072 s after submission. It had one request and no
+official result. We kept the recording separately and resumed that group
+from its first arm, in order, after observation became available.
+
+### What the gesture recordings exposed
+
+In the 33 earlier calibration trials, five A2 responses sent two drags
+to a visual executor. Four produced one mouse-down and a new inspection.
+Three of those four tried to start the second stroke at the just-painted
+endpoint. The world had changed since the model saw it. The fourth used
+separate paths, so distance alone is not proof of safety. One **successful**
+run drew two separate strokes from a single response.
+
+E4 exposed the opposite failure: input arrived, but its effect was not
+known. Fourteen drag-and-hold sequences could lose the drag measurement
+when the key was pressed. In the recorded L2 lift the official events were
+`grasp` at 18.93 s, `lift` at 23.42 s, `release` at 51.96 s and `dropped`
+at 52.46 s. The overhead view before release still showed the marker at
+the destination rim. The reported end reason was `done`, with **zero**
+items correctly sorted.
+
+[`e54469c`](https://github.com/Yanhu007/open-skydive/tree/e54469c29c48398021f7d2fa8d76e4f7cc11165b)
+keeps one drag and one held key together and checks the cumulative result
+on newer same-scope pixels. The primary must inspect a claimed immediate
+completion again, without automatically repeating the input. The first
+version stopped **every** second drag. That protected connected segments
+but also suppressed the valid independent case. In the three-way A2
+comparison, the older visual build's three successes each contained
+two separate early strokes. This is evidence for retaining that capability,
+not proof the strokes alone made the runs succeed.
+
+[`ee92df7`](https://github.com/Yanhu007/open-skydive/tree/ee92df7b738fb0307f274daaffaeb100cda8f69b)
+admits one disjoint continuation only after a fresh local check along
+the entire proposed route. Connected paths, a drag after a key tap or
+a completed hold, and a third stroke still need a new
+decision. Each input remains separately subject to Guardian and the client
+guards. A rejection asks the primary to check for partial effects instead
+of assuming that nothing happened. See the
+[gesture contract](../design/protocol-and-host-integration.md#visual-controls).
+
+### Gesture checkpoint retest
+
+**The blanket boundary was not a rollout candidate.** A new, separate
+14-trial comparison ran `30e219c` against `e54469c` on five A2 L1 starts
+(official twice, north, south and west) and official E4 L1 and L2. The
+**same P0 binary** scored 0/5 on A2 in the first comparison and 5/5 here.
+The seed mix and timing window changed. Neither result should be taken as
+its stable success rate.
+
+| Measure | P0 | First checkpoints |
+| --- | ---: | ---: |
+| A2 official passes | 5/5 | 0/5 |
+| A2 median seconds on success | 42.562 | Not available |
+| A2 drag commands / actual downs / final strokes | 37 / 19 / 19 | 50 / 12 / 12 |
+| A2 median time between first two stroke events | 0.967 s | 13.585 s |
+| A2 requests / image parts | 63 / 216 | 65 / 209 |
+| E4 confirmed cue inputs / requests | 0/7 | 1/5 |
+| E4 grab / lift / dropped | 0 / 0 / 0 | 1 / 1 / 1 |
+| E4 correctly sorted | 0/7 | 0/7 |
+| E4 requests / image parts | 59 / 225 | 46 / 174 |
+| Both tasks: usage reports / requests | 68 / 122 | 44 / 111 |
+
+The first stroke itself was not the dominant gap: the median game time
+of the first stroke was 6.259 s versus 5.929 s. In 11 of the 12 A2
+checkpoint requests the model proposed another drag, but only **one**
+of those requests produced a browser mouse-down before the next decision.
+The actor deferred a speculative continuation twice, not in all five
+failures. Three P0 wins started with two separate strokes in the same
+response. Neither timing nor action choices are constant in live inference.
+The fixed inputs below isolate what the executor changed.
+
+On E4 the new build made 25 post-gesture checks, discarded three speculative
+continuations and returned 13 displacement estimates. One conditional key
+fired, but the successful grasp came from a **later** key, not that cue.
+The L2 recording shows the blue object lift at 28.32 s. Seven measured
+post-lift drags returned **zero vertical patch displacement**, including
+five with vertical pointer input. The overhead marker was still at the rim
+before release at 73.29 s. The object settled outside at 73.80 s. Ending
+at 74.8 s instead of the 130 s limit was therefore a failure, not a speedup.
+
+### Final matched text comparison
+
+**The latest opt-in build reached the results page sooner on all four A1
+ladders and answered more rounds correctly. It was not faster on the small
+jointly correct subset.** This final window comprised 22 new trials, 11
+per arm, on [`ac1ae71`](https://github.com/Yanhu007/open-skydive/tree/ac1ae71dec446ff6b9a97d99b20284a3a28dbfbc)
+and [`ee92df7`](https://github.com/Yanhu007/open-skydive/tree/ee92df7b738fb0307f274daaffaeb100cda8f69b).
+The A1 order alternated, using the official seed twice and two unseen
+seeds (`motion-25-south`, `motion-25-west`). A2 used `live-01` twice,
+`draw-25-north`, `draw-25-east` and a new `draw-25-latest` layout.
+E4 used the official L1 and L2 setups in opposite orders.
+
+| A1 group | First build | `main`: seconds / correct / timeouts | `ee92df7`: seconds / correct / timeouts |
+| --- | --- | ---: | ---: |
+| Official 1 | `ee92df7` | 175.702 / 1 / 2 | 153.093 / 4 / 0 |
+| South | `main` | 165.292 / 1 / 1 | 152.798 / 1 / 0 |
+| West | `ee92df7` | 164.701 / 2 / 0 | 155.208 / 4 / 0 |
+| Official 2 | `main` | 256.798 / 0 / 10 | 158.924 / 1 / 0 |
+| Mean seconds / total correct / total timeouts | | **190.623 / 4 of 40 / 13** | **155.006 / 10 of 40 / 0** |
+
+The mean reduction was **18.7%**. On the last official group `main`
+requested confirmation 5.257 s after submission. No approval was given.
+The browser ran on to ten timeouts. We kept that outcome. Excluding the
+**entire pair** as a sensitivity check leaves 168.565 versus 153.700 s,
+**8.8%** less time, 4/30 versus 9/30 correct. On just the two unseen
+ladders the reduction was **6.7%**. Of the 13 rounds that timed out on
+`main`, the new build answered **one correctly and twelve incorrectly**.
+Eliminating a timeout is not the same as solving the round.
+
+| Jointly correct A1 round | `main` reaction | `ee92df7` reaction | Paired change |
+| --- | ---: | ---: | ---: |
+| Official 1, L5 R1 | 2,148 ms | 5,542 ms | +3,394 ms |
+| South, L2 R2 | 1,839 ms | 2,679 ms | +840 ms |
+| West, L2 R1 | 3,106 ms | 1,489 ms | -1,617 ms |
+
+The latest build was faster on **one of three**, with a median change
+of **+840 ms**. Too few rounds overlap to infer a reliable effect. Total
+seconds divided by all correct answers fell from 190.62 to 62.00, a
+throughput measure, not the latency of a successful pick. Mean score rose
+from 74.5 to 181 and mean pointer follow from 4.81% to 28.05%. Of 29
+tracking commands, 14 produced a move, including 3/10 over 3.25 s old.
+Only eight first moves could be uniquely linked to a shuffle trace;
+seven hit the target at that sample. The others do not establish or rule
+out identity switches.
+
+| Measure | `main` | `ee92df7` |
+| --- | ---: | ---: |
+| A1 first parsed command P50 / P95 (ms) | 1,440 / 2,444 | 1,675 / 4,149 |
+| A1 requests with a first command / attempts | 83 / 135 | 200 / 219 |
+| A1 local reads / model image parts | 465 / 338 | 9,252 / 795 |
+| A1 model images per correct answer | 84.5 | 79.5 |
+| A1 adjacent sleeps / adjacent inspections | 62 / 2 | 49 / 0 |
+| A2 passes / starts | 0/5 | 2/5 |
+| A2 drag commands / actual downs / final strokes | 55 / 0 / 0 | 38 / 15 / 15 |
+| E4 correctly sorted / items | 0/7 | 0/7 |
+| All tasks: usage reports / requests | 207 / 216 | 214 / 334 |
+| All tasks: local reads / model image parts | 894 / 523 | 15,364 / 1,216 |
+
+On A2, the two passes took **39.065 s** (east) and **34.683 s**
+(`draw-25-latest`). The latter delivered two separate early strokes in
+one response; the former used two responses. Median time between the
+first two strokes was 3.429 s across all five runs. `main` also stopped
+for confirmation on its final A2 run at 28.136 s. This is retained as
+another failed attempt. No matched A2 completion speed can be calculated.
+On E4 neither arm registered a grasp or lift. The latest build issued 25
+post-gesture checks, and none of its four cue requests triggered. The one
+lift in the *previous* window is not a result for `ee92df7`.
+
+The latest A1 build omitted 16 older keyframes, but its denser capture and
+extra calls still cost more images overall. No moving-screen request hit
+the automatic refresh deadline in this final window. The faster ladders
+cannot be credited to that deadline. Incomplete usage rules out a total
+token-cost claim. The A1 accuracy and reaction-time targets, A2 pass rate
+and E4 placement requirement remain unmet. Keep the visual and fast-model
+options **off by default**.
+
+### Fixed gesture and recovery controls
+
+The 32 additional browser recordings form 14 **unscored** groups. Each
+group used fixed commands and timings, without a live model or a page-state
+feedback path. The measurements check actual browser inputs and the next
+observation, not whether the scripted closing line said `done`.
+
+| Control | Observed result |
+| --- | --- |
+| Three connected stroke pairs | `30e219c` posted one stroke in each and got three stale-target rejections. Both later builds discarded the dependent line before dispatch in all three, kept the first stroke and returned a measurement. |
+| Three separate stroke pairs | `e54469c` suppressed all three second strokes. `ee92df7` delivered both strokes in all three without a stale rejection. In the lab, a newly changed midpoint still blocked the second stroke with unchanged endpoints. |
+| Tap then drag; completed hold then drag | `30e219c` sent the drag in both. `e54469c` kept the initial input and suppressed both dependent drags. Every hold was released. |
+| Drag with short or long hold | Both builds delivered the combined gesture. Only `e54469c` retained a measured offset after the 500 ms hold. Neither reported an expired estimate after the 2,200 ms hold. |
+| Timely and expired replacements | Both refreshed after about 8 s and accepted the timely replacement. In the double stall `30e219c` accepted a wait after 12.760 s on the replacement. `e54469c` failed closed after 8.023 s on that replacement. No third request or pointer movement followed. |
+| Same late left anchor on two additional A1 scripts | `526a8ba` rejected both. `30e219c` rejected north and moved after 99 ms on east, ending at the right-hand cup. The archived east script places the original left target on the right. No answer was submitted. |
+
+The three live comparisons contain **63 scored trials**, 1,386 model
+requests with a current image and 923 usage reports. The archive includes
+22,933 recorded frames for scored trials, the interrupted attempt and the
+separate controls. The local review sheet links the recorded input, model
+timing and original result for each run. The compact archive can recompute
+all tables offline with `python3 source/render_results.py arena-live-p0 --check`.
+No browser profile, credential, launcher or third-party suite source is
+needed for that check. These page-only recordings do not replace the
+[native release gates](../design/implementation-roadmap.md#visual-reliability-plan).
