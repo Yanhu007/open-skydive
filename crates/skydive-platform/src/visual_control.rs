@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use skydive_proto::{
-    CommandBody, CueColor, DragFeedback, MAX_TRACK_AGE_MS, Point, TrackedTarget, VisualCue,
-    VisualGesture,
+    CommandBody, CueColor, DragFeedback, MAX_TRACK_AGE_MS, Point, TrackedTarget, VisualBatch,
+    VisualCue,
 };
 use tokio::time::Instant;
 
@@ -22,7 +22,7 @@ const DRAG_RADIUS: u32 = 7;
 #[derive(Default)]
 pub(crate) struct VisualFeedback {
     pub sequence: VisualSequence,
-    pub gesture: VisualGesture,
+    pub batch: VisualBatch,
     pub drag: Option<DragProbe>,
     pub miss: Option<CueMiss>,
 }
@@ -30,7 +30,7 @@ pub(crate) struct VisualFeedback {
 impl VisualFeedback {
     pub fn reset_batch(&mut self) {
         self.sequence = VisualSequence::Open;
-        self.gesture = VisualGesture::Idle;
+        self.batch = VisualBatch::default();
         self.drag = None;
     }
 }

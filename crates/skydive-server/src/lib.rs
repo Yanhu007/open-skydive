@@ -1303,9 +1303,12 @@ mod tests {
         async fn visual_gestures_require_a_new_decision_without_splitting_held_input() {
             let drag = "drag 150,340 330,390";
             let next = "drag 330,390 530,490";
+            let separate = "drag 610,380 750,410";
             for (lines, accepted) in [
                 (vec![drag, "press Tab"], 1),
                 (vec![drag, next, "hold S", "release"], 1),
+                (vec![drag, "drag 245,220 245,480"], 1),
+                (vec![drag, separate, "drag 820,500 910,530"], 2),
                 (vec!["press Space", drag], 1),
                 (vec!["hold W", "sleep 80", "release", drag], 3),
                 (vec![drag, "hold A", "sleep 80", "release", next], 4),
@@ -1363,6 +1366,52 @@ mod tests {
                 Some(ServerEvent::Error { code, .. }) if code == "stale_observation"
             ));
             assert!(turns.try_recv().is_err());
+            client.send_event(ClientEvent::SessionStop).await.unwrap();
+            task.await.unwrap();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_rejected_second_stroke_does_not_report_or_replay_the_first() {
+            let (mut client, mut turns, task) = start_watch_test(true, TurnPolicy::Standard).await;
+            let mut first = turns.recv().await.unwrap();
+            for line in ["drag 100,100 300,100", "drag 600,400 750,420"] {
+                first
+                    .emit(skydive_proto::parse_dsl_line(line).unwrap().unwrap())
+                    .await;
+            }
+            assert!(matches!(
+                client.recv_event().await,
+                Some(ServerEvent::ComputerCommands { .. })
+            ));
+            let Some(ServerEvent::ComputerCommands { batch_seq, updates }) =
+                timeout(Duration::from_millis(10), client.recv_event())
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected a separate stroke")
+            };
+            client
+                .send_event(ClientEvent::ComputerInputNack {
+                    batch_seq,
+                    aborted_from_command_id: updates[0].id.clone(),
+                    reason: NackReason::StaleFrame,
+                })
+                .await
+                .unwrap();
+            reply_to_refresh(&mut client, 40).await;
+            first.release.closed().await;
+            let turn = turns.recv().await.unwrap();
+            let recovery = &turn.observation;
+            assert_eq!(recovery.capture_ntp_ms, 40);
+            assert_eq!(recovery.gesture, skydive_proto::VisualGesture::Idle);
+            assert!(recovery.drag_feedback.is_none());
+            assert!(
+                recovery
+                    .inspect_summary
+                    .as_deref()
+                    .unwrap()
+                    .contains("already took effect")
+            );
             client.send_event(ClientEvent::SessionStop).await.unwrap();
             task.await.unwrap();
         }

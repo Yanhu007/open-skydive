@@ -57,7 +57,7 @@ impl VisualCue {
     }
 }
 
-/// Local batch state shared by the producer and executor, not a wire command.
+/// The input to verify on the next observation, not a claim of success.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum VisualGesture {
     #[default]
@@ -68,36 +68,63 @@ pub enum VisualGesture {
     Activated,
 }
 
-impl VisualGesture {
-    /// One drag and one held key can form a single gesture. A release ends
-    /// that opportunity; a cue has its own, independent pixel gate.
-    pub const fn needs_observation(self, next: &CommandBody) -> bool {
+/// Local batch state shared by the producer and executor, not a wire command.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VisualBatch {
+    pub gesture: VisualGesture,
+    pub last_drag: Option<(Point, Point)>,
+}
+
+impl VisualBatch {
+    pub fn needs_observation(&self, next: &CommandBody) -> bool {
+        use VisualGesture::{Dragged, Holding, Idle, Positioned};
+
         match next {
-            CommandBody::Drag { .. } => !matches!(self, Self::Idle | Self::Holding),
-            CommandBody::Hold { .. } => !matches!(self, Self::Idle | Self::Dragged),
+            CommandBody::Drag { from, to } if self.gesture == Dragged => {
+                // Disjoint bounds only qualify the second path for a local
+                // pixel check. Touching paths may depend on the first result.
+                let separated = |a: f32, b: f32, c: f32, d: f32| {
+                    a.max(b) + 8.0 < c.min(d) || c.max(d) + 8.0 < a.min(b)
+                };
+                !self.last_drag.is_some_and(|(a, b)| {
+                    separated(a.x, b.x, from.x, to.x) || separated(a.y, b.y, from.y, to.y)
+                })
+            }
+            CommandBody::Drag { .. } => !matches!(self.gesture, Idle | Holding),
+            CommandBody::Hold { .. } => !matches!(self.gesture, Idle | Dragged),
             CommandBody::Press { .. }
             | CommandBody::Hotkey { .. }
             | CommandBody::Click { .. }
             | CommandBody::ClickElement { .. } => {
-                matches!(self, Self::Dragged | Self::Holding | Self::Positioned)
+                matches!(self.gesture, Dragged | Holding | Positioned)
             }
             _ => false,
         }
     }
 
     pub fn record(&mut self, command: &CommandBody) {
-        *self = match command {
-            CommandBody::Drag { .. } | CommandBody::Release if *self == Self::Holding => {
-                Self::Positioned
-            }
-            CommandBody::Drag { .. } => Self::Dragged,
-            CommandBody::Hold { .. } if *self == Self::Dragged => Self::Positioned,
-            CommandBody::Hold { .. } => Self::Holding,
-            CommandBody::KeyOnCue {
-                hold_ms: Some(_), ..
-            } => Self::Positioned,
-            CommandBody::KeyOnCue { .. } | CommandBody::Press { .. } => Self::Activated,
-            _ => *self,
+        use VisualGesture::{Activated, Dragged, Holding, Idle, Positioned};
+
+        if command.mutates_desktop() && !matches!(command, CommandBody::Hold { .. }) {
+            self.last_drag = match command {
+                CommandBody::Drag { from, to } => Some((*from, *to)),
+                _ => None,
+            };
+        }
+        self.gesture = match (self.gesture, command) {
+            (Idle, CommandBody::Drag { .. }) => Dragged,
+            (Idle, CommandBody::Hold { .. }) => Holding,
+            (Holding, CommandBody::Release)
+            | (
+                _,
+                CommandBody::Drag { .. }
+                | CommandBody::Hold { .. }
+                | CommandBody::KeyOnCue {
+                    hold_ms: Some(_), ..
+                },
+            ) => Positioned,
+            (_, CommandBody::KeyOnCue { .. } | CommandBody::Press { .. }) => Activated,
+            _ => self.gesture,
         };
     }
 }

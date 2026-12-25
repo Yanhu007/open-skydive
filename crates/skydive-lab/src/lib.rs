@@ -1355,6 +1355,84 @@ mod tests {
             assert!(injector.drag.lock().unwrap().is_empty());
         }
 
+        #[tokio::test]
+        async fn a_separate_drag_rechecks_the_whole_path_after_the_first_release() {
+            for (marker, expected_drags) in [(55, 2), (112, 1)] {
+                let (samples, _reads) = tokio::sync::mpsc::unbounded_channel();
+                let scene = Arc::new(MovingPatch {
+                    x: AtomicUsize::new(40),
+                    samples,
+                });
+                let injector = Arc::new(RecordingInjector::default());
+                let mut executor = ClientExecutor::new(
+                    ExecutorConfig {
+                        visual_control: true,
+                        max_settle_wait_ms: 100,
+                        ..Default::default()
+                    },
+                    mapper(),
+                    injector.clone(),
+                    None,
+                    Some(scene.clone()),
+                )
+                .with_isolated_desktop()
+                .with_event_observer(Arc::new(move |event| {
+                    if matches!(
+                        event,
+                        skydive_platform::ExecutorEvent::Applied(CommandBody::Drag { .. })
+                    ) {
+                        // Only the middle of the proposed second path can change.
+                        scene.x.store(marker, Ordering::Release);
+                    }
+                }));
+                let commands = vec![
+                    CommandBody::Drag {
+                        from: Point::new(100.0, 150.0),
+                        to: Point::new(300.0, 150.0),
+                    },
+                    CommandBody::Sleep { ms: 30 },
+                    CommandBody::Drag {
+                        from: Point::new(500.0, 500.0),
+                        to: Point::new(900.0, 500.0),
+                    },
+                ];
+                let done = vec![CommandBody::Done {
+                    summary: "Inspected".into(),
+                }];
+                let runner = ScriptedTurnRunner::new(vec![commands, done.clone(), done]);
+                let (mut client, server) = in_memory_pair(16);
+                let actor = tokio::spawn(
+                    SessionActor::new(
+                        SessionConfig::sidecar("paths").with_instant_router(false),
+                        server,
+                        Arc::new(runner),
+                    )
+                    .run(),
+                );
+                let outcome = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    executor.run_goal(
+                        &mut client,
+                        "Draw two separate strokes",
+                        ExecutionMode::Act,
+                        6,
+                    ),
+                )
+                .await
+                .unwrap();
+                drop(client);
+                actor.await.unwrap().unwrap();
+                assert_eq!(outcome.status, ExecutorStatus::Completed);
+                let events = injector.drag.lock().unwrap();
+                for phase in [DragPhase::Down, DragPhase::Up] {
+                    assert_eq!(
+                        events.iter().filter(|e| e.0 == phase).count(),
+                        expected_drags
+                    );
+                }
+            }
+        }
+
         async fn acquire_moving_patch(
             scene: &MovingPatch,
             reads: &mut tokio::sync::mpsc::UnboundedReceiver<usize>,

@@ -15,7 +15,7 @@ use skydive_proto::{
     AxDiffTracker, ClientEvent, CommandBody, CommandUpdate, CommandUpdateOp, DragFeedback,
     InspectScope, MAX_TRACK_AGE_MS, MOTION_HORIZON_MS, MouseButton, Point, ReasoningEffort,
     SafetyOutcome, SafetyTier, ScreenFramePayload, ServerEvent, ServerMode, SessionCapabilities,
-    TrackedTarget, VisualGesture, format_ax_diff, format_dsl_line,
+    TrackedTarget, VisualBatch, VisualGesture, format_ax_diff, format_dsl_line,
 };
 use skydive_transport::{ServerTransport, TransportError};
 use tokio::sync::mpsc;
@@ -275,9 +275,8 @@ enum NextObservation {
 #[derive(Debug, Default)]
 struct VisualControl {
     enabled: bool,
-    gesture: VisualGesture,
+    batch: VisualBatch,
     pending: Option<TrackedTarget>,
-    last_drag: Option<(Point, Point)>,
     drag: Option<DragFeedback>,
     next: NextObservation,
 }
@@ -692,8 +691,7 @@ impl SessionActor {
                         }
                     }
                     let next = self.visual.next;
-                    let last_drag = self.visual.last_drag;
-                    let gesture = self.visual.gesture;
+                    let VisualBatch { gesture, last_drag } = self.visual.batch;
                     self.clear_pending_batch();
                     if self.visual.enabled
                         && results.iter().all(|r| r.ok)
@@ -733,7 +731,14 @@ impl SessionActor {
                     if let Some(prefix) = &mut self.prefix {
                         prefix.append_nack(&format!("{reason:?}"), &aborted_from_command_id);
                     }
+                    let interrupted_gesture = self.visual.batch.gesture != VisualGesture::Idle;
                     self.clear_pending_batch();
+                    if interrupted_gesture {
+                        self.visual.next = NextObservation::Handoff;
+                        self.pending_inspect_summary = Some(
+                            "Part or all of the gesture was rejected. Check which steps already took effect on the new screen. Do not replay the whole batch.".into(),
+                        );
+                    }
                     self.request_observation().await?;
                 }
                 ClientEvent::ComputerInspectResult {
@@ -755,8 +760,10 @@ impl SessionActor {
                         &interactive_nodes,
                     );
                     let mut context = format_ax_diff(&diff, self.consecutive_inspect_turns);
-                    if self.visual.next == NextObservation::Retry
-                        && let Some(guard) = self.pending_inspect_summary.take()
+                    if matches!(
+                        self.visual.next,
+                        NextObservation::Retry | NextObservation::Handoff
+                    ) && let Some(guard) = self.pending_inspect_summary.take()
                     {
                         context.push('\n');
                         context.push_str(&guard);
@@ -1280,7 +1287,7 @@ impl SessionActor {
                         // Discard the speculative tail before a second gesture can
                         // invalidate the first one's acknowledgment and measurement.
                         let defer_gesture =
-                            visual_control && self.visual.gesture.needs_observation(&cmd);
+                            visual_control && self.visual.batch.needs_observation(&cmd);
                         if (awaiting_cue_followup
                             && !matches!(
                                 cmd,
@@ -1712,13 +1719,7 @@ impl SessionActor {
         self.command_seq += 1;
         let cmd_id = format!("cmd-{}", self.command_seq);
         if self.visual.enabled && capture_ntp_ms != 0 && frame_generation != 0 {
-            self.visual.gesture.record(&cmd);
-            if cmd.mutates_desktop() && !matches!(cmd, CommandBody::Hold { .. }) {
-                self.visual.last_drag = match &cmd {
-                    CommandBody::Drag { from, to } => Some((*from, *to)),
-                    _ => None,
-                };
-            }
+            self.visual.batch.record(&cmd);
         }
         if matches!(cmd, CommandBody::Inspect | CommandBody::OpenUri { .. }) {
             self.pending_inspects.insert(cmd_id.clone());

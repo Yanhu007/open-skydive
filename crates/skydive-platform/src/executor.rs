@@ -10,7 +10,7 @@ use bytes::Bytes;
 use skydive_proto::{
     ClientEvent, CommandBody, CommandExecutionResult, CommandTiming, CommandUpdateOp, ContextFrame,
     CoordMode, ExecutionMode, MouseButton, NackReason, Point, SafetyOutcome, ServerEvent,
-    TrackedTarget,
+    TrackedTarget, VisualGesture,
 };
 use skydive_transport::ClientTransport;
 use tokio::sync::Notify;
@@ -851,7 +851,11 @@ impl ClientExecutor {
                         {
                             window.target = None;
                         }
-                        let invalid_visual = cmd.requires_visual_control()
+                        let second_drag = matches!(cmd, CommandBody::Drag { .. })
+                            && feedback
+                                .as_ref()
+                                .is_some_and(|f| f.batch.gesture == VisualGesture::Dragged);
+                        let invalid_visual = (cmd.requires_visual_control() || second_drag)
                             && (!visual_control
                                 || upd.frame_generation != self.decision_generation
                                 || self.decision_frame.as_ref().is_none_or(|f| {
@@ -862,7 +866,7 @@ impl ClientExecutor {
                         let res = if invalid_visual
                             || feedback
                                 .as_ref()
-                                .is_some_and(|f| f.gesture.needs_observation(&cmd))
+                                .is_some_and(|f| f.batch.needs_observation(&cmd))
                             || stale_track && cmd.mutates_desktop()
                             || (matches!(self.unconfirmed, Some(Activation::Space))
                                 && matches!(&cmd, CommandBody::Press { key } | CommandBody::Hold { target: key } | CommandBody::KeyOnCue { key, .. } if key.eq_ignore_ascii_case("space")))
@@ -956,13 +960,8 @@ impl ClientExecutor {
                                 {
                                     if let Some(state) = feedback.as_deref_mut() {
                                         state.miss = None;
-                                        state.gesture.record(&cmd);
-                                        if !matches!(
-                                            cmd,
-                                            CommandBody::Drag { .. }
-                                                | CommandBody::Hold { .. }
-                                                | CommandBody::Release
-                                        ) {
+                                        state.batch.record(&cmd);
+                                        if state.batch.last_drag.is_none() {
                                             state.drag = None;
                                         }
                                     }
@@ -1649,7 +1648,19 @@ impl ClientExecutor {
                 let start = self.map_point(*from)?;
                 let end = self.map_point(*to)?;
                 let before = self.check_target(start, None).await?;
-                if feedback.is_some() {
+                if let Some(state) = &feedback {
+                    if state.batch.gesture == VisualGesture::Dragged {
+                        observation
+                            .ok_or(PlatformError::StaleTarget)?
+                            .check_drag_path(
+                                self.decision_frame
+                                    .as_ref()
+                                    .ok_or(PlatformError::StaleTarget)?,
+                                before.as_ref().ok_or(PlatformError::StaleTarget)?,
+                                *from,
+                                *to,
+                            )?;
+                    }
                     self.check_visual_scope(generation)?;
                 }
                 crate::drag::execute(

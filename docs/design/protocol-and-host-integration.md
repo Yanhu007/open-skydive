@@ -98,11 +98,19 @@ cue-triggered action must be followed by a newer screen from the same display,
 generation and geometry. A single drag may be combined with one held key
 (including a modifier held across the drag). The source estimate then covers
 the **whole gesture**, still within the original two-second limit. A release
-ends the hold. An unconditional second drag, a new movement after a tap or
+ends the hold. A connected second drag, a new movement after a tap or
 completed hold, or a blind activation after positioning needs a new decision.
 The actor discards the dependent line and its tail, not the first gesture's
 acknowledgment. An executor receiving such a sequence directly rejects the
 dependent input with `stale_frame`. Neither side queues a replay.
+
+Two separate strokes may share one response. The second is eligible only
+when the normalized bounding boxes are separated by more than eight units
+on at least one axis. The executor requires a fresh sample **after** the
+first release, an unexpired decision and unchanged neighborhoods along the
+entire second path, not just its endpoints. A third drag needs another
+observation. If a gesture is rejected mid-batch, the next primary inspection
+must check what already took effect instead of restarting the sequence.
 
 The next primary request carries the acknowledged gesture in its active
 tail, not a new wire command. Check alignment, grasp, lift, continued

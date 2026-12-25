@@ -165,7 +165,7 @@ separately from live decisions, task passes and provider usage.
 
 ```sh
 cargo test -p skydive-platform --lib visual_control
-cargo test -p skydive-lab --lib -- tracking_catches retiring_a_track cue_tap conditional_hold drag_feedback unchecked_peer unchanged_cue
+cargo test -p skydive-lab --lib -- tracking_catches retiring_a_track cue_tap conditional_hold drag_feedback unchecked_peer separate_drag unchanged_cue
 cargo test -p skydive-server --lib -- track_is_a_boundary gesture placement_needs watch visual_recovery visual_wait visual_motion expired_sidecar
 ```
 

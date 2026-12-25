@@ -14,8 +14,8 @@ pub use ax_compactor::{
 };
 
 pub use dsl::{
-    CommandBody, CueColor, DslLineStream, DslParseError, VisualCue, VisualGesture, format_dsl_line,
-    parse_dsl_line,
+    CommandBody, CueColor, DslLineStream, DslParseError, VisualBatch, VisualCue, VisualGesture,
+    format_dsl_line, parse_dsl_line,
 };
 pub use events::{
     ApprovalScope, ClientEvent, CommandExecutionResult, CommandTiming, CommandUpdate,

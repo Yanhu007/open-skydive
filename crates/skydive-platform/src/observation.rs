@@ -20,7 +20,9 @@ use crate::secure_mask::{
 };
 use crate::settlement::SettlementDetector;
 use crate::traits::{AccessibilityProvider, PlatformError, ScreenCaptureProvider};
-use crate::visual_control::{MAX_GAP_MS, PendingTracks, TRACK_POLL, TargetTrack};
+use crate::visual_control::{
+    MAX_GAP_MS, MAX_POINTER_AGE_MS, PendingTracks, TRACK_POLL, TargetTrack,
+};
 
 const PREVIEW_EDGE: u32 = 320;
 const PULL_TIMEOUT: Duration = Duration::from_secs(1);
@@ -435,6 +437,7 @@ pub(crate) fn sleep_budget(ms: u32) -> Duration {
 
 pub(crate) struct Observation {
     worker: JoinSet<Result<Evidence, PlatformError>>,
+    after: u64,
     pub changed: Arc<Notify>,
     pub generation: u64,
     pub started: Instant,
@@ -533,11 +536,40 @@ impl Observation {
         });
         Self {
             worker,
+            after,
             changed,
             generation: scope.generation,
             started,
             scope,
         }
+    }
+
+    /// For a second, spatially separate drag, check the entire proposed stroke
+    /// against a fresh sample taken after the first mouse-up.
+    pub fn check_drag_path(
+        &self,
+        reference: &CapturedRgbaFrame,
+        current: &CapturedRgbaFrame,
+        from: Point,
+        to: Point,
+    ) -> Result<(), PlatformError> {
+        let now = current_unix_ms();
+        if current.capture_ntp_ms <= self.after
+            || current.capture_ntp_ms > now
+            || now - current.capture_ntp_ms > MAX_POINTER_AGE_MS
+            || now.saturating_sub(reference.capture_ntp_ms) > MAX_TRACK_AGE_MS
+        {
+            return Err(PlatformError::StaleTarget);
+        }
+        let steps = u16::try_from(PREVIEW_EDGE).expect("thumbnail edge fits u16");
+        for step in 0..=steps {
+            let t = f32::from(step) / f32::from(steps);
+            let point = Point::new(from.x + t * (to.x - from.x), from.y + t * (to.y - from.y));
+            if target_changed(reference, current, point) {
+                return Err(PlatformError::StaleTarget);
+            }
+        }
+        Ok(())
     }
 
     pub async fn finish(mut self) -> Result<Evidence, PlatformError> {
