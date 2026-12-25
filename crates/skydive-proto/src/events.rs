@@ -322,7 +322,13 @@ pub struct TrackedTarget {
     pub point: Point,
     /// Normalized display units per second.
     pub velocity: Point,
+    /// Continuous, pixel-confirmed rest after motion, not evidence of UI readiness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stationary_ms: Option<u32>,
 }
+
+/// Minimum uninterrupted rest before a moving patch can become a fixed observation.
+pub const TRACK_REST_MS: u64 = 200;
 
 /// Image-space feedback on a completed drag. The endpoint is the requested
 /// pointer destination, not proof that an object arrived there.

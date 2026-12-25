@@ -841,12 +841,17 @@ impl ClientExecutor {
                         let dsl_line = sanitize_command_for_log(&cmd, focused_pw);
                         let hold_limit = held.as_ref().map(|key| key.limit);
                         let follow = motion.as_ref().and_then(|w| w.target.as_ref());
+                        let tracked_click = follow.is_some()
+                            && matches!(cmd, CommandBody::Click { point: Some(_), .. });
+                        stale_track |= motion.as_ref().is_some_and(|w| w.lost_target);
                         stale_track |= follow.is_some_and(|t| {
                             t.moved_since_decision()
                                 || matches!(cmd, CommandBody::Click { point: None, .. })
+                                || (t.pointer_expired(current_unix_ms()) && !tracked_click)
                         });
                         if (cmd.mutates_desktop()
                             || matches!(cmd, CommandBody::Move { .. } | CommandBody::Track { .. }))
+                            && !tracked_click
                             && let Some(window) = &mut motion
                         {
                             window.target = None;
@@ -855,19 +860,25 @@ impl ClientExecutor {
                             && feedback
                                 .as_ref()
                                 .is_some_and(|f| f.batch.gesture == VisualGesture::Dragged);
-                        let invalid_visual = (cmd.requires_visual_control() || second_drag)
-                            && (!visual_control
-                                || upd.frame_generation != self.decision_generation
-                                || self.decision_frame.as_ref().is_none_or(|f| {
-                                    f.capture_ntp_ms != upd.input_video_capture_ntp_ms
-                                })
-                                || matches!(cmd, CommandBody::Track { .. })
-                                    && !batch_results.is_empty());
+                        let invalid_visual =
+                            (cmd.requires_visual_control() || second_drag || tracked_click)
+                                && (!visual_control
+                                    || upd.frame_generation != self.decision_generation
+                                    || self.decision_frame.as_ref().is_none_or(|f| {
+                                        f.capture_ntp_ms != upd.input_video_capture_ntp_ms
+                                    })
+                                    || matches!(cmd, CommandBody::Track { .. })
+                                        && !batch_results.is_empty());
                         let res = if invalid_visual
                             || feedback
                                 .as_ref()
                                 .is_some_and(|f| f.batch.needs_observation(&cmd))
-                            || stale_track && cmd.mutates_desktop()
+                            || stale_track
+                                && (cmd.mutates_desktop()
+                                    || matches!(
+                                        cmd,
+                                        CommandBody::Track { .. } | CommandBody::Move { .. }
+                                    ))
                             || (matches!(self.unconfirmed, Some(Activation::Space))
                                 && matches!(&cmd, CommandBody::Press { key } | CommandBody::Hold { target: key } | CommandBody::KeyOnCue { key, .. } if key.eq_ignore_ascii_case("space")))
                         {
@@ -1284,7 +1295,7 @@ impl ClientExecutor {
                         batch_results.last_mut(),
                     ) {
                         let observed_at = reference.capture_ntp_ms;
-                        let update = track.sample(reference).and_then(|moved| {
+                        let update = track.observe(reference).and_then(|moved| {
                             if track_app != self.decision_app {
                                 return Err(PlatformError::StaleTarget);
                             }
@@ -1554,11 +1565,23 @@ impl ClientExecutor {
                     }
                 }
 
-                self.check_target(
-                    final_logical.unwrap_or(self.last_cursor_logical),
-                    Some(*button),
-                )
-                .await?;
+                let current = self
+                    .check_target(
+                        final_logical.unwrap_or(self.last_cursor_logical),
+                        Some(*button),
+                    )
+                    .await?;
+                if let Some(mut track) = motion.and_then(|window| window.target.take()) {
+                    self.check_visual_scope(track.measured.frame_generation)?;
+                    let current = current.as_ref().ok_or(PlatformError::StaleTarget)?;
+                    track.verify_click(
+                        current,
+                        snapped_out.or(*point).ok_or(PlatformError::StaleTarget)?,
+                    )?;
+                    if current_unix_ms().abs_diff(current.capture_ntp_ms) > MAX_POINTER_AGE_MS {
+                        return Err(PlatformError::StaleTarget);
+                    }
+                }
                 check_batch()?;
                 if self.config.background_first_dispatch
                     && held.is_none()
@@ -1874,6 +1897,11 @@ impl ClientExecutor {
                 {
                     let next_motion = async {
                         loop {
+                            if window.target.as_ref().is_none_or(|t| {
+                                t.moved_since_decision() && t.measured.stationary_ms.is_some()
+                            }) {
+                                return Ok(());
+                            }
                             if let Some(target) = window
                                 .sample(&self.frame_fence, &self.human_interrupted)
                                 .await?

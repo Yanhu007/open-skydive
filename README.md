@@ -191,7 +191,9 @@ It uses a denser local sampling window while waiting for a model decision.
 specified region; timeout does not fall back to an unconditional key. Short
 drags can report an observed displacement, not just the pointer endpoint.
 After a drag or key gesture, the primary model checks a newer screen before
-starting a separate manipulation. A stalled moving-screen decision gets
+starting a dependent manipulation. A second independent stroke still requires
+a fresh path check. Settled tracks and repeated position shortfalls provide
+visual feedback, never automatic activation. A stalled moving-screen decision gets
 one replacement; if that also expires, the executor stops without input.
 An optional [one-step watch](./docs/design/protocol-and-host-integration.md#one-step-watch)
 also requires `SKYDIVE_FAST_MODEL=gpt-6-sol` or `gpt-5.4-nano` on the Copilot

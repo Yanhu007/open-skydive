@@ -427,7 +427,7 @@ mod tests {
         use skydive_copilot::{
             ConversationPrefix, DEFAULT_COPILOT_MODEL, StreamedTurnItem, TemporalVisionBundle,
         };
-        use skydive_proto::{ReasoningEffort, RectPx};
+        use skydive_proto::{DragFeedback, ReasoningEffort, RectPx};
         use skydive_transport::ClientTransport;
         use tokio::sync::{mpsc, oneshot};
         use tokio::time::timeout;
@@ -569,6 +569,7 @@ mod tests {
                 expected,
                 frame(at, 1),
                 vec![preview(at - 10, false)],
+                None,
             )
             .await;
         }
@@ -579,6 +580,7 @@ mod tests {
             expected: CommandBody,
             current: ScreenFramePayload,
             context: Vec<skydive_proto::ContextFrame>,
+            drag_feedback: Option<DragFeedback>,
         ) {
             let Some(ServerEvent::ComputerCommands { batch_seq, updates }) =
                 client.recv_event().await
@@ -611,7 +613,7 @@ mod tests {
                         error: None,
                         snapped_point: None,
                         tracked_target: None,
-                        drag_feedback: None,
+                        drag_feedback,
                         timing: skydive_proto::CommandTiming::default(),
                     }],
                 })
@@ -660,8 +662,15 @@ mod tests {
                 } else {
                     Bytes::from_static(b"second")
                 };
-                finish_with_observation(&mut client, first, wait, current, vec![earlier, later])
-                    .await;
+                finish_with_observation(
+                    &mut client,
+                    first,
+                    wait,
+                    current,
+                    vec![earlier, later],
+                    None,
+                )
+                .await;
                 let next = turns.recv().await.unwrap();
                 assert_eq!(next.observation.curr_screen_webp, b"current"[..]);
                 assert_eq!(next.observation.context_frames.len(), 2);
@@ -1215,22 +1224,8 @@ mod tests {
         async fn track_is_a_boundary_and_only_a_matching_observation_gets_motion() {
             use skydive_proto::{CommandExecutionResult, TrackedTarget};
             for sensor_time in [40, 41] {
-                let (runner, mut turns) = mpsc::unbounded_channel();
-                let (mut client, server) = in_memory_pair(16);
-                let actor = SessionActor::new(
-                    SessionConfig::sidecar("track").with_instant_router(false),
-                    server,
-                    Arc::new(GatedRunner(runner)),
-                );
-                let task = tokio::spawn(actor.run());
-                let _ = client.recv_event().await;
-                client.push_screen_frame(frame(20, 1));
-                let mut input = voice_input(false);
-                if let ClientEvent::InputTextAppend { visual_control, .. } = &mut input {
-                    *visual_control = true;
-                }
-                client.send_event(input).await.unwrap();
-                let _ = client.recv_event().await;
+                let (mut client, mut turns, task) =
+                    start_watch_test(true, TurnPolicy::Standard).await;
                 let mut first = turns.recv().await.unwrap();
                 assert!(first.observation.visual_control);
                 assert!(first.observation.tracked_target.is_none());
@@ -1243,11 +1238,7 @@ mod tests {
                         point: None,
                     },
                 ] {
-                    first
-                        .commands
-                        .send(StreamedTurnItem::Command(cmd))
-                        .await
-                        .unwrap();
+                    first.emit(cmd).await;
                 }
                 let Some(ServerEvent::ComputerCommands { batch_seq, updates }) =
                     client.recv_event().await
@@ -1272,6 +1263,7 @@ mod tests {
                     display_id: 0,
                     point: Point::new(430.0, 500.0),
                     velocity: Point::new(120.0, 0.0),
+                    stationary_ms: None,
                 };
                 client
                     .send_event(ClientEvent::ComputerCommandResults {
@@ -1294,8 +1286,28 @@ mod tests {
                     next.observation.tracked_target,
                     (sensor_time == 40).then_some(measured)
                 );
+                assert_eq!(
+                    next.observation.visual_warning,
+                    (sensor_time != 40).then_some(skydive_copilot::VisualWarning::TrackLost)
+                );
+                let lost = if sensor_time == 40 {
+                    let wait = CommandBody::Sleep { ms: 150 };
+                    next.emit(wait.clone()).await;
+                    finish_one(&mut client, next, wait, 60).await;
+                    let turn = turns.recv().await.unwrap();
+                    assert_eq!(turn.observation.context_frames.len(), 1);
+                    turn
+                } else {
+                    next
+                };
+                assert_eq!(
+                    lost.observation.visual_warning,
+                    Some(skydive_copilot::VisualWarning::TrackLost)
+                );
+                assert_eq!(lost.model, DEFAULT_COPILOT_MODEL);
+                assert!(lost.observation.tracked_target.is_none());
                 client.send_event(ClientEvent::SessionStop).await.unwrap();
-                task.await.unwrap().unwrap();
+                assert_eq!(task.await.unwrap().track_losses, 1);
             }
         }
 
@@ -1368,6 +1380,88 @@ mod tests {
             assert!(turns.try_recv().is_err());
             client.send_event(ClientEvent::SessionStop).await.unwrap();
             task.await.unwrap();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn limited_drag_rechecks_activation_without_replaying_it() {
+            for confirmed in [true, false] {
+                let (mut client, mut turns, task) =
+                    start_watch_test(true, TurnPolicy::Standard).await;
+                let to = Point::new(500.0, 500.0);
+                let mut from = Point::new(300.0, 300.0);
+                for (at, observed) in [
+                    (40, Point::new(390.0, 310.0)),
+                    (60, Point::new(450.0, 321.0)),
+                ] {
+                    let turn = turns.recv().await.unwrap();
+                    assert_eq!(turn.observation.visual_warning, None);
+                    let drag = CommandBody::Drag { from, to };
+                    turn.emit(drag.clone()).await;
+                    let feedback = DragFeedback {
+                        from,
+                        to,
+                        observed,
+                        display_id: 0,
+                        frame_generation: 1,
+                        capture_ntp_ms: at,
+                        destination: (confirmed || at == 40).then_some(to),
+                    };
+                    finish_with_observation(
+                        &mut client,
+                        turn,
+                        drag,
+                        frame(at, 1),
+                        vec![],
+                        Some(feedback),
+                    )
+                    .await;
+                    from = observed;
+                }
+                let mut check = turns.recv().await.unwrap();
+                assert_eq!(
+                    check.observation.visual_warning,
+                    confirmed.then_some(skydive_copilot::VisualWarning::LimitedVertical)
+                );
+                check
+                    .emit(CommandBody::Press {
+                        key: "Space".into(),
+                    })
+                    .await;
+                if confirmed {
+                    reply_to_refresh(&mut client, 80).await;
+                    check.release.closed().await;
+                    let fresh = turns.recv().await.unwrap();
+                    assert_eq!(fresh.observation.visual_warning, None);
+                    assert!(fresh.observation.drag_feedback.is_none());
+                    assert!(
+                        fresh
+                            .observation
+                            .inspect_summary
+                            .as_deref()
+                            .unwrap()
+                            .contains("Activation withheld")
+                    );
+                    fresh
+                        .emit(CommandBody::Hold {
+                            target: "Right".into(),
+                        })
+                        .await;
+                    assert!(
+                        matches!(client.recv_event().await, Some(ServerEvent::ComputerCommands { updates, .. })
+                        if updates[0].input_video_capture_ntp_ms == 80 && matches!(updates[0].command, Some(CommandBody::Hold { .. })))
+                    );
+                    client.send_event(ClientEvent::SessionStop).await.unwrap();
+                } else {
+                    assert!(
+                        matches!(client.recv_event().await, Some(ServerEvent::ComputerCommands { updates, .. })
+                        if matches!(updates[0].command, Some(CommandBody::Press { .. })))
+                    );
+                    client.send_event(ClientEvent::SessionStop).await.unwrap();
+                }
+                let metrics = task.await.unwrap();
+                assert_eq!(metrics.alignment_rechecks, usize::from(confirmed));
+                assert_eq!(metrics.limited_drags, usize::from(confirmed));
+            }
         }
 
         #[tokio::test(start_paused = true)]

@@ -1501,6 +1501,79 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn lost_tracking_keeps_motion_previews_without_following_a_replacement() {
+            let (samples, mut reads) = tokio::sync::mpsc::unbounded_channel();
+            let scene = Arc::new(MovingPatch {
+                x: AtomicUsize::new(40),
+                samples,
+            });
+            let injector = Arc::new(RecordingInjector::default());
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig {
+                    visual_control: true,
+                    ..Default::default()
+                },
+                mapper(),
+                injector.clone(),
+                None,
+                Some(scene.clone()),
+            )
+            .with_isolated_desktop();
+            let (mut client, mut server) = in_memory_pair(8);
+            let producer = async {
+                acquire_moving_patch(
+                    &scene,
+                    &mut reads,
+                    &injector,
+                    &mut server,
+                    Duration::from_millis(5),
+                )
+                .await;
+                // The selected object disappears. A different one moves well
+                // outside its search radius while the primary is still busy.
+                for x in [140, 139, 138, 137, 136, 135, 134] {
+                    scene.x.store(x, Ordering::Release);
+                    while reads.recv().await.unwrap() != x {}
+                }
+                server
+                    .send_event(ready(2, CommandBody::Sleep { ms: 100 }))
+                    .await
+                    .unwrap();
+                server.send_event(boundary(2)).await.unwrap();
+                let Some(ClientEvent::ComputerCommandResults { results, .. }) =
+                    server.recv_event().await
+                else {
+                    panic!("missing passive observation");
+                };
+                assert!(results.last().unwrap().tracked_target.is_none());
+                let fresh = server.try_take_observation().unwrap();
+                assert!(!fresh.context.is_empty());
+                server
+                    .send_event(ServerEvent::SessionClosed {
+                        code: "stop".into(),
+                        reason: "user".into(),
+                        message: "End".into(),
+                    })
+                    .await
+                    .unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(4), async {
+                tokio::join!(
+                    executor.run_goal(
+                        &mut client,
+                        "Follow the selected object",
+                        ExecutionMode::Act,
+                        5
+                    ),
+                    producer
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(*injector.events.lock().unwrap(), ["move(960,540)"]);
+        }
+
+        #[tokio::test]
         async fn tracking_catches_up_before_moving_and_follows_while_the_model_is_busy() {
             let (samples, mut reads) = tokio::sync::mpsc::unbounded_channel();
             let scene = Arc::new(MovingPatch {

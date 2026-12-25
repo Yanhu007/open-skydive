@@ -159,6 +159,13 @@ including an expired sidecar frame rejected before making a request.
 `motion_refresh_timeouts` counts replacement decisions that also expired,
 ending the task without a third attempt. Report these failures separately
 from transport errors and executor nacks.
+`stationary_observations` counts current measurements of a patch at rest
+after movement, not UI readiness or successful clicks. `track_losses` counts
+follow-up decisions without a usable target, including rejected anchors.
+Use the input log to separate rejections before any move from subsequent
+loss. `limited_drags` counts repeated, independently measured shortfalls;
+`alignment_rechecks` is the subset that withheld an immediate activation
+for a new observation. Neither a shortfall nor its absence proves placement.
 Offline runs do not contact a watch model even when the environment
 variable is set. Compare [fixed-input checks](../research/miniskydive-realtime-comparison.md#first-implementation-and-fixed-input-checks)
 separately from live decisions, task passes and provider usage.
@@ -166,7 +173,7 @@ separately from live decisions, task passes and provider usage.
 ```sh
 cargo test -p skydive-platform --lib visual_control
 cargo test -p skydive-lab --lib -- tracking_catches retiring_a_track cue_tap conditional_hold drag_feedback unchecked_peer separate_drag unchanged_cue
-cargo test -p skydive-server --lib -- track_is_a_boundary gesture placement_needs watch visual_recovery visual_wait visual_motion expired_sidecar
+cargo test -p skydive-server --lib -- track_is_a_boundary limited_drag gesture placement_needs watch visual_recovery visual_wait visual_motion expired_sidecar
 ```
 
 **Reading the JSON.** Exit code 0 means every trial passed its oracle, 1 means

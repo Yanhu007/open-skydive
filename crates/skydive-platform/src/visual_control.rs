@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use skydive_proto::{
-    CommandBody, CueColor, DragFeedback, MAX_TRACK_AGE_MS, Point, TrackedTarget, VisualBatch,
-    VisualCue,
+    CommandBody, CueColor, DragFeedback, MAX_TRACK_AGE_MS, Point, TRACK_REST_MS, TrackedTarget,
+    VisualBatch, VisualCue,
 };
 use tokio::time::Instant;
 
@@ -92,6 +92,8 @@ pub(crate) struct TargetTrack {
     dimensions: (u32, u32),
     started: u64,
     last_motion: u64,
+    still_since: Option<u64>,
+    settled_at_decision: bool,
     tentative: Option<(u64, i64, i64)>,
     anchor: Point,
     moved: bool,
@@ -258,9 +260,13 @@ impl PendingTracks {
                 mx as f32 * 1000.0 / (last.width - 1) as f32,
                 my as f32 * 1000.0 / (last.height - 1) as f32,
             ),
+            stationary_ms: None,
             ..path.measured
         };
         track.last_motion = path.last_motion;
+        // A nearby anonymous patch establishes displacement, not rest of the
+        // exact requested point. Confirm that independently on later samples.
+        track.still_since = Some(last.capture_ntp_ms);
         track.moved = true;
         Ok(())
     }
@@ -318,6 +324,8 @@ impl TargetTrack {
             dimensions: (frame.width, frame.height),
             started: frame.capture_ntp_ms,
             last_motion: frame.capture_ntp_ms,
+            still_since: None,
+            settled_at_decision: false,
             tentative: None,
             anchor: point,
             moved: false,
@@ -327,6 +335,7 @@ impl TargetTrack {
                 capture_ntp_ms: frame.capture_ntp_ms,
                 frame_generation: generation,
                 display_id: frame.display_id,
+                stationary_ms: None,
             },
         })
     }
@@ -334,14 +343,69 @@ impl TargetTrack {
     pub fn begin_turn(&mut self) {
         self.anchor = self.measured.point;
         self.moved = false;
+        self.settled_at_decision = self.measured.stationary_ms.is_some();
     }
 
     pub fn moved_since_decision(&self) -> bool {
         self.moved
     }
 
+    pub fn pointer_expired(&self, at: u64) -> bool {
+        at.saturating_sub(self.started) > MAX_TRACK_AGE_MS
+    }
+
     fn stationary(&self) -> bool {
-        self.measured.capture_ntp_ms - self.last_motion >= 200
+        self.measured.capture_ntp_ms - self.last_motion >= TRACK_REST_MS
+    }
+
+    fn rest_duration(&self, at: u64) -> Option<u32> {
+        let ms = at.saturating_sub(self.still_since?);
+        (self.last_motion > self.started && (TRACK_REST_MS..=MAX_TRACK_AGE_MS).contains(&ms))
+            .then(|| u32::try_from(ms).expect("bounded observation lifetime"))
+    }
+
+    /// Once the pointer lease expires, keep only a fixed endpoint. No
+    /// prediction, occlusion tolerance, reacquisition or movement is allowed.
+    pub fn observe(&mut self, frame: &CapturedRgbaFrame) -> Result<bool, PlatformError> {
+        let at = frame.capture_ntp_ms;
+        if !self.pointer_expired(at) {
+            return self.sample(frame);
+        }
+        let last = self.measured;
+        if last.stationary_ms.is_none()
+            || frame.display_id != last.display_id
+            || (frame.width, frame.height) != self.dimensions
+            || !(1..=MAX_GAP_MS).contains(&at.saturating_sub(last.capture_ntp_ms))
+            || at.saturating_sub(self.last_motion) > MAX_TRACK_AGE_MS
+        {
+            return Err(PlatformError::StaleTarget);
+        }
+        let position = pixel(frame, last.point);
+        if self.locate(frame, position, RADIUS, |_, _| 0)? != position {
+            return Err(PlatformError::StaleTarget);
+        }
+        self.measured.capture_ntp_ms = at;
+        self.measured.stationary_ms = self.rest_duration(at);
+        self.measured.velocity = Point::new(0.0, 0.0);
+        Ok(false)
+    }
+
+    pub fn verify_click(
+        &mut self,
+        frame: &CapturedRgbaFrame,
+        point: Point,
+    ) -> Result<(), PlatformError> {
+        self.observe(frame)?;
+        let expired = self.pointer_expired(frame.capture_ntp_ms);
+        if self.moved_since_decision()
+            || self.measured.capture_ntp_ms != frame.capture_ntp_ms
+            || (expired
+                && (!self.settled_at_decision
+                    || (point.x - self.anchor.x).hypot(point.y - self.anchor.y) > 8.0))
+        {
+            return Err(PlatformError::StaleTarget);
+        }
+        Ok(())
     }
 
     fn confirm_departure(&mut self, at: u64, dx: i64, dy: i64) -> bool {
@@ -423,6 +487,8 @@ impl TargetTrack {
                     && (self.stationary() || last.velocity.x.hypot(last.velocity.y) >= 100.0) =>
             {
                 self.moved = true;
+                self.still_since = None;
+                self.measured.stationary_ms = None;
                 Ok(false)
             }
             Err(err) => Err(err),
@@ -482,8 +548,11 @@ impl TargetTrack {
             y as f32 * 1000.0 / (frame.height - 1) as f32,
         );
         self.moved |= (point.x - self.anchor.x).hypot(point.y - self.anchor.y) > 8.0;
-        if (x, y) != (lx, ly) {
+        if (x, y) == (lx, ly) {
+            self.still_since.get_or_insert(frame.capture_ntp_ms);
+        } else {
             self.last_motion = frame.capture_ntp_ms;
+            self.still_since = Some(frame.capture_ntp_ms);
         }
         self.measured = TrackedTarget {
             point,
@@ -492,6 +561,7 @@ impl TargetTrack {
                 0.3 * last.velocity.y + 0.7 * (point.y - last.point.y) / seconds,
             ),
             capture_ntp_ms: frame.capture_ntp_ms,
+            stationary_ms: self.rest_duration(frame.capture_ntp_ms),
             ..last
         };
         Ok(())
@@ -502,6 +572,7 @@ impl TargetTrack {
 /// the pointer. Measure it from the preflight and settled pixels, not the HID path.
 pub(crate) struct DragProbe {
     source: TargetTrack,
+    center: Option<TargetTrack>,
     destination: Option<TargetTrack>,
     to: Point,
 }
@@ -523,12 +594,57 @@ impl DragProbe {
         // bezel from dominating the motion of a small handle.
         let patch = |point| TargetTrack::from_patch(before, point, generation, DRAG_RADIUS, 1).ok();
         let source = patch(from)?;
+        let center = TargetTrack::from_patch(before, from, generation, 3, 1).ok();
         let destination = (span > 2 * DRAG_RADIUS).then(|| patch(to)).flatten();
         Some(Self {
             source,
+            center,
             destination,
             to,
         })
+    }
+
+    /// A stationary rail can dominate the larger template on one axis. Refine
+    /// only around an already unambiguous match, never search for a new object.
+    fn refine_grip(&self, frame: &CapturedRgbaFrame, coarse: (u32, u32)) -> (u32, u32) {
+        let Some(center) = &self.center else {
+            return coarse;
+        };
+        let r = center.radius;
+        let error = |(x, y): (u32, u32)| {
+            let origin = ((y - r) * frame.width + x - r) as usize;
+            let mut total = 0;
+            for &(offset, a) in center.template.iter() {
+                let b = rgb(frame, origin + offset);
+                // Channel spread ignores a common brightness shift and gives
+                // a small colored handle more weight than a gray border.
+                let [dr, dg, db] = std::array::from_fn(|i| i16::from(a[i]) - i16::from(b[i]));
+                let spread = dr.max(dg).max(db).abs_diff(dr.min(dg).min(db));
+                total += difference(a, b).min(255) + 2 * u32::from(spread);
+            }
+            total / u32::try_from(center.template.len()).expect("bounded template")
+        };
+        let (cx, cy) = coarse;
+        let mut best = (u32::MAX, coarse);
+        let mut second = u32::MAX;
+        for y in cy - r..=cy + r {
+            for x in cx - r..=cx + r {
+                let cost = error((x, y));
+                if cost < best.0 {
+                    second = best.0;
+                    best = (cost, (x, y));
+                } else {
+                    second = second.min(cost);
+                }
+            }
+        }
+        // Apply the same 80% contrast ceiling as `locate` to three units
+        // of error (one RGB and two channel-spread terms).
+        if best.0 + 4 < second && best.0 + 8 < error(coarse) && best.0 * 5 < 12 * center.contrast {
+            best.1
+        } else {
+            coarse
+        }
     }
 
     #[allow(clippy::cast_precision_loss)]
@@ -545,10 +661,11 @@ impl DragProbe {
         let (u, v) = pixel(after, self.to);
         let span = x.abs_diff(u).max(y.abs_diff(v));
         let center = (x.midpoint(u), y.midpoint(v));
-        let (mx, my) = self
+        let coarse = self
             .source
             .locate(after, center, span / 2 + RADIUS, |_, _| 0)
             .ok()?;
+        let (mx, my) = self.refine_grip(after, coarse);
         let displaced = |p: Point, dx: i64, dy: i64| {
             Point::new(
                 p.x + dx as f32 * 1000.0 / (after.width - 1) as f32,
@@ -842,6 +959,87 @@ mod tests {
         .unwrap();
         let feedback = probe.measure(&handle(250, 42), 1).unwrap();
         assert_eq!(feedback.observed, Point::new(262.5, 500.0));
+    }
+
+    #[test]
+    fn drag_feedback_does_not_snap_a_moving_handle_to_a_fixed_rail() {
+        let handle = |at, cx: usize, cy: usize| {
+            let mut frame = scene(at, &[]);
+            for y in 40..=56_usize {
+                for x in 16..=118_usize {
+                    let color = if x.abs_diff(cx).max(y.abs_diff(cy)) <= 2 {
+                        [60, 200, 245, 255]
+                    } else if y.abs_diff(48) >= 6 {
+                        [230, 230, 230, 255]
+                    } else {
+                        [35, 35, 35, 255]
+                    };
+                    let i = (y * 161 + x) * 4;
+                    frame.rgba[i..i + 4].copy_from_slice(&color);
+                }
+            }
+            frame
+        };
+        let before = handle(100, 40, 48);
+        for (y, expected) in [(50, 520.833_3), (48, 500.0), (46, 479.166_7)] {
+            let drag = DragProbe::new(
+                &before,
+                Point::new(250.0, 500.0),
+                Point::new(375.0, 625.0),
+                1,
+            )
+            .unwrap();
+            let result = drag.measure(&handle(260, 44, y), 1).unwrap();
+            assert!((result.observed.x - 275.0).abs() < 0.01);
+            assert!((result.observed.y - expected).abs() < 0.01, "{result:?}");
+        }
+    }
+
+    #[test]
+    fn a_settled_endpoint_can_be_rechecked_but_never_extends_pointer_motion() {
+        let now = 10_000;
+        let start = now - MAX_TRACK_AGE_MS - 400;
+        let mut track =
+            TargetTrack::new(&scene(start, &[(40, 48)]), Point::new(250.0, 500.0), 1).unwrap();
+        for i in 1..=6 {
+            track
+                .observe(&scene(
+                    start + i * 100,
+                    &[(40 + 5 * usize::try_from(i).unwrap(), 48)],
+                ))
+                .unwrap();
+        }
+        track.begin_turn();
+        for dt in (700..=8_300).step_by(100) {
+            assert!(!track.observe(&scene(start + dt, &[(70, 48)])).unwrap());
+            if dt == 800 {
+                assert_eq!(track.measured.stationary_ms, Some(200));
+            }
+        }
+        let point = track.measured.point;
+        let still = scene(now, &[(70, 48)]);
+        assert!(
+            track.clone().verify_click(&still, point).is_err(),
+            "the decision preceded rest"
+        );
+        track.begin_turn();
+        assert!(
+            track
+                .clone()
+                .verify_click(&still, Point::new(490.0, 500.0))
+                .is_err()
+        );
+        assert!(track.clone().verify_click(&still, point).is_ok());
+        for changed in [
+            scene(now, &[(72, 48)]),
+            scene(now, &[]),
+            scene(now + 180, &[(70, 48)]),
+        ] {
+            assert!(track.clone().observe(&changed).is_err());
+        }
+        assert!(!track.observe(&still).unwrap());
+        assert!(track.observe(&scene(now + 201, &[(70, 48)])).is_err());
+        assert_eq!(track.measured.capture_ntp_ms, now);
     }
 
     #[test]

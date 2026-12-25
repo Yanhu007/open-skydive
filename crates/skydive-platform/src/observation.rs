@@ -208,6 +208,7 @@ pub(crate) struct MotionWindow {
     continuous: bool,
     prepared: Option<PendingTracks>,
     pub target: Option<Box<TargetTrack>>,
+    pub lost_target: bool,
 }
 
 impl MotionWindow {
@@ -232,6 +233,7 @@ impl MotionWindow {
             continuous,
             prepared: continuous.then(|| PendingTracks::new(reference.capture_ntp_ms)),
             target: None,
+            lost_target: false,
         }
     }
 
@@ -307,6 +309,13 @@ impl MotionWindow {
         }
         let mut small = thumbnail(&frame);
         if self.continuous {
+            if self.samples.back().is_some_and(|prev| {
+                (prev.width, prev.height, prev.display_id)
+                    != (small.width, small.height, small.display_id)
+                    || small.capture_ntp_ms - prev.capture_ntp_ms > MAX_GAP_MS
+            }) {
+                return Err(PlatformError::StaleTarget);
+            }
             if self.target.is_none() {
                 let diff = self.detector.push_rgba_frame(
                     small.width as usize,
@@ -323,12 +332,6 @@ impl MotionWindow {
                 if let (Some(mut pending), Some(prev)) =
                     (self.prepared.clone(), self.samples.back())
                 {
-                    if (prev.width, prev.height, prev.display_id)
-                        != (small.width, small.height, small.display_id)
-                        || small.capture_ntp_ms - prev.capture_ntp_ms > MAX_GAP_MS
-                    {
-                        return Err(PlatformError::StaleTarget);
-                    }
                     pending.seed(prev, &small, &diff, self.scope.generation);
                     if !pending.is_empty() {
                         // Keep the last complete bank available if command receipt
@@ -348,10 +351,18 @@ impl MotionWindow {
                 self.prepared = None;
             }
             let mut update = None;
-            if let Some(target) = &mut self.target
-                && target.sample(&small)?
-            {
-                update = Some(target.measured);
+            if let Some(target) = &mut self.target {
+                match target.observe(&small) {
+                    Ok(true) => update = Some(target.measured),
+                    Ok(false) => {}
+                    Err(PlatformError::StaleTarget) => {
+                        // Stop following, but keep collecting authorized changes so
+                        // the next decision can recover the object from motion.
+                        self.target = None;
+                        self.lost_target = true;
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             if self.samples.len() == 60 {
                 self.samples.pop_front();

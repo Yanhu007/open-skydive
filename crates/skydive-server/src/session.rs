@@ -9,13 +9,14 @@ use bytes::Bytes;
 use serde::Serialize;
 use skydive_copilot::{
     ConversationPrefix, DEFAULT_COPILOT_MODEL, StreamedTurnItem, TemporalVisionBundle,
+    VisualWarning,
 };
 use skydive_guardian::{ActionContext, GuardianEngine};
 use skydive_proto::{
     AxDiffTracker, ClientEvent, CommandBody, CommandUpdate, CommandUpdateOp, DragFeedback,
     InspectScope, MAX_TRACK_AGE_MS, MOTION_HORIZON_MS, MouseButton, Point, ReasoningEffort,
     SafetyOutcome, SafetyTier, ScreenFramePayload, ServerEvent, ServerMode, SessionCapabilities,
-    TrackedTarget, VisualBatch, VisualGesture, format_ax_diff, format_dsl_line,
+    TRACK_REST_MS, TrackedTarget, VisualBatch, VisualGesture, format_ax_diff, format_dsl_line,
 };
 use skydive_transport::{ServerTransport, TransportError};
 use tokio::sync::mpsc;
@@ -218,7 +219,11 @@ pub struct SessionMetrics {
     pub fresh_retries: usize,
     pub coalesced_waits: usize,
     pub omitted_keyframes: usize,
+    pub stationary_observations: usize,
+    pub track_losses: usize,
     pub drag_measurements: usize,
+    pub limited_drags: usize,
+    pub alignment_rechecks: usize,
     pub manipulation_checks: usize,
     pub deferred_gestures: usize,
     pub images: usize,
@@ -266,6 +271,7 @@ enum NextObservation {
     #[default]
     Primary,
     AfterWait,
+    Following,
     AfterGesture(VisualGesture),
     Handoff,
     MotionRefresh,
@@ -278,6 +284,7 @@ struct VisualControl {
     batch: VisualBatch,
     pending: Option<TrackedTarget>,
     drag: Option<DragFeedback>,
+    previous_drag: Option<DragFeedback>,
     next: NextObservation,
 }
 
@@ -307,6 +314,8 @@ impl VisualControl {
                 && valid(t.point)
                 && t.velocity.x.is_finite()
                 && t.velocity.y.is_finite()
+                && t.stationary_ms
+                    .is_none_or(|ms| (TRACK_REST_MS..=MAX_TRACK_AGE_MS).contains(&u64::from(ms)))
         });
         let drag = drag.filter(|d| {
             matches_frame(d.capture_ntp_ms, d.frame_generation, d.display_id)
@@ -316,6 +325,51 @@ impl VisualControl {
                 && d.destination.is_none_or(valid)
         });
         (true, target, drag)
+    }
+}
+
+/// Two independently matched endpoints and nearby successive grabs are
+/// necessary: a static drawing surface is not a handle failing to move.
+fn drag_shortfall(previous: DragFeedback, current: DragFeedback) -> Option<VisualWarning> {
+    let (a, b) = (previous.destination?, current.destination?);
+    let near = |p: Point, q: Point| (p.x - q.x).hypot(p.y - q.y) <= 16.0;
+    let advanced = |d: DragFeedback| {
+        (d.observed.x - d.from.x) * (d.to.x - d.from.x)
+            + (d.observed.y - d.from.y) * (d.to.y - d.from.y)
+            > 0.0
+    };
+    if previous.display_id != current.display_id
+        || previous.frame_generation != current.frame_generation
+        || !(advanced(previous) || advanced(current))
+        || !(1..=MAX_TRACK_AGE_MS).contains(
+            &current
+                .capture_ntp_ms
+                .saturating_sub(previous.capture_ntp_ms),
+        )
+        || !near(previous.observed, current.from)
+        || !near(a, current.to)
+        || !near(a, b)
+    {
+        return None;
+    }
+    let limited = |axis: fn(Point) -> f32| {
+        let direction = axis(previous.to) - axis(previous.from);
+        [(previous, a), (current, b)]
+            .into_iter()
+            .all(|(d, destination)| {
+                let request = axis(d.to) - axis(d.from);
+                let gap = axis(destination) - axis(d.observed);
+                // Require a material gap in the original direction, not overshoot.
+                request.abs() >= 16.0
+                    && request * direction > 0.0
+                    && gap * request.signum() >= 0.75 * request.abs()
+            })
+    };
+    match (limited(|p| p.x), limited(|p| p.y)) {
+        (true, true) => Some(VisualWarning::LimitedBoth),
+        (true, false) => Some(VisualWarning::LimitedHorizontal),
+        (false, true) => Some(VisualWarning::LimitedVertical),
+        (false, false) => None,
     }
 }
 
@@ -692,20 +746,28 @@ impl SessionActor {
                     }
                     let next = self.visual.next;
                     let VisualBatch { gesture, last_drag } = self.visual.batch;
+                    let previous_drag = self.visual.previous_drag;
                     self.clear_pending_batch();
                     if self.visual.enabled
                         && results.iter().all(|r| r.ok)
                         && let Some(last) = results.last()
                     {
-                        self.visual.pending = last.tracked_target;
+                        if next == NextObservation::Following {
+                            self.visual.pending = last.tracked_target;
+                        }
                         self.visual.drag = last
                             .drag_feedback
                             .filter(|d| last_drag == Some((d.from, d.to)));
+                        if self.visual.drag.is_some() {
+                            self.visual.previous_drag = previous_drag;
+                        }
                         self.visual.next = if gesture == VisualGesture::Idle {
                             next
                         } else {
                             NextObservation::AfterGesture(gesture)
                         };
+                    } else if next == NextObservation::Following {
+                        self.visual.next = next;
                     } else if gesture != VisualGesture::Idle {
                         // A partially failed gesture may still have changed the screen.
                         self.visual.next = NextObservation::Handoff;
@@ -732,8 +794,11 @@ impl SessionActor {
                         prefix.append_nack(&format!("{reason:?}"), &aborted_from_command_id);
                     }
                     let interrupted_gesture = self.visual.batch.gesture != VisualGesture::Idle;
+                    let following = self.visual.next == NextObservation::Following;
                     self.clear_pending_batch();
-                    if interrupted_gesture {
+                    if following {
+                        self.visual.next = NextObservation::Following;
+                    } else if interrupted_gesture {
                         self.visual.next = NextObservation::Handoff;
                         self.pending_inspect_summary = Some(
                             "Part or all of the gesture was rejected. Check which steps already took effect on the new screen. Do not replay the whole batch.".into(),
@@ -973,6 +1038,16 @@ impl SessionActor {
         };
         let checkpoint = gesture != VisualGesture::Idle;
         metrics.manipulation_checks += usize::from(checkpoint);
+        let lost = next == NextObservation::Following && tracked_target.is_none();
+        metrics.track_losses += usize::from(lost);
+        metrics.stationary_observations +=
+            usize::from(tracked_target.is_some_and(|t| t.stationary_ms.is_some()));
+        let previous_drag = self.visual.previous_drag.take();
+        self.visual.previous_drag = drag_feedback.filter(|_| gesture == VisualGesture::Dragged);
+        let shortfall = previous_drag
+            .zip(self.visual.previous_drag)
+            .and_then(|(previous, current)| drag_shortfall(previous, current));
+        metrics.limited_drags += usize::from(shortfall.is_some());
         let crop_webp = self
             .transport
             .try_take_cursor_crop()
@@ -1021,6 +1096,7 @@ impl SessionActor {
                 .expect("turn requires a submitted goal");
             let routine = attempt == 0
                 && !checkpoint
+                && !lost
                 && primary.reasoning_effort() == ReasoningEffort::Low
                 && self.pending_inspect_summary.is_none()
                 && crop_webp.is_none();
@@ -1110,6 +1186,11 @@ impl SessionActor {
             metrics.omitted_keyframes += usize::from(trim_history);
             let tail = TemporalVisionBundle {
                 visual_control,
+                visual_warning: if lost {
+                    Some(VisualWarning::TrackLost)
+                } else {
+                    shortfall
+                },
                 gesture,
                 tracked_target,
                 drag_feedback,
@@ -1148,6 +1229,7 @@ impl SessionActor {
             let mut saw_inspect = false;
             let mut saw_non_inspect = false;
             let mut saw_mutating_action = false;
+            let mut passive_wait_sent = false;
             let mut awaiting_cue_followup = false;
             let mut saw_local_verify = false;
             let mut saw_nav_action = false;
@@ -1260,9 +1342,7 @@ impl SessionActor {
                         // app/window-launch boundary, drop speculative trailing commands so the
                         // model observes the settled screenshot before continuing.
                         if batch_truncated {
-                            if self.visual.next == NextObservation::AfterWait
-                                && matches!(cmd, CommandBody::Sleep { .. })
-                            {
+                            if passive_wait_sent && matches!(cmd, CommandBody::Sleep { .. }) {
                                 metrics.coalesced_waits += 1;
                             } else if !fast_watch {
                                 truncated_commands_dropped = true;
@@ -1488,6 +1568,22 @@ impl SessionActor {
                             && !saw_non_inspect
                             && !saw_inspect
                             && matches!(cmd, CommandBody::Sleep { .. });
+                        let recheck_alignment = shortfall.is_some()
+                            && attempt == 0
+                            && !speech_anchor
+                            && !saw_non_inspect
+                            && !saw_inspect
+                            && match &cmd {
+                                CommandBody::Press { key } | CommandBody::Hold { target: key } => {
+                                    ["space", "return", "enter"]
+                                        .iter()
+                                        .any(|k| key.eq_ignore_ascii_case(k))
+                                }
+                                CommandBody::Click { .. } | CommandBody::ClickElement { .. } => {
+                                    true
+                                }
+                                _ => false,
+                            };
                         if matches!(cmd, CommandBody::Inspect) {
                             // Throttle redundant `inspect` emissions within the same streamed turn.
                             if saw_inspect {
@@ -1510,9 +1606,26 @@ impl SessionActor {
                             .evaluate_and_register(&cmd, &self.latest_action_ctx);
                         match decision.outcome {
                             SafetyOutcome::Allowed => {
+                                if recheck_alignment {
+                                    worker.abort_all();
+                                    metrics.alignment_rechecks += 1;
+                                    metrics.fresh_retries += 1;
+                                    self.pending_inspect_summary = Some(
+                                        "Activation withheld: repeated drags left the source short of the observed destination. Verify the marker is inside the destination on this new screen before releasing, or correct the position first. No activation was sent.".into()
+                                    );
+                                    self.visual.next = NextObservation::Retry;
+                                    return self.request_observation().await;
+                                }
                                 let inspecting = matches!(cmd, CommandBody::Inspect);
                                 let visual_boundary = cmd.requires_visual_control();
-                                if fast_watch {
+                                passive_wait_sent = passive_wait && !fast_watch;
+                                if matches!(cmd, CommandBody::Track { .. })
+                                    || (tracked_target.is_some()
+                                        && !saw_mutating_action
+                                        && (passive_wait || inspecting))
+                                {
+                                    self.visual.next = NextObservation::Following;
+                                } else if fast_watch {
                                     self.visual.next = NextObservation::Handoff;
                                 } else if passive_wait
                                     && routine

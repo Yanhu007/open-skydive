@@ -24,7 +24,7 @@ pub use device_auth::{
 pub use kv_cache::{
     ConversationPrefix, DEFAULT_COMPACTION_INTERVAL, SKYDIVE_SYSTEM_PROMPT,
     SKYDIVE_SYSTEM_PROMPT_LINUX, SKYDIVE_SYSTEM_PROMPT_MACOS, SKYDIVE_SYSTEM_PROMPT_WINDOWS,
-    TemporalVisionBundle, system_prompt_for_os,
+    TemporalVisionBundle, VisualWarning, system_prompt_for_os,
 };
 pub use providers::{
     MultiProviderClient, ProviderKind, ProviderPreset, ProviderSpec, WireApiStyle,
@@ -187,6 +187,7 @@ mod tests {
             display_id: 0,
             point: skydive_proto::Point::new(245.0, 382.0),
             velocity: skydive_proto::Point::new(-125.0, 0.0),
+            stationary_ms: None,
         });
         let (tracking, _) = prefix.build_responses_payload(&tail);
         assert!(
@@ -194,6 +195,18 @@ mod tests {
                 .to_string()
                 .contains("CURRENT screen: 245,382; recent velocity -125,0")
         );
+        tail.tracked_target.as_mut().unwrap().stationary_ms = Some(450);
+        assert!(
+            prefix
+                .build_responses_payload(&tail)
+                .0
+                .to_string()
+                .contains("stationary for 450 ms")
+        );
+        tail.tracked_target = None;
+        tail.visual_warning = Some(VisualWarning::TrackLost);
+        let lost = prefix.build_responses_payload(&tail).0.to_string();
+        assert!(lost.contains("Track lost") && !lost.contains("245,382"));
         prefix.append_completed_step("Editor", "Tab", 23);
         let (next, _) = prefix.build_responses_payload(&TemporalVisionBundle::default());
         assert!(!next.to_string().contains("Speech onset preview"));
@@ -229,6 +242,7 @@ mod tests {
         }
         tail.fast_watch = false;
         tail.gesture = VisualGesture::Positioned;
+        tail.visual_warning = Some(VisualWarning::LimitedVertical);
         tail.drag_feedback = Some(DragFeedback {
             capture_ntp_ms: 400,
             frame_generation: 1,
@@ -242,7 +256,9 @@ mod tests {
         assert!(request.to_string().contains("source patch moved +40,+0"));
         assert!(request.to_string().contains("destination patch: +100,+0"));
         assert!(request.to_string().contains("continued attachment"));
+        assert!(request.to_string().contains("large vertical gap"));
         tail.drag_feedback = None;
+        tail.visual_warning = None;
         tail.gesture = VisualGesture::Activated;
         let released = primary.build_responses_payload(&tail).0;
         assert!(released.to_string().contains("settled placement"));

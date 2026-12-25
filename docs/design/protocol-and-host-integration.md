@@ -73,6 +73,24 @@ track. Re-observe rather than retargeting a click. The server accepts a
 `tracked_target` measurement only on the matching current image. Motion
 estimates stay outside the stored prefix.
 
+**From motion to an action.** A measured target may include `stationary_ms`
+after at least 200 ms of uninterrupted rest following motion. Any movement
+or missed match resets this evidence. Rest alone does not imply the UI is
+ready. The primary must still observe the requested state and choose an
+explicit coordinate. Every tracked click rechecks the echoed decision frame,
+the current application and a fresh match at dispatch, after click pacing.
+
+The eight-second limit on pointer movement is unchanged. If an already
+settled patch outlives that limit, the executor may only **observe** the
+same fixed location until eight seconds after the last motion. It cannot
+predict, move, coast through occlusion or reacquire from this state. A late
+click must have been requested on a settled decision frame, within eight
+normalized units of that position, with a new exact match at preflight.
+Otherwise it is rejected, never moved to another location. After loss,
+keep sampling authorized motion previews without following the pointer.
+The next primary observation signals that the track was lost; it cannot
+delegate that recovery to a watcher. Cancellation still discards all state.
+
 The local replay buffer still spans at most three seconds. If its oldest
 sample can no longer bridge the start of the decision, the executor may
 use one of up to six locally prepared paths. The original anchor must
@@ -92,6 +110,20 @@ new sample within two seconds. A missing or ambiguous source omits the
 measurement. The server checks the last mutation and current frame identity
 before returning a remaining offset to the primary. This does not confirm
 success or authorize a corrective gesture.
+
+Two consecutive single drags can signal limited horizontal, vertical or
+two-axis progress. Require independent destination matches in both images,
+the same display and generation, at most eight seconds between observations
+and successive grab and destination points within 16 normalized units of
+their respective previous observations. At least one patch must advance
+toward its endpoint. For each reported axis both drags must request at
+least 16 units in the same direction and leave at least 75% of the requested
+distance outstanding. An immediate, otherwise allowed click or Space,
+Return or Enter press/hold is then withheld once for a fresh primary
+inspection. The proposal is discarded, not queued. A safety release is
+never withheld. A missing estimate, new target, intervening action, failed
+batch or interruption breaks the comparison. This is an alignment warning,
+not a detector of semantic drag success or a command to keep dragging.
 
 **Manipulation checkpoints.** A drag, a sustained key, a key tap or a
 cue-triggered action must be followed by a newer screen from the same display,

@@ -93,6 +93,15 @@ pub fn system_prompt_for_os(target_os: Option<&str>) -> &'static str {
     }
 }
 
+/// A transient interpretation of consecutive observations, never an input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisualWarning {
+    TrackLost,
+    LimitedHorizontal,
+    LimitedVertical,
+    LimitedBoth,
+}
+
 /// Temporal vision bundle attached ONLY to the active tail observation turn.
 #[derive(Debug, Clone, Default)]
 pub struct TemporalVisionBundle {
@@ -102,6 +111,7 @@ pub struct TemporalVisionBundle {
     pub gesture: VisualGesture,
     pub tracked_target: Option<TrackedTarget>,
     pub drag_feedback: Option<DragFeedback>,
+    pub visual_warning: Option<VisualWarning>,
     /// Transport hint only: open a watch socket during this primary turn.
     pub prewarm_watch: bool,
     /// A single non-activating watch step delegated by the primary model.
@@ -343,16 +353,7 @@ impl ConversationPrefix {
                  - When asked to follow a moving object, emit `track x,y` ALONE at its center as soon as identified. Track the object carrying a temporary cue, not the cue. Local tracking moves only the pointer, following the same patch while you think for up to 8 seconds. `sleep 150` keeps tracking. Do not restart a valid track. When activation is allowed, use an explicit coordinate on the current screen. An intermediate result is not the end of a multi-step task.\n\
                  - For timed interactions, position first (lead the moving target), then operate. Use `press KEY when COLOR x1,y1 x2,y2 timeout_ms` for a requested visual signal rather than guessing with a delay. Only a NEW color match taps. Use a tight box on the indicator (each side 1..200), red/yellow/green/cyan/blue/magenta and 1..5000 ms. You may precede it with a drag or hold/sleep/release. For immediate follow-up on a second visible transition, add `hold KEY duration_ms when COLOR x1,y1 x2,y2 timeout_ms` (1..3000 ms, auto-release). Otherwise stop and verify the effect before the next operation. For ordinary tasks use standard commands.",
             );
-            if let Some(target) = tail.tracked_target {
-                let _ = write!(
-                    prompt_text,
-                    "\nActive track on the CURRENT screen: {:.0},{:.0}; recent velocity {:.0},{:.0} units/s. This is a visual estimate, not permission to activate.",
-                    target.point.x, target.point.y, target.velocity.x, target.velocity.y
-                );
-            } else {
-                prompt_text.push_str("\nNo active track. Disregard earlier tracking positions.");
-            }
-            append_gesture_feedback(&mut prompt_text, tail);
+            append_visual_feedback(&mut prompt_text, tail);
         } else if tail
             .context_frames
             .iter()
@@ -394,7 +395,24 @@ impl ConversationPrefix {
     }
 }
 
-fn append_gesture_feedback(prompt: &mut String, tail: &TemporalVisionBundle) {
+fn append_visual_feedback(prompt: &mut String, tail: &TemporalVisionBundle) {
+    if let Some(target) = tail.tracked_target {
+        let _ = write!(
+            prompt,
+            "\nActive track on the CURRENT screen: {:.0},{:.0}; recent velocity {:.0},{:.0} units/s. This is a visual estimate, not permission to activate.",
+            target.point.x, target.point.y, target.velocity.x, target.velocity.y
+        );
+        if let Some(ms) = target.stationary_ms {
+            let _ = write!(
+                prompt,
+                " The same patch has been stationary for {ms} ms after motion. Check the current UI for readiness now. If it visibly permits the requested action, use an explicit current coordinate instead of waiting again. Rest alone is not readiness."
+            );
+        }
+    } else if tail.visual_warning == Some(VisualWarning::TrackLost) {
+        prompt.push_str("\nTrack lost. Do not act on the last pointer or the initial location. Reidentify the object using current pixels and the motion previews; if uncertain, wait for new evidence.");
+    } else {
+        prompt.push_str("\nNo active track. Disregard earlier tracking positions.");
+    }
     match tail.gesture {
         VisualGesture::Idle => {}
         VisualGesture::Dragged | VisualGesture::Holding | VisualGesture::Positioned => {
@@ -428,6 +446,16 @@ fn append_gesture_feedback(prompt: &mut String, tail: &TemporalVisionBundle) {
         },
         target.x - drag.observed.x,
         target.y - drag.observed.y,
+    );
+    let axis = match tail.visual_warning {
+        Some(VisualWarning::LimitedHorizontal) => "horizontal",
+        Some(VisualWarning::LimitedVertical) => "vertical",
+        Some(VisualWarning::LimitedBoth) => "horizontal and vertical",
+        _ => return,
+    };
+    let _ = write!(
+        prompt,
+        " Two consecutive drags toward the same visible destination left a large {axis} gap. For positioning, check the actual marker, not the pointer. Try another supported control or a bounded correction before releasing. For drawing, verify the stroke itself instead."
     );
 }
 
