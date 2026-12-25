@@ -88,6 +88,8 @@ click must have been requested on a settled decision frame, within eight
 normalized units of that position, with a new exact match at preflight.
 Otherwise it is rejected, never moved to another location. After loss,
 keep sampling authorized motion previews without following the pointer.
+Discarding that sample window on a capture error or a Guardian check
+does not clear the loss. A policy approval cannot replace a new observation.
 The next primary observation signals that the track was lost; it cannot
 delegate that recovery to a watcher. Cancellation still discards all state.
 

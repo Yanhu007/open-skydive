@@ -1502,6 +1502,15 @@ mod tests {
 
         #[tokio::test]
         async fn lost_tracking_keeps_motion_previews_without_following_a_replacement() {
+            check_lost_track(false).await;
+        }
+
+        #[tokio::test]
+        async fn lost_tracking_still_blocks_activation_after_a_safety_check() {
+            check_lost_track(true).await;
+        }
+
+        async fn check_lost_track(after_safety_check: bool) {
             let (samples, mut reads) = tokio::sync::mpsc::unbounded_channel();
             let scene = Arc::new(MovingPatch {
                 x: AtomicUsize::new(40),
@@ -1535,19 +1544,38 @@ mod tests {
                     scene.x.store(x, Ordering::Release);
                     while reads.recv().await.unwrap() != x {}
                 }
-                server
-                    .send_event(ready(2, CommandBody::Sleep { ms: 100 }))
-                    .await
-                    .unwrap();
-                server.send_event(boundary(2)).await.unwrap();
-                let Some(ClientEvent::ComputerCommandResults { results, .. }) =
-                    server.recv_event().await
-                else {
-                    panic!("missing passive observation");
+                let command = if after_safety_check {
+                    server
+                        .send_event(ServerEvent::ComputerSafetyFinished {
+                            check_id: "activate".into(),
+                            tier: skydive_proto::SafetyTier::Tier1,
+                            outcome: skydive_proto::SafetyOutcome::Allowed,
+                            explanation: "Allowed by policy".into(),
+                        })
+                        .await
+                        .unwrap();
+                    CommandBody::Press {
+                        key: "Space".into(),
+                    }
+                } else {
+                    CommandBody::Sleep { ms: 100 }
                 };
-                assert!(results.last().unwrap().tracked_target.is_none());
-                let fresh = server.try_take_observation().unwrap();
-                assert!(!fresh.context.is_empty());
+                server.send_event(ready(2, command)).await.unwrap();
+                server.send_event(boundary(2)).await.unwrap();
+                match server.recv_event().await {
+                    Some(ClientEvent::ComputerInputNack {
+                        reason: skydive_proto::NackReason::StaleFrame,
+                        ..
+                    }) if after_safety_check => {}
+                    Some(ClientEvent::ComputerCommandResults { results, .. })
+                        if !after_safety_check =>
+                    {
+                        assert!(results.last().unwrap().tracked_target.is_none());
+                        let fresh = server.try_take_observation().unwrap();
+                        assert!(!fresh.context.is_empty());
+                    }
+                    event => panic!("unexpected response after tracking loss: {event:?}"),
+                }
                 server
                     .send_event(ServerEvent::SessionClosed {
                         code: "stop".into(),

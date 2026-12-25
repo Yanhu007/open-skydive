@@ -212,6 +212,10 @@ pub(crate) struct MotionWindow {
 }
 
 impl MotionWindow {
+    pub fn invalidates_track_on_drop(&self) -> bool {
+        self.target.is_some() || self.lost_target
+    }
+
     pub fn new(scope: CaptureScope, reference: &CapturedRgbaFrame, continuous: bool) -> Self {
         let mut detector = SettlementDetector::default();
         detector.push_rgba_frame(

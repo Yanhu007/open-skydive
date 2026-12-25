@@ -481,7 +481,7 @@ impl ClientExecutor {
                         });
                         if let Err(err) = result {
                             tracing::warn!(%err, "discarding in-flight motion samples");
-                            stale_track |= window.target.is_some();
+                            stale_track |= window.invalidates_track_on_drop();
                             motion = None;
                         }
                         continue;
@@ -502,7 +502,9 @@ impl ClientExecutor {
                 _ => false,
             };
             if !keep_window {
-                stale_track |= motion.as_ref().is_some_and(|w| w.target.is_some());
+                stale_track |= motion
+                    .as_deref()
+                    .is_some_and(MotionWindow::invalidates_track_on_drop);
                 motion = None;
                 if let Some(state) = feedback.as_deref_mut() {
                     state.drag = None;
