@@ -93,6 +93,25 @@ measurement. The server checks the last mutation and current frame identity
 before returning a remaining offset to the primary. This does not confirm
 success or authorize a corrective gesture.
 
+**Manipulation checkpoints.** A drag, a sustained key, a key tap or a
+cue-triggered action must be followed by a newer screen from the same display,
+generation and geometry. A single drag may be combined with one held key
+(including a modifier held across the drag). The source estimate then covers
+the **whole gesture**, still within the original two-second limit. A release
+ends the hold. An unconditional second drag, a new movement after a tap or
+completed hold, or a blind activation after positioning needs a new decision.
+The actor discards the dependent line and its tail, not the first gesture's
+acknowledgment. An executor receiving such a sequence directly rejects the
+dependent input with `stale_frame`. Neither side queues a replay.
+
+The next primary request carries the acknowledged gesture in its active
+tail, not a new wire command. Check alignment, grasp, lift, continued
+attachment, destination and settled placement as applicable. An immediate
+`done` without local verification is challenged once on another fresh
+screen. Reacquire a dropped object from the new image rather than repeating
+a toggle or assuming a successful delivery. A failed batch cannot supply a
+positive measurement. These checks do not provide an application oracle.
+
 For example, after positioning a control, tap when an indicator turns blue
 and hold a different key only if a second indicator then turns yellow:
 
@@ -269,7 +288,13 @@ deadline and any watch budget wins.
 
 Expiry sends `computer.inspect.started` rather than a command or a completed
 batch. The replacement needs a matching newer observation and cannot start
-another motion refresh. Neither path retries dispatched input.
+another motion refresh. For visual control it has its own eight-second
+evidence deadline even though the inspection normally has no previews. A
+second expiry ends the goal with `stale_observation` and reason
+`motion_refresh_exhausted`. The budget is per stalled decision, not a
+global cap on unrelated actions in a multi-step goal. Normal inspections,
+watch handoffs and the non-visual adaptive fallback do not inherit this
+deadline. Neither path retries dispatched input.
 
 With visual controls and no speech anchor, an empty or invalid response or
 a challenged terminal requests a new observation before the one allowed

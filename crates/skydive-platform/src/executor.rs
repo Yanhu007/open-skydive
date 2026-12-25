@@ -513,7 +513,7 @@ impl ClientExecutor {
                         ServerEvent::ComputerSafetyStarted { .. }
                             | ServerEvent::ComputerSafetyFinished { .. }
                     ) {
-                        state.sequence = VisualSequence::Open;
+                        state.reset_batch();
                     }
                 }
             }
@@ -860,6 +860,9 @@ impl ClientExecutor {
                                 || matches!(cmd, CommandBody::Track { .. })
                                     && !batch_results.is_empty());
                         let res = if invalid_visual
+                            || feedback
+                                .as_ref()
+                                .is_some_and(|f| f.gesture.needs_observation(&cmd))
                             || stale_track && cmd.mutates_desktop()
                             || (matches!(self.unconfirmed, Some(Activation::Space))
                                 && matches!(&cmd, CommandBody::Press { key } | CommandBody::Hold { target: key } | CommandBody::KeyOnCue { key, .. } if key.eq_ignore_ascii_case("space")))
@@ -953,7 +956,13 @@ impl ClientExecutor {
                                 {
                                     if let Some(state) = feedback.as_deref_mut() {
                                         state.miss = None;
-                                        if !matches!(cmd, CommandBody::Drag { .. }) {
+                                        state.gesture.record(&cmd);
+                                        if !matches!(
+                                            cmd,
+                                            CommandBody::Drag { .. }
+                                                | CommandBody::Hold { .. }
+                                                | CommandBody::Release
+                                        ) {
                                             state.drag = None;
                                         }
                                     }

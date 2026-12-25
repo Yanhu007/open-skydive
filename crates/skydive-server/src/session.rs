@@ -15,7 +15,7 @@ use skydive_proto::{
     AxDiffTracker, ClientEvent, CommandBody, CommandUpdate, CommandUpdateOp, DragFeedback,
     InspectScope, MAX_TRACK_AGE_MS, MOTION_HORIZON_MS, MouseButton, Point, ReasoningEffort,
     SafetyOutcome, SafetyTier, ScreenFramePayload, ServerEvent, ServerMode, SessionCapabilities,
-    TrackedTarget, format_ax_diff, format_dsl_line,
+    TrackedTarget, VisualGesture, format_ax_diff, format_dsl_line,
 };
 use skydive_transport::{ServerTransport, TransportError};
 use tokio::sync::mpsc;
@@ -207,6 +207,7 @@ pub struct SessionMetrics {
     pub requests: usize,
     pub retries: usize,
     pub motion_refreshes: usize,
+    pub motion_refresh_timeouts: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fast_model: Option<String>,
     pub fast_watches: usize,
@@ -218,6 +219,8 @@ pub struct SessionMetrics {
     pub coalesced_waits: usize,
     pub omitted_keyframes: usize,
     pub drag_measurements: usize,
+    pub manipulation_checks: usize,
+    pub deferred_gestures: usize,
     pub images: usize,
     pub minimal: usize,
     pub deliberate: usize,
@@ -263,13 +266,16 @@ enum NextObservation {
     #[default]
     Primary,
     AfterWait,
+    AfterGesture(VisualGesture),
     Handoff,
+    MotionRefresh,
     Retry,
 }
 
 #[derive(Debug, Default)]
 struct VisualControl {
     enabled: bool,
+    gesture: VisualGesture,
     pending: Option<TrackedTarget>,
     last_drag: Option<(Point, Point)>,
     drag: Option<DragFeedback>,
@@ -502,14 +508,45 @@ impl SessionActor {
         self.request_observation().await
     }
 
-    async fn refresh_motion(&mut self, metrics: &mut SessionMetrics) -> Result<(), TransportError> {
+    async fn reject_observation(
+        &mut self,
+        reason: &str,
+        message: &str,
+    ) -> Result<(), TransportError> {
+        self.transport
+            .send_event(ServerEvent::Error {
+                code: "stale_observation".into(),
+                reason: reason.into(),
+                message: message.into(),
+            })
+            .await?;
+        self.clear_pending_batch();
+        self.pending_inspect_summary = None;
+        self.state = SessionState::Idle;
+        Ok(())
+    }
+
+    async fn refresh_motion(
+        &mut self,
+        metrics: &mut SessionMetrics,
+        next: NextObservation,
+    ) -> Result<(), TransportError> {
+        if next == NextObservation::MotionRefresh {
+            metrics.motion_refresh_timeouts += 1;
+            return self
+                .reject_observation(
+                    "motion_refresh_exhausted",
+                    "The replacement visual decision also expired before input. Task stopped.",
+                )
+                .await;
+        }
         metrics.motion_refreshes += 1;
         tracing::warn!(
             batch_seq = self.batch_seq,
             "refreshing motion before a late first command"
         );
         if self.visual.enabled {
-            self.visual.next = NextObservation::Handoff;
+            self.visual.next = NextObservation::MotionRefresh;
         }
         self.request_observation().await
     }
@@ -656,6 +693,7 @@ impl SessionActor {
                     }
                     let next = self.visual.next;
                     let last_drag = self.visual.last_drag;
+                    let gesture = self.visual.gesture;
                     self.clear_pending_batch();
                     if self.visual.enabled
                         && results.iter().all(|r| r.ok)
@@ -665,7 +703,14 @@ impl SessionActor {
                         self.visual.drag = last
                             .drag_feedback
                             .filter(|d| last_drag == Some((d.from, d.to)));
-                        self.visual.next = next;
+                        self.visual.next = if gesture == VisualGesture::Idle {
+                            next
+                        } else {
+                            NextObservation::AfterGesture(gesture)
+                        };
+                    } else if gesture != VisualGesture::Idle {
+                        // A partially failed gesture may still have changed the screen.
+                        self.visual.next = NextObservation::Handoff;
                     }
                     self.state = if self.goal_completed {
                         SessionState::Idle
@@ -902,22 +947,25 @@ impl SessionActor {
                 .is_some_and(|(old, current)| {
                     old.frame_generation == current.frame_generation
                         && old.display_id == current.display_id
+                        && (old.width, old.height) == (current.width, current.height)
                         && old.capture_ntp_ms < current.capture_ntp_ms
                 });
         if next != NextObservation::Primary && !fresh {
-            self.transport
-                .send_event(ServerEvent::Error {
-                    code: "stale_observation".into(),
-                    reason: "retry_requires_new_pixels".into(),
-                    message: "No newer authorized screen for visual recovery.".into(),
-                })
-                .await?;
-            self.clear_pending_batch();
-            self.state = SessionState::Idle;
-            return Ok(());
+            return self
+                .reject_observation(
+                    "retry_requires_new_pixels",
+                    "No newer authorized screen for visual verification or recovery.",
+                )
+                .await;
         }
         let drag_feedback = drag_feedback.filter(|_| fresh);
         metrics.drag_measurements += usize::from(drag_feedback.is_some());
+        let gesture = match next {
+            NextObservation::AfterGesture(gesture) => gesture,
+            _ => VisualGesture::Idle,
+        };
+        let checkpoint = gesture != VisualGesture::Idle;
+        metrics.manipulation_checks += usize::from(checkpoint);
         let crop_webp = self
             .transport
             .try_take_cursor_crop()
@@ -965,16 +1013,18 @@ impl SessionActor {
                 .as_ref()
                 .expect("turn requires a submitted goal");
             let routine = attempt == 0
+                && !checkpoint
                 && primary.reasoning_effort() == ReasoningEffort::Low
                 && self.pending_inspect_summary.is_none()
                 && crop_webp.is_none();
             let static_turn = routine && context_frames.is_empty() && tracked_target.is_none();
             let speech_anchor = context_frames.iter().any(|frame| frame.speech_onset);
             let verification_pending = self.needs_verification
-                && matches!(
-                    self.policy,
-                    TurnPolicy::SelectiveVerification | TurnPolicy::Adaptive
-                );
+                && (checkpoint
+                    || matches!(
+                        self.policy,
+                        TurnPolicy::SelectiveVerification | TurnPolicy::Adaptive
+                    ));
             let routine_visual = visual_control
                 && routine
                 && !speech_anchor
@@ -997,7 +1047,12 @@ impl SessionActor {
                 watch_model.map_or_else(|| primary.clone(), |model| primary.for_fast_watch(model));
             let routine_motion =
                 routine && !curr_webp.is_empty() && !context_frames.is_empty() && !speech_anchor;
-            let visual_motion = routine_visual && !context_frames.is_empty();
+            // A replacement normally has an inspect result and no motion previews.
+            // It still needs its own deadline, not a third attempt on expiry.
+            let visual_motion = (routine_visual && !context_frames.is_empty())
+                || (next == NextObservation::MotionRefresh
+                    && !speech_anchor
+                    && !verification_pending);
             let refresh_stalled_motion =
                 visual_motion || (self.policy == TurnPolicy::Adaptive && routine_motion);
             let motion_budget = if visual_motion {
@@ -1013,7 +1068,7 @@ impl SessionActor {
                 MOTION_DECISION_BUDGET
             };
             if motion_budget.is_zero() {
-                return self.refresh_motion(metrics).await;
+                return self.refresh_motion(metrics, next).await;
             }
             if static_turn
                 && matches!(
@@ -1048,6 +1103,7 @@ impl SessionActor {
             metrics.omitted_keyframes += usize::from(trim_history);
             let tail = TemporalVisionBundle {
                 visual_control,
+                gesture,
                 tracked_target,
                 drag_feedback,
                 prewarm_watch: observer.is_some() && !after_wait && budget_left,
@@ -1085,7 +1141,6 @@ impl SessionActor {
             let mut saw_inspect = false;
             let mut saw_non_inspect = false;
             let mut saw_mutating_action = false;
-            let mut positioning = false;
             let mut awaiting_cue_followup = false;
             let mut saw_local_verify = false;
             let mut saw_nav_action = false;
@@ -1129,15 +1184,14 @@ impl SessionActor {
                         if draining_watch {
                             break;
                         }
-                        // No command or approval to replay. The replacement has inspect
-                        // context, so it cannot recursively refresh a slow provider.
+                        // No command or approval to replay.
                         if fast_watch && WATCH_BUDGET <= motion_budget {
                             self.watch_timeouts += 1;
                             metrics.fast_timeouts += 1;
                             return self.handoff_watch(metrics).await;
                         }
                         metrics.fast_handoffs += usize::from(fast_watch);
-                        return self.refresh_motion(metrics).await;
+                        return self.refresh_motion(metrics, next).await;
                     }
                     () = async {
                         tokio::time::sleep_until(observation_deadline.expect("pending observation")).await;
@@ -1223,8 +1277,10 @@ impl SessionActor {
                             batch_truncated = true;
                             continue;
                         }
-                        // A gesture can be followed by a cue-gated tap, but a blind
-                        // activation or a new anchor needs a new observation first.
+                        // Discard the speculative tail before a second gesture can
+                        // invalidate the first one's acknowledgment and measurement.
+                        let defer_gesture =
+                            visual_control && self.visual.gesture.needs_observation(&cmd);
                         if (awaiting_cue_followup
                             && !matches!(
                                 cmd,
@@ -1234,15 +1290,14 @@ impl SessionActor {
                                 }
                             ))
                             || (matches!(cmd, CommandBody::Track { .. }) && saw_non_inspect)
-                            || (positioning
-                                && matches!(
-                                    cmd,
-                                    CommandBody::Press { .. }
-                                        | CommandBody::Click { .. }
-                                        | CommandBody::ClickElement { .. }
-                                        | CommandBody::Hotkey { .. }
-                                ))
+                            || defer_gesture
                         {
+                            if defer_gesture {
+                                metrics.deferred_gestures += 1;
+                                observation_deadline.get_or_insert_with(|| {
+                                    tokio::time::Instant::now() + OBSERVATION_DRAIN_GRACE
+                                });
+                            }
                             batch_truncated = true;
                             truncated_commands_dropped = true;
                             continue;
@@ -1267,9 +1322,11 @@ impl SessionActor {
                                 continue;
                             }
                             if attempt == 0 && verification_pending && !saw_local_verify {
-                                challenged_terminal_reason = Some(
-                                    "Verify the result of the last edit or activation against the current screen. Do not repeat the action. Return done only for a verified result; otherwise inspect or continue with the missing step.".to_owned(),
-                                );
+                                challenged_terminal_reason = Some(if checkpoint {
+                                    "Verify the result on the fresh screen, not the input acknowledgment. For object placement, confirm the intended object has settled inside the destination. If lost or dropped, locate it again and correct the missing step. Do not blindly repeat or toggle.".to_owned()
+                                } else {
+                                    "Verify the result of the last edit or activation against the current screen. Do not repeat the action. Return done only for a verified result; otherwise inspect or continue with the missing step.".to_owned()
+                                });
                                 continue;
                             }
                             if attempt == 0
@@ -1459,11 +1516,6 @@ impl SessionActor {
                                 }
                                 awaiting_cue_followup =
                                     matches!(cmd, CommandBody::KeyOnCue { hold_ms: None, .. });
-                                positioning |= visual_control
-                                    && matches!(
-                                        cmd,
-                                        CommandBody::Drag { .. } | CommandBody::Hold { .. }
-                                    );
                                 self.emit_ready_command(cmd, capture_ntp_ms, frame_generation)
                                     .await?;
                                 if awaiting_cue_followup {
@@ -1659,11 +1711,14 @@ impl SessionActor {
     ) -> Result<(), TransportError> {
         self.command_seq += 1;
         let cmd_id = format!("cmd-{}", self.command_seq);
-        if self.visual.enabled && cmd.mutates_desktop() {
-            self.visual.last_drag = match &cmd {
-                CommandBody::Drag { from, to } => Some((*from, *to)),
-                _ => None,
-            };
+        if self.visual.enabled && capture_ntp_ms != 0 && frame_generation != 0 {
+            self.visual.gesture.record(&cmd);
+            if cmd.mutates_desktop() && !matches!(cmd, CommandBody::Hold { .. }) {
+                self.visual.last_drag = match &cmd {
+                    CommandBody::Drag { from, to } => Some((*from, *to)),
+                    _ => None,
+                };
+            }
         }
         if matches!(cmd, CommandBody::Inspect | CommandBody::OpenUri { .. }) {
             self.pending_inspects.insert(cmd_id.clone());

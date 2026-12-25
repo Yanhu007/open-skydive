@@ -688,17 +688,26 @@ mod tests {
                 .unwrap();
             first.release.closed().await;
             assert!(first.commands.is_closed());
-            let replacement = turns.recv().await.unwrap();
+            let mut replacement = turns.recv().await.unwrap();
             assert_eq!(replacement.observation.capture_ntp_ms, 40);
             assert!(replacement.observation.inspect_summary.is_some());
             assert!(
-                timeout(Duration::from_secs(30), client.recv_event())
+                timeout(Duration::from_millis(7_999), client.recv_event())
                     .await
                     .is_err()
             );
+            assert!(matches!(
+                timeout(Duration::from_millis(10), client.recv_event()).await.unwrap(),
+                Some(ServerEvent::Error { code, reason, .. })
+                    if code == "stale_observation" && reason == "motion_refresh_exhausted"
+            ));
+            replacement.release.closed().await;
+            assert!(replacement.commands.is_closed());
+            assert!(turns.try_recv().is_err());
             client.send_event(ClientEvent::SessionStop).await.unwrap();
             let metrics = task.await.unwrap();
             assert_eq!((metrics.requests, metrics.motion_refreshes), (2, 1));
+            assert_eq!(metrics.motion_refresh_timeouts, 1);
         }
 
         #[tokio::test(start_paused = true)]
@@ -720,12 +729,28 @@ mod tests {
             client.push_observation(frame(20, 1), vec![preview(10, false)]);
             client.send_event(input).await.unwrap();
             let _ = client.recv_event().await;
-            timeout(Duration::from_millis(10), reply_to_refresh(&mut client, 40))
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap();
+            let at = u64::try_from(now.as_millis()).unwrap();
+            timeout(Duration::from_millis(10), reply_to_refresh(&mut client, at))
                 .await
                 .unwrap();
             let first = turns.recv().await.unwrap();
-            assert_eq!(first.observation.capture_ntp_ms, 40);
+            assert_eq!(first.observation.capture_ntp_ms, at);
             assert!(first.observation.inspect_summary.is_some());
+            let press = CommandBody::Press { key: "Tab".into() };
+            first.emit(press.clone()).await;
+            assert!(matches!(
+                client.recv_event().await,
+                Some(ServerEvent::ComputerCommands { updates, .. })
+                    if updates[0].command.as_ref() == Some(&press)
+            ));
+            assert!(
+                timeout(Duration::from_secs(10), client.recv_event())
+                    .await
+                    .is_err()
+            );
             client.send_event(ClientEvent::SessionStop).await.unwrap();
             task.await.unwrap().unwrap();
         }
@@ -1275,43 +1300,132 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
-        async fn blind_tap_after_positioning_requires_a_new_decision_only_when_opted_in() {
-            for enabled in [false, true] {
-                let (mut client, server) = in_memory_pair(16);
-                let runner = ScriptedTurnRunner::new(vec![vec![
-                    CommandBody::Drag {
-                        from: Point::new(150.0, 340.0),
-                        to: Point::new(330.0, 390.0),
-                    },
-                    CommandBody::Press { key: "Tab".into() },
-                ]]);
-                let task = tokio::spawn(
-                    SessionActor::new(
-                        SessionConfig::sidecar("position").with_instant_router(false),
-                        server,
-                        Arc::new(runner),
-                    )
-                    .run(),
-                );
-                let _ = client.recv_event().await;
-                client.push_screen_frame(frame(10, 1));
-                let mut input = voice_input(false);
-                if let ClientEvent::InputTextAppend { visual_control, .. } = &mut input {
-                    *visual_control = enabled;
+        async fn visual_gestures_require_a_new_decision_without_splitting_held_input() {
+            let drag = "drag 150,340 330,390";
+            let next = "drag 330,390 530,490";
+            for (lines, accepted) in [
+                (vec![drag, "press Tab"], 1),
+                (vec![drag, next, "hold S", "release"], 1),
+                (vec!["press Space", drag], 1),
+                (vec!["hold W", "sleep 80", "release", drag], 3),
+                (vec![drag, "hold A", "sleep 80", "release", next], 4),
+                (vec!["hold Shift", drag, "release"], 3),
+            ] {
+                let commands: Vec<_> = lines
+                    .iter()
+                    .map(|line| skydive_proto::parse_dsl_line(line).unwrap().unwrap())
+                    .collect();
+                for enabled in [false, true] {
+                    let (mut client, server) = in_memory_pair(16);
+                    let runner = ScriptedTurnRunner::new(vec![commands.clone()]);
+                    let task = tokio::spawn(
+                        SessionActor::new(
+                            SessionConfig::sidecar("position").with_instant_router(false),
+                            server,
+                            Arc::new(runner),
+                        )
+                        .run(),
+                    );
+                    let _ = client.recv_event().await;
+                    client.push_screen_frame(frame(10, 1));
+                    let mut input = voice_input(false);
+                    if let ClientEvent::InputTextAppend { visual_control, .. } = &mut input {
+                        *visual_control = enabled;
+                    }
+                    client.send_event(input).await.unwrap();
+                    let _ = client.recv_event().await;
+                    let mut executed = Vec::new();
+                    while let Some(ServerEvent::ComputerCommands { updates, .. }) =
+                        client.recv_event().await
+                    {
+                        executed.extend(updates.into_iter().filter_map(|item| item.command));
+                    }
+                    let count = if enabled { accepted } else { commands.len() };
+                    assert_eq!(executed, commands[..count], "{lines:?}, visual={enabled}");
+                    client.send_event(ClientEvent::SessionStop).await.unwrap();
+                    task.await.unwrap().unwrap();
                 }
-                client.send_event(input).await.unwrap();
-                let _ = client.recv_event().await;
-                let mut executed = Vec::new();
-                while let Some(ServerEvent::ComputerCommands { updates, .. }) =
-                    client.recv_event().await
-                {
-                    executed.extend(updates.into_iter().filter_map(|item| item.command));
-                }
-                assert!(matches!(executed[0], CommandBody::Drag { .. }));
-                assert_eq!(executed.len(), if enabled { 1 } else { 2 });
-                client.send_event(ClientEvent::SessionStop).await.unwrap();
-                task.await.unwrap().unwrap();
             }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_gesture_cannot_be_verified_against_its_own_decision_frame() {
+            let (mut client, mut turns, task) = start_watch_test(true, TurnPolicy::Standard).await;
+            let first = turns.recv().await.unwrap();
+            let drag = CommandBody::Drag {
+                from: Point::new(200.0, 510.0),
+                to: Point::new(350.0, 510.0),
+            };
+            first.emit(drag.clone()).await;
+            finish_one(&mut client, first, drag, 20).await;
+            assert!(matches!(
+                timeout(Duration::from_millis(1), client.recv_event()).await.unwrap(),
+                Some(ServerEvent::Error { code, .. }) if code == "stale_observation"
+            ));
+            assert!(turns.try_recv().is_err());
+            client.send_event(ClientEvent::SessionStop).await.unwrap();
+            task.await.unwrap();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn placement_needs_a_fresh_check_and_can_reacquire_instead_of_finishing() {
+            use skydive_proto::VisualGesture;
+
+            let (mut client, mut turns, task) = start_watch_test(true, TurnPolicy::Standard).await;
+            let first = turns.recv().await.unwrap();
+            let drag = CommandBody::Drag {
+                from: Point::new(160.0, 400.0),
+                to: Point::new(260.0, 410.0),
+            };
+            let activate = CommandBody::Press {
+                key: "Space".into(),
+            };
+            first.emit(drag.clone()).await;
+            first.emit(activate.clone()).await;
+            finish_one(&mut client, first, drag, 40).await;
+
+            let positioned = turns.recv().await.unwrap();
+            assert_eq!(positioned.observation.gesture, VisualGesture::Dragged);
+            assert!(!positioned.observation.fast_watch);
+            positioned.emit(activate.clone()).await;
+            finish_one(&mut client, positioned, activate, 60).await;
+            let released = turns.recv().await.unwrap();
+            assert_eq!(released.observation.gesture, VisualGesture::Activated);
+            released
+                .emit(CommandBody::Done {
+                    summary: "Placed".into(),
+                })
+                .await;
+            released.finish();
+            reply_to_refresh(&mut client, 80).await;
+            let verify = turns.recv().await.unwrap();
+            assert_eq!(verify.observation.gesture, VisualGesture::Idle);
+            assert!(
+                verify
+                    .observation
+                    .inspect_summary
+                    .as_deref()
+                    .unwrap()
+                    .contains("settled inside")
+            );
+            let correction = CommandBody::Drag {
+                from: Point::new(220.0, 430.0),
+                to: Point::new(255.0, 405.0),
+            };
+            verify.emit(correction.clone()).await;
+            assert!(matches!(
+                client.recv_event().await,
+                Some(ServerEvent::ComputerCommands { updates, .. })
+                    if updates[0].input_video_capture_ntp_ms == 80
+                        && updates[0].command.as_ref() == Some(&correction)
+            ));
+            client.send_event(ClientEvent::SessionStop).await.unwrap();
+            let metrics = task.await.unwrap();
+            assert_eq!(
+                (metrics.manipulation_checks, metrics.deferred_gestures),
+                (2, 1)
+            );
+            assert_eq!(metrics.fresh_retries, 1);
         }
 
         #[tokio::test(start_paused = true)]

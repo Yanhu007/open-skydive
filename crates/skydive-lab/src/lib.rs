@@ -1229,7 +1229,7 @@ mod tests {
 
         #[tokio::test]
         async fn drag_feedback_reaches_only_the_next_visual_observation() {
-            for enabled in [true, false] {
+            for (enabled, compound) in [(true, false), (true, true), (false, true)] {
                 let (samples, _reads) = tokio::sync::mpsc::unbounded_channel();
                 let scene = Arc::new(MovingPatch {
                     x: AtomicUsize::new(40),
@@ -1256,11 +1256,19 @@ mod tests {
                     }
                 }));
                 let (mut client, server) = in_memory_pair(16);
+                let mut gesture = vec![CommandBody::Drag {
+                    from: Point::new(250.0, 500.0),
+                    to: Point::new(550.0, 500.0),
+                }];
+                if compound {
+                    gesture.extend([
+                        CommandBody::Hold { target: "W".into() },
+                        CommandBody::Sleep { ms: 50 },
+                        CommandBody::Release,
+                    ]);
+                }
                 let runner = ScriptedTurnRunner::new(vec![
-                    vec![CommandBody::Drag {
-                        from: Point::new(250.0, 500.0),
-                        to: Point::new(550.0, 500.0),
-                    }],
+                    gesture,
                     vec![CommandBody::Sleep { ms: 50 }],
                     vec![CommandBody::Done {
                         summary: "Observed".into(),
@@ -1287,8 +1295,64 @@ mod tests {
                 assert_eq!(outcome.status, ExecutorStatus::Completed);
                 assert_eq!(metrics.requests, 3);
                 assert_eq!(metrics.drag_measurements, usize::from(enabled));
+                assert_eq!(metrics.manipulation_checks, usize::from(enabled));
                 assert_eq!(metrics.fast_watches, 0);
             }
+        }
+
+        #[tokio::test]
+        async fn an_unchecked_peer_cannot_chain_a_drag_behind_a_tap() {
+            let injector = Arc::new(RecordingInjector::default());
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig {
+                    visual_control: true,
+                    ..Default::default()
+                },
+                mapper(),
+                injector.clone(),
+                None,
+                Some(Arc::new(StaticCapture)),
+            )
+            .with_isolated_desktop();
+            let (mut client, mut server) = in_memory_pair(8);
+            let peer = async {
+                let _ = server.recv_event().await;
+                let at = server.try_take_screen_frame().unwrap().capture_ntp_ms;
+                for line in ["press Space", "drag 200,500 260,500"] {
+                    let mut event = ready(1, skydive_proto::parse_dsl_line(line).unwrap().unwrap());
+                    if let ServerEvent::ComputerCommands { updates, .. } = &mut event {
+                        updates[0].input_video_capture_ntp_ms = at;
+                    }
+                    server.send_event(event).await.unwrap();
+                }
+                server.send_event(boundary(1)).await.unwrap();
+                assert!(matches!(
+                    server.recv_event().await,
+                    Some(ClientEvent::ComputerInputNack {
+                        batch_seq: 1,
+                        reason: skydive_proto::NackReason::StaleFrame,
+                        ..
+                    })
+                ));
+                server
+                    .send_event(ServerEvent::SessionClosed {
+                        code: "stop".into(),
+                        reason: "user".into(),
+                        message: "End".into(),
+                    })
+                    .await
+                    .unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(
+                    executor.run_goal(&mut client, "Move", ExecutionMode::Act, 5),
+                    peer
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(*injector.events.lock().unwrap(), ["press(Space)"]);
+            assert!(injector.drag.lock().unwrap().is_empty());
         }
 
         async fn acquire_moving_patch(

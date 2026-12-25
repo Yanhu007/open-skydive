@@ -57,6 +57,51 @@ impl VisualCue {
     }
 }
 
+/// Local batch state shared by the producer and executor, not a wire command.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VisualGesture {
+    #[default]
+    Idle,
+    Dragged,
+    Holding,
+    Positioned,
+    Activated,
+}
+
+impl VisualGesture {
+    /// One drag and one held key can form a single gesture. A release ends
+    /// that opportunity; a cue has its own, independent pixel gate.
+    pub const fn needs_observation(self, next: &CommandBody) -> bool {
+        match next {
+            CommandBody::Drag { .. } => !matches!(self, Self::Idle | Self::Holding),
+            CommandBody::Hold { .. } => !matches!(self, Self::Idle | Self::Dragged),
+            CommandBody::Press { .. }
+            | CommandBody::Hotkey { .. }
+            | CommandBody::Click { .. }
+            | CommandBody::ClickElement { .. } => {
+                matches!(self, Self::Dragged | Self::Holding | Self::Positioned)
+            }
+            _ => false,
+        }
+    }
+
+    pub fn record(&mut self, command: &CommandBody) {
+        *self = match command {
+            CommandBody::Drag { .. } | CommandBody::Release if *self == Self::Holding => {
+                Self::Positioned
+            }
+            CommandBody::Drag { .. } => Self::Dragged,
+            CommandBody::Hold { .. } if *self == Self::Dragged => Self::Positioned,
+            CommandBody::Hold { .. } => Self::Holding,
+            CommandBody::KeyOnCue {
+                hold_ms: Some(_), ..
+            } => Self::Positioned,
+            CommandBody::KeyOnCue { .. } | CommandBody::Press { .. } => Self::Activated,
+            _ => *self,
+        };
+    }
+}
+
 impl CommandBody {
     pub const fn requires_visual_control(&self) -> bool {
         matches!(self, Self::Track { .. } | Self::KeyOnCue { .. })

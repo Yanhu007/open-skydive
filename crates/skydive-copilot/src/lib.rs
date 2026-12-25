@@ -204,7 +204,7 @@ mod tests {
 
     #[test]
     fn watch_request_and_drag_measurement_do_not_change_primary_history() {
-        use skydive_proto::{DragFeedback, Point};
+        use skydive_proto::{DragFeedback, Point, VisualGesture};
         let mut primary = ConversationPrefix::new(
             DEFAULT_COPILOT_MODEL,
             "Position a marker",
@@ -228,6 +228,7 @@ mod tests {
             assert_eq!(before["input"][i], request["input"][i]);
         }
         tail.fast_watch = false;
+        tail.gesture = VisualGesture::Positioned;
         tail.drag_feedback = Some(DragFeedback {
             capture_ntp_ms: 400,
             frame_generation: 1,
@@ -240,7 +241,13 @@ mod tests {
         let request = primary.build_responses_payload(&tail).0;
         assert!(request.to_string().contains("source patch moved +40,+0"));
         assert!(request.to_string().contains("destination patch: +100,+0"));
+        assert!(request.to_string().contains("continued attachment"));
         tail.drag_feedback = None;
+        tail.gesture = VisualGesture::Activated;
+        let released = primary.build_responses_payload(&tail).0;
+        assert!(released.to_string().contains("settled placement"));
+        assert!(!released.to_string().contains("source patch moved"));
+        tail.gesture = VisualGesture::Idle;
         assert_eq!(primary.build_responses_payload(&tail).0, before);
     }
 

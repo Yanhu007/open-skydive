@@ -147,19 +147,26 @@ eligible turns kept on the primary after the second timeout. Do not combine
 runs sharing a socket with runs using independent prewarmed sockets. `fresh_retries`
 counts new inspection requests for a retry, not all nacks. `coalesced_waits`
 counts discarded repeat sleeps in one stream; `drag_measurements` counts
-accepted next-frame estimates, not completed drops. `omitted_keyframes`
+accepted next-frame estimates, not completed drops. For a compound drag and
+hold, measure the full gesture from the drag preflight. `manipulation_checks`
+counts primary observations following acknowledged gestures, not verified
+placements. `deferred_gestures` counts the first speculative gesture rejected
+at a batch boundary; discarded commands are never replayed. `omitted_keyframes`
 counts prior screens outside the three-second horizon suppressed after a
 passive wait with two distinct recent previews. `motion_refreshes` also
 counts expiry of the [visual decision budget](protocol-and-host-integration.md#23-interrupting-a-turn),
 including an expired sidecar frame rejected before making a request.
+`motion_refresh_timeouts` counts replacement decisions that also expired,
+ending the task without a third attempt. Report these failures separately
+from transport errors and executor nacks.
 Offline runs do not contact a watch model even when the environment
 variable is set. Compare [fixed-input checks](../research/miniskydive-realtime-comparison.md#first-implementation-and-fixed-input-checks)
 separately from live decisions, task passes and provider usage.
 
 ```sh
 cargo test -p skydive-platform --lib visual_control
-cargo test -p skydive-lab --lib -- tracking_catches retiring_a_track cue_tap conditional_hold drag_feedback unchanged_cue
-cargo test -p skydive-server --lib -- track_is_a_boundary blind_tap_after_positioning watch visual_recovery visual_wait visual_motion expired_sidecar
+cargo test -p skydive-lab --lib -- tracking_catches retiring_a_track cue_tap conditional_hold drag_feedback unchecked_peer unchanged_cue
+cargo test -p skydive-server --lib -- track_is_a_boundary gesture placement_needs watch visual_recovery visual_wait visual_motion expired_sidecar
 ```
 
 **Reading the JSON.** Exit code 0 means every trial passed its oracle, 1 means

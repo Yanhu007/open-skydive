@@ -11,7 +11,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use serde_json::{Value, json};
-use skydive_proto::{ContextFrame, DragFeedback, ExecutionMode, ReasoningEffort, TrackedTarget};
+use skydive_proto::{
+    ContextFrame, DragFeedback, ExecutionMode, ReasoningEffort, TrackedTarget, VisualGesture,
+};
 
 /// Default periodic compaction cadence (`K = 48` turns) to avoid KV-cache thrashing on 50-step tasks.
 pub const DEFAULT_COMPACTION_INTERVAL: usize = 48;
@@ -96,6 +98,8 @@ pub fn system_prompt_for_os(target_os: Option<&str>) -> &'static str {
 pub struct TemporalVisionBundle {
     /// The current executor elected to run bounded visual controls.
     pub visual_control: bool,
+    /// Acknowledged input to check against this image, not a claim of success.
+    pub gesture: VisualGesture,
     pub tracked_target: Option<TrackedTarget>,
     pub drag_feedback: Option<DragFeedback>,
     /// Transport hint only: open a watch socket during this primary turn.
@@ -348,9 +352,7 @@ impl ConversationPrefix {
             } else {
                 prompt_text.push_str("\nNo active track. Disregard earlier tracking positions.");
             }
-            if let Some(drag) = tail.drag_feedback {
-                append_drag_feedback(&mut prompt_text, drag);
-            }
+            append_gesture_feedback(&mut prompt_text, tail);
         } else if tail
             .context_frames
             .iter()
@@ -392,7 +394,23 @@ impl ConversationPrefix {
     }
 }
 
-fn append_drag_feedback(prompt: &mut String, drag: DragFeedback) {
+fn append_gesture_feedback(prompt: &mut String, tail: &TemporalVisionBundle) {
+    match tail.gesture {
+        VisualGesture::Idle => {}
+        VisualGesture::Dragged | VisualGesture::Holding | VisualGesture::Positioned => {
+            prompt.push_str(
+                "\nCheck the last gesture on the CURRENT screen. Verify alignment before engaging. For object transfer, confirm lift and continued attachment during travel, then center the object inside its destination before release. If lost, reacquire it. Use one positioning gesture per observation.",
+            );
+        }
+        VisualGesture::Activated => {
+            prompt.push_str(
+                "\nThe key was delivered, not necessarily effective. Verify the resulting state now; do not toggle blindly. For object transfer, check the grasp before lifting and the settled placement after release. A drop outside the destination requires reacquisition, not completion.",
+            );
+        }
+    }
+    let Some(drag) = tail.drag_feedback else {
+        return;
+    };
     let target = drag.destination.unwrap_or(drag.to);
     let _ = write!(
         prompt,
