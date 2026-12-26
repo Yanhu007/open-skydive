@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use skydive_proto::{
     ClientEvent, CommandBody, CommandExecutionResult, CommandTiming, CommandUpdateOp, ContextFrame,
-    CoordMode, ExecutionMode, MouseButton, NackReason, Point, SafetyOutcome, ServerEvent,
-    TrackedTarget, VisualGesture,
+    CoordMode, ExecutionMode, MouseButton, NackReason, PassiveWaitTiming, Point, SafetyOutcome,
+    ServerEvent, TrackedTarget, VisualGesture,
 };
 use skydive_transport::ClientTransport;
 use tokio::sync::Notify;
@@ -143,6 +143,10 @@ pub type CommandObserver = Arc<dyn Fn(&CommandBody) + Send + Sync>;
 pub enum ExecutorEvent<'a> {
     Received(&'a ServerEvent),
     Applied(&'a CommandBody),
+    PassiveWait {
+        batch_seq: u64,
+        timing: PassiveWaitTiming,
+    },
 }
 
 pub type EventObserver = Arc<dyn Fn(ExecutorEvent<'_>) + Send + Sync>;
@@ -154,6 +158,14 @@ pub type ClickPacingObserver = Arc<dyn Fn(Point, &str, u32) + Send + Sync>;
 enum Activation {
     Click(MouseButton, Point),
     Space,
+}
+
+#[derive(Default)]
+struct PublishedObservation {
+    settled_ms: u32,
+    webp: Option<Bytes>,
+    track_motion: bool,
+    passive_wait: Option<PassiveWaitTiming>,
 }
 
 /// Multi-step client execution engine for `open-skydive`.
@@ -699,7 +711,7 @@ impl ClientExecutor {
                                     result = self.finish_observation(transport, Some(job), None) => result,
                                 };
                                 match settled {
-                                    Ok((_, webp, _)) => latest_webp = webp,
+                                    Ok(observed) => latest_webp = observed.webp,
                                     Err(err) => {
                                         let _ = self.injector.release_all();
                                         return self.finish_outcome(
@@ -1237,7 +1249,12 @@ impl ClientExecutor {
                         () = transport.batch_cancelled(frame_id) => continue,
                         result = self.finish_observation(transport, observation.take(), motion.take()) => result,
                     };
-                    let (settled_ms, webp, track_motion) = match settled {
+                    let PublishedObservation {
+                        settled_ms,
+                        webp,
+                        track_motion,
+                        passive_wait,
+                    } = match settled {
                         Ok(value) => value,
                         Err(err) => {
                             let _ = self.injector.release_all();
@@ -1252,6 +1269,19 @@ impl ClientExecutor {
                             );
                         }
                     };
+                    let passive_wait = passive_wait.filter(|_| {
+                        mode == ExecutionMode::Act
+                            && held.is_none()
+                            && frame_id == current_batch_seq
+                            && frame_id > transport.cancelled_through()
+                            && matches!(batch_results.as_slice(), [result] if result.ok)
+                    });
+                    if let (Some(observer), Some(timing)) = (&self.event_observer, passive_wait) {
+                        observer(ExecutorEvent::PassiveWait {
+                            batch_seq: current_batch_seq,
+                            timing,
+                        });
+                    }
                     if let Some(logger) = &self.trace_logger {
                         let mut timings = stage_timings.unwrap_or_default();
                         timings.capture_ms = self.last_capture_ms;
@@ -1259,6 +1289,7 @@ impl ClientExecutor {
                         timings.wait_to_inject_ms = batch_wait_ms;
                         timings.exec_ms = batch_exec_ms;
                         timings.settle_ms = settled_ms;
+                        timings.passive_wait = passive_wait;
                         timings.speech_end_to_first_action_ms = speech_to_action.take();
                         logger.write_record(TraceRecord {
                             ts_unix_ms: current_unix_ms(),
@@ -2341,9 +2372,9 @@ impl ClientExecutor {
         transport: &ClientTransport,
         job: Option<Observation>,
         window: Option<Box<MotionWindow>>,
-    ) -> Result<(u32, Option<Bytes>, bool), PlatformError> {
+    ) -> Result<PublishedObservation, PlatformError> {
         let Some(job) = job.or_else(|| self.observe(ObserveUntil::Settled)) else {
-            return Ok((0, None, false));
+            return Ok(PublishedObservation::default());
         };
         let generation = job.generation;
         let started = job.started;
@@ -2354,11 +2385,12 @@ impl ClientExecutor {
         }
         let webp =
             self.publish_frame(transport, &evidence.current, generation, &evidence.motion)?;
-        Ok((
-            u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX),
-            Some(webp),
-            evidence.track_motion,
-        ))
+        Ok(PublishedObservation {
+            settled_ms: u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX),
+            webp: Some(webp),
+            track_motion: evidence.track_motion,
+            passive_wait: evidence.passive_wait,
+        })
     }
 
     async fn wait_for_window_and_focus(&self, title_hint: &str, max_wait_ms: u64) -> bool {

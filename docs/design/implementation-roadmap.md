@@ -182,11 +182,14 @@ before changing defaults. It checks the two clocks independently. Only
    local ASR; do not treat a faster observer token as an executed action.
 
 **First decision:** [keep the identity guard, reject both polling changes](../research/miniskydive-realtime-comparison.md#desktop-transfer-check).
-Intermediate loading states still caused 20 extra requests across 24
-offline tasks compared with `main`. Next, distinguish useful changes
-from transitional updates on independent workloads, with immediate
-readiness and delayed results as controls. Do not optimize the fixture's
-timing constants. Generalization and native release evidence remain open.
+Intermediate loading states caused 20 extra requests across 24 offline
+tasks compared with `main`. The [independent layout study](../research/miniskydive-realtime-comparison.md#intermediate-screen-study)
+reproduced early repeat waits. Deferring disabled-button changes reduced
+calls but regressed long waits, even with a simulated enable notification.
+Keep the original policy. Next, use measured wake causes and real request
+times to evaluate readiness across consecutive waits, including slow and
+missing signals. Do not tune on fixture timings. Generalization and native
+release evidence remain open.
 
 ### Visual reliability plan
 

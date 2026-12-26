@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use skydive_proto::{
-    ContextFrame, MAX_CONTEXT_FRAMES, MAX_TRACK_AGE_MS, MOTION_HORIZON_MS, Point, TrackedTarget,
+    ContextFrame, MAX_CONTEXT_FRAMES, MAX_TRACK_AGE_MS, MOTION_HORIZON_MS, PassiveWaitTiming,
+    PassiveWaitTrigger, Point, TrackedTarget,
 };
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
@@ -223,6 +224,7 @@ pub(crate) struct Evidence {
     pub motion: Vec<CapturedRgbaFrame>,
     pub track_motion: bool,
     pub capture_ms: u32,
+    pub passive_wait: Option<PassiveWaitTiming>,
 }
 
 /// Sample the gap between decisions, not just the few polls after injection.
@@ -475,6 +477,30 @@ pub(crate) enum ObserveUntil {
     IdleWait(Duration),
 }
 
+impl ObserveUntil {
+    fn passive_timing(
+        self,
+        budget: Duration,
+        elapsed: Duration,
+        forced: bool,
+    ) -> Option<PassiveWaitTiming> {
+        // The zero-duration path also serves as a tracking boundary, not a passive wait.
+        if !matches!(self, Self::IdleWait(wait) if !wait.is_zero()) {
+            return None;
+        }
+        Some(PassiveWaitTiming {
+            budget_ms: u32::try_from(budget.as_millis()).unwrap_or(u32::MAX),
+            observed_ms: u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX),
+            trigger: if forced {
+                PassiveWaitTrigger::Deadline
+            } else {
+                PassiveWaitTrigger::SettledChange
+            },
+            refreshed_after_stream: false,
+        })
+    }
+}
+
 pub(crate) fn sleep_budget(ms: u32) -> Duration {
     Duration::from_millis(u64::from(ms.min(350)))
 }
@@ -565,6 +591,7 @@ impl Observation {
                         motion,
                         track_motion: saw_change || matches!(until, ObserveUntil::IdleWait(_)),
                         capture_ms,
+                        passive_wait: until.passive_timing(deadline, started.elapsed(), forced),
                     });
                 }
                 if novel {
@@ -642,6 +669,9 @@ impl Observation {
             }
             observed.capture_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
             observed.current = latest;
+            if let Some(wait) = &mut observed.passive_wait {
+                wait.refreshed_after_stream = true;
+            }
         }
         Ok(observed)
     }

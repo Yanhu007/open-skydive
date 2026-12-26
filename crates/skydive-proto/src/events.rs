@@ -102,6 +102,23 @@ pub enum InspectScope {
     Point,
 }
 
+/// Why a passive observation finished. Neither trigger implies task readiness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PassiveWaitTrigger {
+    SettledChange,
+    Deadline,
+}
+
+/// Local observation timing, before any remaining model stream or frame publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassiveWaitTiming {
+    pub budget_ms: u32,
+    pub observed_ms: u32,
+    pub trigger: PassiveWaitTrigger,
+    pub refreshed_after_stream: bool,
+}
+
 /// 12-stage end-to-end latency breakdown (`AVASTiming`-style) anchored to `capture_ntp_ms`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct StageTimings {
@@ -138,6 +155,9 @@ pub struct StageTimings {
     /// Zero usage and TTFT on this frame mean unavailable, not a free request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation_cutoff_ms: Option<u32>,
+    /// Filled locally for a completed wait-only turn, not by the upstream runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passive_wait: Option<PassiveWaitTiming>,
 }
 
 /// Maximum raw attachment size allowed in `history_blobs` / `memory.attachment.chunk` (8 MiB).

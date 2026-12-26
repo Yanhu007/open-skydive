@@ -9,7 +9,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::realtime::{Distribution, percentiles};
+use crate::realtime::{Distribution, ObservedWait, WaitCounts, percentiles};
 
 // With fewer than 20 observations the nearest-rank P95 is the maximum.
 const MIN_PAIRS: usize = 20;
@@ -193,6 +193,7 @@ struct Trial {
     clocks_us: Clocks,
     #[serde(default)]
     control_to_fence_us: Vec<u64>,
+    passive_waits: Option<Vec<ObservedWait>>,
 }
 
 impl Trial {
@@ -337,6 +338,8 @@ struct Stats {
     first_correct_action_us: Option<Distribution>,
     verified_completion_us: Option<Distribution>,
     control_to_fence_us: Option<Distribution>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    passive_waits: Option<WaitCounts>,
 }
 
 fn distribution(values: impl Iterator<Item = u64>) -> Option<Distribution> {
@@ -402,6 +405,15 @@ fn stats(arm: &Arm<'_>, peer: &Arm<'_>, joint: &[u32], timed: bool) -> Stats {
             arm.values()
                 .flat_map(|s| s.control_to_fence_us.iter().copied()),
         ),
+        passive_waits: if arm.is_empty() {
+            None
+        } else {
+            arm.values()
+                .try_fold(WaitCounts::default(), |mut counts, sample| {
+                    counts.record(sample.passive_waits.as_deref()?);
+                    Some(counts)
+                })
+        },
     }
 }
 

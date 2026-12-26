@@ -325,6 +325,16 @@ still requires execution results. On this path `stage_timings.observation_cutoff
 records elapsed time since the turn began; zero TTFT and usage on that telemetry
 frame mean **unavailable**, not a zero-cost inference.
 
+The executor adds `stage_timings.passive_wait` to local JSONL telemetry for a
+successful, nonzero wait-only Act batch. The optional fields are `budget_ms`
+(effective observation limit), `observed_ms` (until the worker selected a
+frame), `trigger` (`settled_change` or `deadline`) and `refreshed_after_stream`
+(a newer pull replaced that frame). The trigger records the actual branch,
+not a comparison of rounded durations. It is distinct from stream cutoff,
+the total `settle_ms` and a model timeout. Neither trigger authorizes input
+or establishes application readiness. No new message or server capability
+is required.
+
 On a routine moving screen, the opt-in adaptive profile can refresh once
 after 12 seconds without a first command. Visual control independently
 applies the eight-second reference lifetime when motion previews are

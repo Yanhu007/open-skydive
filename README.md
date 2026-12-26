@@ -166,6 +166,9 @@ cargo run -p skydive-lab --bin skydive-lab
 # Matched realtime scheduling replay, no desktop injection or network by default
 cargo run -p skydive-lab --bin skydive-lab -- bench-realtime --runs 5
 
+# Text-only readiness replay: distinguish interim changes from expired waits
+cargo run -p skydive-lab --bin skydive-lab -- bench-realtime --readiness --runs 2
+
 # Compare two raw reports. Only a fully evidenced PASS exits 0.
 cargo run -p skydive-lab --bin skydive-lab -- compare-desktop baseline.json candidate.json --plan plan.json --evidence native
 
@@ -217,6 +220,9 @@ rounds, fewer A2 passes than the previous visual build and no E4 placement.
 The [desktop transfer check](./docs/research/miniskydive-realtime-comparison.md#desktop-transfer-check)
 exposed a wrong-item click, now guarded in the tracker. Two faster polling
 proposals were rejected because they increased work per successful task.
+The [intermediate-screen study](./docs/research/miniskydive-realtime-comparison.md#intermediate-screen-study)
+found fewer requests but a worse long-load P95 when deferring disabled
+controls. Only the wait diagnostics ship, not the experimental delay.
 
 | Benchmark Suite | Scope | Verified Baseline (`gpt-6.1-terra`) |
 | --- | --- | --- |

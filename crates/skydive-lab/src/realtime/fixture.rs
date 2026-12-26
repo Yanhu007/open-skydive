@@ -13,7 +13,7 @@ use skydive_platform::{
 use skydive_proto::{CommandBody, CommandUpdateOp, MouseButton, Point, ServerEvent};
 use tokio::sync::watch;
 
-use super::micros;
+use super::{ObservedWait, micros};
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 160;
@@ -31,10 +31,20 @@ pub(super) enum Case {
     Spreadsheet,
     DelayedToggle,
     Route,
+    Ready,
+    QuietReady,
+    Intermediate,
+    LateReady,
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub(super) struct Readiness {
+    pub intermediate_us: Option<u64>,
+    pub ready_us: u64,
 }
 
 impl Case {
-    pub const ALL: [Self; 6] = [
+    pub const STANDARD: [Self; 6] = [
         Self::OnsetCorrection,
         Self::Stop,
         Self::Handoff,
@@ -42,6 +52,38 @@ impl Case {
         Self::DelayedToggle,
         Self::Route,
     ];
+
+    pub const READINESS: [Self; 5] = [
+        Self::Ready,
+        Self::QuietReady,
+        Self::Intermediate,
+        Self::LateReady,
+        Self::DelayedToggle,
+    ];
+
+    pub fn input_kind(self) -> &'static str {
+        match self {
+            Self::Stop => "control",
+            Self::OnsetCorrection | Self::Spreadsheet => "speech",
+            _ => "text",
+        }
+    }
+
+    // Quiet and intermediate screens release the same target at the same time.
+    // The clock advances independently of whether the agent requested a wait.
+    pub fn readiness(self, seed: u32) -> Option<Readiness> {
+        let offset = u64::from(seed % 5) * 20_000;
+        let ready_us = match self {
+            Self::Ready => 0,
+            Self::QuietReady | Self::Intermediate => 245_000 + offset,
+            Self::LateReady => 470_000 + offset,
+            _ => return None,
+        };
+        Some(Readiness {
+            intermediate_us: (self == Self::Intermediate).then_some(80_000),
+            ready_us,
+        })
+    }
 
     pub fn goal(self) -> &'static str {
         match self {
@@ -53,6 +95,9 @@ impl Case {
                 "Click the green pad once. The indicator is delayed. Wait for the white bar, then finish; do not click twice."
             }
             Self::Route => "press Tab",
+            Self::Ready | Self::QuietReady | Self::Intermediate | Self::LateReady => {
+                "Wait for a green pad. Click it exactly once, never click an inactive pad, and finish only after the white confirmation bar appears."
+            }
         }
     }
 
@@ -85,6 +130,7 @@ pub(super) fn display() -> DisplayInfo {
 
 #[derive(Debug, Default, Clone)]
 pub(super) struct State {
+    pub passive_waits: Vec<ObservedWait>,
     pub first_correct: Option<u64>,
     pub confirmed: Option<u64>,
     pub ack: Option<u64>,
@@ -156,6 +202,11 @@ impl World {
                         .get_or_insert_with(|| micros(self.started.elapsed()));
                 }
             }
+            ExecutorEvent::PassiveWait { batch_seq, timing } => {
+                self.state()
+                    .passive_waits
+                    .push(ObservedWait { batch_seq, timing });
+            }
             ExecutorEvent::Received(_) => {}
         }
     }
@@ -199,12 +250,14 @@ impl InputInjector for World {
     fn click(&self, button: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError> {
         let point = at.or_else(|| self.state().cursor);
         let target_x = if self.left_target() { 80.0 } else { 240.0 };
-        let time = self.started.elapsed().as_millis();
+        let time = micros(self.started.elapsed());
         let allowed = match self.case {
-            Case::Handoff => time >= 240,
+            Case::Handoff => time >= 240_000,
             Case::OnsetCorrection => self.state().released,
             Case::DelayedToggle => true,
-            _ => false,
+            case => case
+                .readiness(self.seed)
+                .is_some_and(|r| time >= r.ready_us),
         };
         self.apply(
             allowed
@@ -272,11 +325,12 @@ impl ScreenCaptureProvider for World {
             state.confirmed.get_or_insert(now);
             fill(&mut frame, 0, 0, WIDTH as usize, 14, WHITE);
         }
+        let readiness = self.case.readiness(self.seed);
         let cue = match self.case {
             Case::OnsetCorrection => state.onset_us.is_some_and(|start| now >= start + 180_000),
             Case::Handoff => now >= 140_000,
             Case::DelayedToggle => true,
-            _ => false,
+            _ => readiness.is_some_and(|r| now >= r.ready_us),
         };
         if cue {
             state.click_cue.get_or_insert(now);
@@ -292,7 +346,13 @@ impl ScreenCaptureProvider for World {
                     // Some trials remove both original colors: the current frame alone
                     // then contains no information about which side was blue.
                     [140, 142, 150, 255]
-                } else if self.case == Case::Handoff && !cue {
+                } else if !cue
+                    && readiness
+                        .and_then(|r| r.intermediate_us)
+                        .is_some_and(|at| now >= at)
+                {
+                    [151, 151, 165, 255]
+                } else if (self.case == Case::Handoff || readiness.is_some()) && !cue {
                     BLUE
                 } else if left == active {
                     if confirmed { WHITE } else { GREEN }

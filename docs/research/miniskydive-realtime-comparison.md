@@ -1650,3 +1650,96 @@ fixture did not measure all five input violations and cannot supply native
 evidence. No token charge was inferred from a constructed request. The live
 WAA prerequisite was missing before the first task; this is not a zero score.
 No polling or executor behavior changed as part of this evaluation.
+
+### Intermediate screen study
+
+**2026-12-26.** All 20 extra requests in the original 24 loading trials
+were second `sleep` decisions before the first click. A visible change
+followed by two quiet samples can be a stable progress message, not a
+ready control. Separately, the wait can expire while the application is
+still working. The original pixel-only log could not distinguish these
+causes from the request verbs alone.
+
+To separate the mechanisms, we rendered first-party note, spreadsheet and
+print-preview interfaces in isolated headless Chrome. CDP supplied RGBA
+frames and accessibility button states. We used the note page for development,
+then froze two other layouts, eight groups of 20 inputs, timing, binary identities
+and a rotating build order. The real actor, Guardian and executor ran against
+the captured states on an advancing clock. An offline policy saw only the
+current pixels and its own past actions. The injector checked the active
+interval, click location, button and cardinality; completion required a later
+confirmed frame. We replayed all four distinct location/state combinations
+on the two pages through CDP. This is not 480 live browser sessions, native
+AX/UIA verification, or a provider benchmark.
+
+**Isolated hypothesis.** Reuse the access checks' snapshots to identify
+changes confined to buttons still disabled at the same bounds in the same
+app and window. Keep observing within the original passive wait, never
+authorize input, and retain temporal evidence. No sleep limit, activation
+check or polling constant changed. Without a reliable accessibility match,
+use the existing behavior. This proposal was built outside the shipping tree.
+
+All 160 attempts in each arm passed the fixture oracle without wrong clicks.
+The product baseline was `ac1ae71`; the prior arm was `8d6cb4d` with visual
+controls. The candidate changed only the latter's passive observation policy.
+All times below are verified completion P50 / P95 in milliseconds for the
+same 20 successful inputs per group.
+
+| Group | Main | Prior | Candidate | Requests, prior to candidate | Images, prior to candidate |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Spreadsheet export | 770 / 853 | 726 / 792 | 651 / 720 | 77 to 60 | 137 to 120 |
+| Print preview | 750 / 840 | 706 / 770 | 624 / 719 | 80 to 60 | 140 to 120 |
+| Ready after the wait budget | 1,185 / 1,366 | 880 / 985 | 939 / 1,103 | 81 to 80 | 141 to 140 |
+| No accessibility data | 742 / 806 | 697 / 773 | 695 / 775 | 77 to 77 | 137 to 137 |
+| Another control changes too | 749 / 820 | 480 / 588 | 481 / 585 | 60 to 60 | 100 to 100 |
+| Immediately ready | 264 / 300 | 264 / 307 | 268 / 304 | 40 to 40 | 60 to 60 |
+| Delayed confirmation | 744 / 824 | 469 / 592 | 471 / 583 | 40 to 40 | 60 to 60 |
+| No intermediate screen | 752 / 845 | 636 / 728 | 640 / 733 | 61 to 61 | 101 to 101 |
+
+On the two short loading groups, 37 repeat waits after early settlement
+fell to zero. This saved 37 requests, but still sent 240 images versus
+200 on `main`. Without accessibility data the same mechanism saved no calls.
+In the long group, 20 early repeats and one deadline repeat became 20
+deadline repeats. Only two of 20 tasks finished sooner than the prior
+arm. Deferral shifted the next observation window: the median time from
+the first ready sample to the next decision request rose from 67 to 111 ms.
+First-action P95 rose from 775 to 904 ms and completion P95 rose 11.9%.
+The [comparator](../design/evaluation-and-benchmarks.md#automatic-desktop-verdict)
+returned `FAIL` against both references. Do not trade this tail regression
+for the pooled request reduction.
+
+**Would a notification alone fix the long tail?** A separate same-binary
+factorial check replayed the 60 affected inputs in four rotating configurations.
+It supplied one idealized `ax_wakeup_handle()` notification when the button
+became enabled, never a command or the expected answer. All 240 attempts passed.
+Notification delivery lag was 1.7 / 2.5 ms P50 / P95. The handle exists, but
+there is no native AX/UIA listener connected to it in this revision. These are
+simulated events, not evidence of OS delivery or an independent holdout.
+
+| Deferral | Simulated enable event | Short groups: requests / images | Long group: completion P50 / P95, ms |
+| --- | --- | ---: | ---: |
+| Off | Off | 157 / 277 | 878 / 966 |
+| On | Off | 120 / 240 | 946 / 1,061 |
+| Off | On | 157 / 277 | 871 / 957 |
+| On | On | 120 / 240 | 904 / 991 |
+
+The event reduced the long tail with deferral but did not remove the
+regression. **Neither experiment ships.** Instead, record the actual
+[passive observation trigger](../design/protocol-and-host-integration.md#23-interrupting-a-turn)
+at the worker, including a later stream refresh, in local traces and
+`bench-realtime`. The experiment above classified the trigger independently
+from the controlled capture log: a forced pull before the next request
+identified a deadline. Its response tail was only 15 ms; do not infer the
+same from arbitrary live traces or durations. Count adjacent wait-only
+turns separately from duplicate sleeps in a single model response.
+
+**Reproduce both causes without a browser.** Run `skydive-lab bench-realtime
+--readiness --runs 2` for the [text-only controls](../design/evaluation-and-benchmarks.md#matched-realtime-replay).
+In the smoke run, `intermediate` and `quiet_ready` exposed the same target
+at the same time. All 12 intermediate trials repeated a wait after a
+settled change; none of the 12 quiet trials did. All 12 `late_ready`
+trials repeated a wait after the deadline. Immediate and delayed-result
+controls emitted no passive wait. This held with visual control off and
+on (60/60 successful fixtures in each run). The two-round comparison was
+`INCONCLUSIVE` for release, as expected. These fixtures exercise the
+diagnostics, not the discarded candidate.

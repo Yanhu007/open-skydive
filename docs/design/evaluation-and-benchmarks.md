@@ -228,6 +228,9 @@ app launch, focus and URL commands are unavailable in this mode.
 # Offline policy, real timers and synthetic PCM with timed reference transcripts
 cargo run -p skydive-lab --bin skydive-lab -- bench-realtime --runs 5
 
+# Matched text-only controls for pre-action readiness and delayed results
+cargo run -p skydive-lab --bin skydive-lab -- bench-realtime --readiness --runs 2
+
 # Same fixtures, actual Copilot model (requires SKYDIVE_COPILOT_TOKEN)
 cargo run -p skydive-lab --bin skydive-lab -- bench-realtime --runs 5 --live
 
@@ -235,7 +238,7 @@ cargo run -p skydive-lab --bin skydive-lab -- bench-realtime --runs 5 --live
 cargo run -p skydive-lab --bin skydive-lab -- bench-realtime --runs 5 --audio-dir /path/to/clips
 ```
 
-`--runs` accepts 1 to 100 rounds (default 3). The six scenarios are **analogues**,
+`--runs` accepts 1 to 100 rounds (default 3). The six default scenarios are **analogues**,
 not a reproduction of Skydive-Arena. Use the same model, transport, network and
 recordings across profiles. Each scenario/seed pair shares one track across all six
 profiles, whose execution order rotates each round. Each trial gets a new task and
@@ -249,6 +252,20 @@ world. Only the upstream client pool is reused within a scenario/profile.
 | `spreadsheet` (E2) | Type the corrected number into the selected cell exactly once, not the earlier hypothesis. |
 | `delayed_toggle` | Activate the target once, even though the confirmation bar appears 140 ms later. |
 | `route` | Press Tab once. An exact router match needs no model call. |
+
+**Readiness replay.** `--readiness` replaces the default scenarios with
+`ready`, `quiet_ready`, `intermediate`, `late_ready` and `delayed_toggle`,
+still using all six profiles. It accepts `--live` but not `--audio-dir`.
+The first four share a text instruction and a one-click oracle. With the
+same seed, the quiet and intermediate tracks enable the same pad at the
+same time (245–325 ms); only the latter changes both inactive pads at 80 ms.
+The late track enables the target at 470–550 ms. The timeline starts at
+submission, not when a model requests a wait. An early click on the right
+location still fails. `ready_to_observed` measures the gap between scheduled
+readiness and the first captured cue, separate from `visible_cue_to_click`.
+The schedule participates in input identity but is not sent to the model.
+The delayed toggle controls for a slow result **after** an input.
+These are scheduling regressions, not native accessibility or release evidence.
 
 **Recorded inputs.** Set `SKYDIVE_STT_ENDPOINT` to a loopback HTTP `whisper.cpp`
 endpoint. Supply raw, headerless mono 16 kHz signed PCM16LE, up to 30 seconds per
@@ -360,6 +377,16 @@ Offline cold/warm labels denote order, not network connections.
   watermark. It excludes VAD detection and remote transport. `local_ack` is successful
   executor return from a mutation, not batch settlement or a WebSocket round trip.
   Visual confirmation requires a later frame with the expected result.
+- `samples[].passive_waits` lists the batch sequence and [local observation
+  timing](protocol-and-host-integration.md#23-interrupting-a-turn) for each
+  published wait-only batch. `summaries`, `by_scenario` and `compare-desktop`
+  count `settled_change`, `deadline` and `refreshed_after_stream`. A subsequent
+  wait in the **very next** batch of the same trial counts as
+  `repeat_after_change` or `repeat_after_deadline`, attributed to the first
+  wait. This is not a second `sleep` discarded in one stream, proof of
+  wasted work, or a reason to exclude a request from cost. The comparator
+  omits these diagnostics for arms missing per-trial records. The five
+  gates do not change.
 - A stale, duplicate or incorrect injection fails the trial even after a correct hit.
   Count in-turn model retries (including verification), execution errors and timeouts
   separately. `motion_refreshes` counts discarded pre-command attempts on moving

@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use skydive_copilot::{
     ConversationPrefix, CopilotResponsesClient, StaticTokenProvider, StreamedTurnItem,
     TemporalVisionBundle,
@@ -18,7 +18,9 @@ use skydive_platform::speech::{
     FRAME_MS, RecognitionQueue, SpeechEvent, SpeechStream, Transcript, is_stop_directive,
 };
 use skydive_platform::{ClientExecutor, CoordinateMapper, ExecutorConfig, ExecutorStatus};
-use skydive_proto::{ClientEvent, ExecutionMode, HostAuthLease, ServerEvent};
+use skydive_proto::{
+    ClientEvent, ExecutionMode, HostAuthLease, PassiveWaitTiming, PassiveWaitTrigger, ServerEvent,
+};
 use skydive_server::{
     CopilotTurnRunner, SessionActor, SessionConfig, SessionMetrics, TurnFuture, TurnPolicy,
     TurnRunner,
@@ -215,6 +217,43 @@ async fn play_track(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+pub(crate) struct ObservedWait {
+    batch_seq: u64,
+    #[serde(flatten)]
+    timing: PassiveWaitTiming,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct WaitCounts {
+    settled_change: usize,
+    deadline: usize,
+    repeat_after_change: usize,
+    repeat_after_deadline: usize,
+    refreshed_after_stream: usize,
+}
+
+impl WaitCounts {
+    pub(crate) fn record(&mut self, waits: &[ObservedWait]) {
+        for (index, wait) in waits.iter().enumerate() {
+            let repeated = waits
+                .get(index + 1)
+                .is_some_and(|next| wait.batch_seq.checked_add(1) == Some(next.batch_seq));
+            match wait.timing.trigger {
+                PassiveWaitTrigger::SettledChange => {
+                    self.settled_change += 1;
+                    self.repeat_after_change += usize::from(repeated);
+                }
+                PassiveWaitTrigger::Deadline => {
+                    self.deadline += 1;
+                    self.repeat_after_deadline += usize::from(repeated);
+                }
+            }
+            self.refreshed_after_stream += usize::from(wait.timing.refreshed_after_stream);
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Sample {
     platform: &'static str,
@@ -233,6 +272,7 @@ pub struct Sample {
     calls: SessionMetrics,
     clocks_us: BTreeMap<&'static str, u64>,
     control_to_fence_us: Vec<u64>,
+    passive_waits: Vec<ObservedWait>,
 }
 
 // A terminal command can arrive before response.completed. Drain its usage
@@ -382,6 +422,11 @@ fn finish_sample(
     let seed = world.seed;
     let state = world.snapshot();
     let mut timings = BTreeMap::from([("elapsed", elapsed)]);
+    if let Some(schedule) = case.readiness(seed)
+        && let Some(observed) = state.click_cue
+    {
+        timings.insert("ready_to_observed", observed - schedule.ready_us);
+    }
     if let (Some(end), Some(request), Some(text)) =
         (clocks.end, clocks.final_request, clocks.final_text)
     {
@@ -455,11 +500,7 @@ fn finish_sample(
     Sample {
         platform: std::env::consts::OS,
         input_id: track.input_id(case, seed),
-        input: match case {
-            Case::Stop => "control",
-            Case::OnsetCorrection | Case::Spreadsheet => "speech",
-            Case::Handoff | Case::DelayedToggle | Case::Route => "text",
-        },
+        input: case.input_kind(),
         scenario: case,
         seed,
         profile,
@@ -473,6 +514,7 @@ fn finish_sample(
         calls,
         clocks_us: timings,
         control_to_fence_us: clocks.fences,
+        passive_waits: state.passive_waits,
     }
 }
 
@@ -513,6 +555,7 @@ struct Summary {
     fast_timeouts: usize,
     fast_skipped: usize,
     coalesced_waits: usize,
+    passive_waits: WaitCounts,
     omitted_keyframes: usize,
     stationary_observations: usize,
     track_losses: usize,
@@ -550,7 +593,9 @@ fn summarize(
     }
     let passed = group.iter().filter(|s| s.passed).count();
     let mut times = BTreeMap::<_, Vec<_>>::new();
+    let mut passive_waits = WaitCounts::default();
     for sample in &group {
+        passive_waits.record(&sample.passive_waits);
         for (&name, &value) in &sample.clocks_us {
             times.entry(name).or_default().push(value);
         }
@@ -587,6 +632,7 @@ fn summarize(
         fast_timeouts: group.iter().map(|s| s.calls.fast_timeouts).sum(),
         fast_skipped: group.iter().map(|s| s.calls.fast_skipped).sum(),
         coalesced_waits: group.iter().map(|s| s.calls.coalesced_waits).sum(),
+        passive_waits,
         omitted_keyframes: group.iter().map(|s| s.calls.omitted_keyframes).sum(),
         stationary_observations: group.iter().map(|s| s.calls.stationary_observations).sum(),
         track_losses: group.iter().map(|s| s.calls.track_losses).sum(),
@@ -634,6 +680,20 @@ pub async fn run_replay(
     live: bool,
     audio_dir: Option<&Path>,
 ) -> Result<ReplayReport, String> {
+    run_cases(&Case::STANDARD, rounds, live, audio_dir).await
+}
+
+/// Compare quiet and changing pre-action waits with immediate and delayed-result controls.
+pub async fn run_readiness(rounds: u32, live: bool) -> Result<ReplayReport, String> {
+    run_cases(&Case::READINESS, rounds, live, None).await
+}
+
+async fn run_cases(
+    cases: &[Case],
+    rounds: u32,
+    live: bool,
+    audio_dir: Option<&Path>,
+) -> Result<ReplayReport, String> {
     if !(1..=100).contains(&rounds) {
         return Err("--runs must be between 1 and 100".into());
     }
@@ -653,7 +713,7 @@ pub async fn run_replay(
     };
     let mut samples = Vec::new();
     let mut summaries = Vec::new();
-    for case in Case::ALL {
+    for &case in cases {
         let mut clients = Vec::new();
         for profile in Profile::ALL {
             let client = provider
@@ -685,9 +745,9 @@ pub async fn run_replay(
             if let Some(summary) = summarize(profile, path, None, &samples, live) {
                 summaries.push(summary);
                 by_scenario.extend(
-                    Case::ALL
-                        .into_iter()
-                        .filter_map(|case| summarize(profile, path, Some(case), &samples, live)),
+                    cases
+                        .iter()
+                        .filter_map(|&case| summarize(profile, path, Some(case), &samples, live)),
                 );
             }
         }
@@ -706,7 +766,9 @@ pub async fn run_replay(
         by_scenario,
         samples,
         desktop: "isolated 320x160 RGBA fixture, advancing monotonic clock",
-        audio: if audio_dir.is_some() {
+        audio: if cases == Case::READINESS {
+            "none (text-only readiness replay)"
+        } else if audio_dir.is_some() {
             "recorded 16 kHz PCM, local VAD and loopback whisper.cpp"
         } else {
             "synthetic 16 kHz PCM with time-released reference transcripts, not ASR scoring"
@@ -717,6 +779,119 @@ pub async fn run_replay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn intermediate_feedback_is_not_an_actionable_cue() {
+        let case = Case::Intermediate;
+        let seed = 42;
+        let sample = replay(
+            case,
+            seed,
+            Profile::Standard,
+            None,
+            "cold",
+            &Track::reference(case, seed),
+        )
+        .await;
+        assert!(sample.passed, "{sample:?}");
+        let times = &sample.clocks_us;
+        let ready = case.readiness(seed).unwrap().ready_us;
+        assert!(times["visible_cue"] >= ready);
+        assert!(times["time_to_first_correct_action"] >= times["visible_cue"]);
+        assert!(times["time_to_verified_completion"] >= times["visible_result"]);
+    }
+
+    #[tokio::test]
+    async fn repeated_waits_distinguish_a_stable_intermediate_screen_from_a_deadline() {
+        use skydive_platform::{
+            CapturedRgbaFrame, PlatformError, ScreenCaptureProvider, SessionTraceLogger,
+            TraceRecord,
+        };
+        use skydive_proto::CommandBody;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Progress {
+            world: Arc<World>,
+            started: AtomicBool,
+        }
+        impl ScreenCaptureProvider for Progress {
+            fn capture_display(&self, id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+                let mut frame = self.world.capture_display(id)?;
+                if self.started.swap(true, Ordering::Relaxed) {
+                    frame.rgba[..frame.width as usize * 4 * 16].fill(120);
+                }
+                Ok(frame)
+            }
+        }
+
+        let wait = CommandBody::Sleep { ms: 60 };
+        let runner = skydive_server::ScriptedTurnRunner::new(vec![
+            vec![CommandBody::Sleep { ms: 350 }],
+            vec![wait.clone()],
+            vec![CommandBody::Press { key: "Tab".into() }],
+            vec![wait],
+            vec![CommandBody::Done {
+                summary: "Finished".into(),
+            }],
+        ]);
+        let (mut transport, server) = in_memory_pair(16);
+        let actor = SessionActor::new(
+            SessionConfig::sidecar("waits").with_instant_router(false),
+            server,
+            Arc::new(runner),
+        )
+        .with_turn_policy(TurnPolicy::Standard);
+        let task = tokio::spawn(actor.run());
+        let world = Arc::new(World::new(Case::Route, 42, transport.cancellation_watch()));
+        let events = world.clone();
+        let logger =
+            SessionTraceLogger::create_in_dir(&std::env::temp_dir(), "lab-wait-causes").unwrap();
+        let mut executor = ClientExecutor::new(
+            ExecutorConfig {
+                visual_control: false,
+                sample_during_inference: false,
+                initial_settle_wait_ms: 5,
+                settle_poll_interval_ms: 5,
+                ..ExecutorConfig::default()
+            },
+            CoordinateMapper::new(vec![fixture::display()]),
+            world.clone(),
+            None,
+            Some(Arc::new(Progress {
+                world: world.clone(),
+                started: AtomicBool::new(false),
+            })),
+        )
+        .with_isolated_desktop()
+        .with_trace_logger(Arc::new(logger))
+        .with_event_observer(Arc::new(move |event| events.record(event)));
+        let result = executor
+            .run_goal(&mut transport, "Wait for readiness", ExecutionMode::Act, 8)
+            .await;
+        drop(transport);
+        drop(executor);
+        task.await.unwrap().unwrap();
+        let path = result.trace_log_path.unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(result.status, ExecutorStatus::Completed);
+        let timings: Vec<_> = raw
+            .lines()
+            .map(|line| serde_json::from_str::<TraceRecord>(line).unwrap())
+            .filter_map(|row| row.stage_timings?.passive_wait)
+            .collect();
+        let waits = world.snapshot().passive_waits;
+        assert_eq!(timings, waits.iter().map(|w| w.timing).collect::<Vec<_>>());
+        let mut counts = WaitCounts::default();
+        counts.record(&waits);
+        assert_eq!((counts.settled_change, counts.deadline), (1, 2));
+        assert_eq!(
+            (counts.repeat_after_change, counts.repeat_after_deadline),
+            (1, 0)
+        );
+        assert_eq!(timings[0].budget_ms, 350);
+        assert_eq!(timings[1].budget_ms, 60);
+    }
 
     #[tokio::test]
     async fn recorded_utterance_uses_loopback_results_and_never_acts_on_the_preview() {

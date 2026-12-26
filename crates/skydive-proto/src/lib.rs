@@ -20,8 +20,8 @@ pub use dsl::{
 pub use events::{
     ApprovalScope, ClientEvent, CommandExecutionResult, CommandTiming, CommandUpdate,
     CommandUpdateOp, DragFeedback, InspectScope, InteractiveNode, MAX_MEMORY_ATTACHMENT_BYTES,
-    MemoryHistoryEntry, NackReason, RectPx, SafetyOutcome, SafetyTier, ServerEvent,
-    SessionCapabilities, StageTimings, TRACK_REST_MS, TrackedTarget,
+    MemoryHistoryEntry, NackReason, PassiveWaitTiming, PassiveWaitTrigger, RectPx, SafetyOutcome,
+    SafetyTier, ServerEvent, SessionCapabilities, StageTimings, TRACK_REST_MS, TrackedTarget,
 };
 pub use frame::{
     AudioOpusPayload, ContextFrame, CursorCropPayload, ENVELOPE_HEADER_LEN, Envelope,
