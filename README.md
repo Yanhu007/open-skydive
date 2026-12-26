@@ -202,9 +202,9 @@ runner. It cannot click, type, approve or finish a task. In the
 Sol returned no usable command before the deadline. These trials and the
 [earlier tracking experiment](./docs/research/miniskydive-realtime-comparison.md#visual-control-experiment)
 do not establish a repeatable speedup on correct answers. Both features remain off by default.
-The [visual reliability plan](./docs/design/implementation-roadmap.md#visual-reliability-plan)
-tracks the remaining acceptance gates and the first changes for
-[late tracking decisions](./docs/research/miniskydive-realtime-comparison.md#decision-age-audit).
+The [general desktop goals](./docs/design/implementation-roadmap.md#general-desktop-optimization-goals)
+put correct first-pass delivery and user control ahead of speed. Measure
+first correct action and verified completion on held-out tasks, not Arena scores.
 The [latest matched comparison](./docs/research/miniskydive-realtime-comparison.md#live-handoff-comparison)
 found more correct A1 picks than `main`, but only two jointly correct
 rounds, fewer A2 passes than the previous visual build and no E4 placement.

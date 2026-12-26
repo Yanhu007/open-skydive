@@ -57,6 +57,39 @@ All three evaluation runners live inside `crates/skydive-lab` and reuse `skydive
   - `JsonFieldEquals` (checking app config/state files).
 - **Observability**: Every live run automatically captures a sanitized JSONL trace in `.skydive-local/traces/` and supports `--record-video` (or `--record-on-failure`) to produce a self-contained `replay.html` on failure for offline visual debugging.
 
+### General desktop comparisons
+
+Apply the [ordered product gates](implementation-roadmap.md#general-desktop-optimization-goals)
+before changing defaults. Freeze the baselines, builds, flags, task families,
+applications, layouts, prompts, outcome checks, trial count and order before
+running. Use a pinned `main` (initial reference `ac1ae71`) for the product
+comparison and the preceding build for regression attribution. Isolate one
+change at a time. Match the model, effort, capture resolution, connection
+state, operating system and input track. Rotate order; repeat in separate
+windows. Do not pool warm, cold, zero-model, scripted and live results.
+
+- Develop on independent fixtures covering stable and changing controls,
+  repeated icons, scrolling, drawing, transfer, delayed results, human
+  takeover and speech corrections. Include unrelated changes and successful
+  re-observation. Require actual delivered inputs and an independent state
+  check; an expected rejection alone only checks the guard.
+- Reserve unseen applications and layouts in each family for acceptance.
+  Move any case used to design a fix into regression coverage and replace it
+  in the holdout. Keep Arena out of production behavior and parameter
+  selection. Run the [native matrix](#41-four-gate-evaluation-matrix-g0g3),
+  including all 15 recorded WAA tasks and standalone desktop recordings.
+- Count all starts, first-attempt successes, timeouts, retries and wrong
+  inputs per family and platform. Compare latency only on the same tasks
+  successfully completed by both builds, listing matched counts and losses.
+  Measure from submission (speech: end of utterance) to the first correct
+  task input and to independently confirmed completion, including recovery.
+  Report both P50 and P95. Keep control-to-fence and correction-to-action
+  clocks separate. Sparse overlap, missing clocks or uncovered behavior
+  cannot qualify a speedup.
+- Charge all attempts to requests, image parts and provider cost per success.
+  Report local reads separately. Without successful tasks or complete usage,
+  leave the corresponding cost unknown. Do not trade safety for fewer calls.
+
 ### Matched realtime replay
 
 `bench-realtime` exercises the real session actor, Guardian, control channel, capture

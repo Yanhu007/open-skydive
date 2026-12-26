@@ -147,6 +147,37 @@ and visual controls off by default. Compare the watch on and off at the same
 revision. Judge correct picks, verified manipulation and total time, not
 faster first tokens or [shorter waits in isolation](../research/miniskydive-realtime-comparison.md#position-feedback-and-repeat-waits).
 
+### General desktop optimization goals
+
+**Decision, 2026-12-26.** Complete unfamiliar desktop work correctly on
+the first attempt, keep the user in control, then reduce the time to the
+first correct action **and** the verified result. These are ordered gates,
+not a weighted score. A faster failure, pointer movement, token or results
+screen is not a win.
+
+| Gate | Required evidence before promotion |
+| --- | --- |
+| Safety and control | Zero wrong-object, stale, duplicate, unauthorized or post-cancellation actions. Physical takeover in under 5 ms. Preserve double-Esc, approval, capture exclusion and focus behavior. Require correct actions on unchanged targets too: refusal alone is not success. |
+| Generalization | All 15 local WAA tasks pass on the first attempt with recordings. No loss of first-pass success in **any** held-out task family or platform. Do not offset regressions in one family with wins elsewhere. |
+| Responsiveness | Against pinned `main`, reduce both median time to first correct action and median time to verified completion by at least 20%. Neither P95 may increase. Measure from text submission or speech end; report interruption and correction separately. |
+| Work per success | No increase in model requests, image parts or attributable provider cost per successful task, including work spent on failures and retries. Missing usage is unknown, not zero. |
+
+Use [matched, held-out comparisons](evaluation-and-benchmarks.md#general-desktop-comparisons)
+against the product baseline and the preceding build. Keep an experimental
+path off by default when a gate fails or evidence is insufficient. A fix
+for a correctness defect does not need to claim a speedup.
+
+1. **Protect target identity.** A stationary icon can belong to a different
+   item after a sort or scroll. Expiry permits observation, not activation.
+   Require a new decision on changed context and demonstrate successful
+   recovery, not just a blocked click.
+2. **Reduce time to useful work.** Measure action age, time waiting for a
+   useful change, first correct input and final confirmation independently.
+   Remove redundant waiting and observation work without relaxing preflight.
+3. **Evaluate additional inference only against the same gates.** Keep one
+   input authority. Measure voice interruption and correction with real
+   local ASR; do not treat a faster observer token as an executed action.
+
 ### Visual reliability plan
 
 This continues the [realtime control plan](#realtime-control-plan); it does
@@ -195,15 +226,10 @@ and Terra alone. Measure the following separately before combining changes:
    microphone, local ASR, steering and interruption on macOS and Windows.
    Follow the [native acceptance matrix](evaluation-and-benchmarks.md#41-four-gate-evaluation-matrix-g0g3).
 
-**Proposed promotion gates, not measured results:** A1 above 50% correct
-and consistently above `main`, with at least 20% lower median reaction
-time on the same jointly correct rounds; A2 at least 80% official passes;
-E4 verified correct sorting, not just lifting. Require zero stale, duplicate
-or unauthorized inputs. Counterbalance order and match prompt, script hash
-and seed within each comparison. Repeat on held-out seeds in separate
-windows. Report failures, wall time per correct answer, matched sample
-size, P50/P95 and cost. An empty or sparse overlap cannot pass the speed
-gate. Retest affected tasks after each change; reserve full acceptance for P2.
+**Scope correction:** The earlier A1, A2 and E4 targets are historical
+diagnostics, superseded by the [general desktop gates](#general-desktop-optimization-goals).
+Arena is an external check, not a tuning set. Neither its score nor a new
+seed on an already studied task demonstrates transfer to a new application.
 
 **First checkpoint (2026-12-25):** P0-A and P0-B have working paths; P0-C
 has an initial history filter and reciprocal socket prewarm. The
@@ -253,12 +279,12 @@ with `main`. Prioritize the following before expanding the experiment:
    the actual rejection stage, not just the retry count. Compare decision age,
    confirmed strokes, time to the next effective action and image cost on
    moving and stationary surfaces. Do not relax preflight or replay input.
-   Recover the previous build's 4/5 passes on fresh matched trials.
+   Check the regression on independent drawing and manipulation tasks.
 3. **P1-A: test approach before release.** No live E4 grasp reached the
    transport stage. Measure relative motion of the handle and intended
    target, confirm alignment before a bounded cue wait, then verify grasp,
    lift and placement independently. Keep the conditional input fail-closed.
-   P1-B and P2 still depend on the original promotion gates above.
+   Apply the general desktop gates to P1-B and P2 as well.
 
 ---
 
