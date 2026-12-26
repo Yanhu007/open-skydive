@@ -848,8 +848,13 @@ impl ClientExecutor {
                         stale_track |= motion.as_ref().is_some_and(|w| w.lost_target);
                         stale_track |= follow.is_some_and(|t| {
                             t.moved_since_decision()
-                                || matches!(cmd, CommandBody::Click { point: None, .. })
-                                || (t.pointer_expired(current_unix_ms()) && !tracked_click)
+                                || matches!(
+                                    cmd,
+                                    CommandBody::Click { point: None, .. }
+                                        | CommandBody::ClickElement { .. }
+                                        | CommandBody::Move { .. }
+                                )
+                                || t.pointer_expired(current_unix_ms())
                         });
                         if (cmd.mutates_desktop()
                             || matches!(cmd, CommandBody::Move { .. } | CommandBody::Track { .. }))
@@ -1295,7 +1300,8 @@ impl ClientExecutor {
                         self.decision_frame.as_ref(),
                         motion.as_mut(),
                         batch_results.last_mut(),
-                    ) {
+                    ) && !track.pointer_expired(current_unix_ms())
+                    {
                         let observed_at = reference.capture_ntp_ms;
                         let update = track.observe(reference).and_then(|moved| {
                             if track_app != self.decision_app {
@@ -1577,10 +1583,16 @@ impl ClientExecutor {
                     self.check_visual_scope(track.measured.frame_generation)?;
                     let current = current.as_ref().ok_or(PlatformError::StaleTarget)?;
                     track.verify_click(
+                        self.decision_frame
+                            .as_ref()
+                            .ok_or(PlatformError::StaleTarget)?,
                         current,
                         snapped_out.or(*point).ok_or(PlatformError::StaleTarget)?,
                     )?;
-                    if current_unix_ms().abs_diff(current.capture_ntp_ms) > MAX_POINTER_AGE_MS {
+                    let now = current_unix_ms();
+                    if track.pointer_expired(now)
+                        || now.abs_diff(current.capture_ntp_ms) > MAX_POINTER_AGE_MS
+                    {
                         return Err(PlatformError::StaleTarget);
                     }
                 }

@@ -80,13 +80,19 @@ ready. The primary must still observe the requested state and choose an
 explicit coordinate. Every tracked click rechecks the echoed decision frame,
 the current application and a fresh match at dispatch, after click pacing.
 
-The eight-second limit on pointer movement is unchanged. If an already
-settled patch outlives that limit, the executor may only **observe** the
-same fixed location until eight seconds after the last motion. It cannot
-predict, move, coast through occlusion or reacquire from this state. A late
-click must have been requested on a settled decision frame, within eight
-normalized units of that position, with a new exact match at preflight.
-Otherwise it is rejected, never moved to another location. After loss,
+The eight-second limit runs from the original tracking image, **not**
+the last measurement. An expired track is observation-only. It cannot
+move the pointer, authorize a click or become an active track on the next
+decision. Request fresh evidence instead; never replay the old input.
+
+Within that limit, a tracked click must be explicit and within eight
+normalized units of both the decision position and the fresh measurement,
+including after magnetic snap. An identical icon can now belong to a
+different item. Check for material changes along the item's row for
+vertically repeated controls, its column for horizontally repeated controls,
+or both for an ambiguous layout. These are local thumbnail checks, not
+an application identity oracle. A change rejects the click; it never moves
+it to another item. After loss,
 keep sampling authorized motion previews without following the pointer.
 Discarding that sample window on a capture error or a Guardian check
 does not clear the loss. A policy approval cannot replace a new observation.

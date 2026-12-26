@@ -563,12 +563,16 @@ mod tests {
         }
 
         fn ready(batch_seq: u64, command: CommandBody) -> ServerEvent {
+            ready_at(batch_seq, 1, command)
+        }
+
+        fn ready_at(batch_seq: u64, at: u64, command: CommandBody) -> ServerEvent {
             ServerEvent::ComputerCommands {
                 batch_seq,
                 updates: vec![skydive_proto::CommandUpdate {
                     op: skydive_proto::CommandUpdateOp::Ready,
                     id: format!("cmd-{batch_seq}"),
-                    input_video_capture_ntp_ms: 1,
+                    input_video_capture_ntp_ms: at,
                     frame_generation: 1,
                     command: Some(command),
                 }],
@@ -1468,15 +1472,13 @@ mod tests {
                 injector.events.lock().unwrap().is_empty(),
                 "preparation cannot move the pointer"
             );
-            let mut track = ready(
+            let track = ready_at(
                 1,
+                start.capture_ntp_ms,
                 CommandBody::Track {
                     point: Point::new(250.0, 500.0),
                 },
             );
-            if let ServerEvent::ComputerCommands { updates, .. } = &mut track {
-                updates[0].input_video_capture_ntp_ms = start.capture_ntp_ms;
-            }
             server.send_event(track).await.unwrap();
             tokio::select! {
                 () = injector.moved.notified() => {},
@@ -1498,6 +1500,135 @@ mod tests {
                 server.try_take_screen_frame().unwrap().capture_ntp_ms
             );
             target
+        }
+
+        struct ReorderableList {
+            button: MovingPatch,
+            reordered: std::sync::atomic::AtomicBool,
+        }
+
+        impl ScreenCaptureProvider for ReorderableList {
+            fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+                let mut frame = self.button.capture_display(display_id)?;
+                let mut mark = |x: usize, y: usize, color: [u8; 4]| {
+                    for row in y - 6..=y + 6 {
+                        for col in x - 6..=x + 6 {
+                            let i = (row * frame.width as usize + col) * 4;
+                            frame.rgba[i..i + 4].copy_from_slice(&color);
+                        }
+                    }
+                };
+                // Sort the items without changing either button at the right.
+                let (selected, other) = if self.reordered.load(Ordering::Acquire) {
+                    (80, 48)
+                } else {
+                    (48, 80)
+                };
+                mark(14, selected, [230, 140, 30, 255]);
+                mark(14, other, [50, 110, 255, 255]);
+                mark(80, 80, [240, 50, 110, 255]);
+                Ok(frame)
+            }
+        }
+
+        #[tokio::test]
+        async fn identical_controls_require_a_new_decision_when_their_items_change() {
+            let (samples, mut reads) = tokio::sync::mpsc::unbounded_channel();
+            let list = Arc::new(ReorderableList {
+                button: MovingPatch {
+                    x: AtomicUsize::new(40),
+                    samples,
+                },
+                reordered: false.into(),
+            });
+            let injector = Arc::new(RecordingInjector::default());
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig {
+                    visual_control: true,
+                    max_settle_wait_ms: 60,
+                    ..Default::default()
+                },
+                mapper(),
+                injector.clone(),
+                None,
+                Some(list.clone()),
+            )
+            .with_isolated_desktop();
+            let (mut client, mut server) = in_memory_pair(8);
+            let producer = async {
+                let target = acquire_moving_patch(
+                    &list.button,
+                    &mut reads,
+                    &injector,
+                    &mut server,
+                    Duration::from_millis(5),
+                )
+                .await;
+                let click = |point| CommandBody::Click {
+                    button: MouseButton::Left,
+                    point: Some(point),
+                };
+                list.reordered.store(true, Ordering::Release);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                server
+                    .send_event(ready_at(2, target.capture_ntp_ms, click(target.point)))
+                    .await
+                    .unwrap();
+                server.send_event(boundary(2)).await.unwrap();
+                assert!(matches!(
+                    server.recv_event().await,
+                    Some(ClientEvent::ComputerInputNack {
+                        reason: skydive_proto::NackReason::StaleFrame,
+                        ..
+                    })
+                ));
+                assert_eq!(*injector.events.lock().unwrap(), ["move(960,540)"]);
+                server
+                    .send_event(ServerEvent::ComputerInspectStarted {
+                        id: "fresh".into(),
+                        scope: skydive_proto::InspectScope::FrontmostWindow,
+                    })
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    server.recv_event().await,
+                    Some(ClientEvent::ComputerInspectResult { .. })
+                ));
+                let new_frame = server.try_take_screen_frame().unwrap();
+                assert!(new_frame.capture_ntp_ms > target.capture_ntp_ms);
+                server
+                    .send_event(ready_at(
+                        3,
+                        new_frame.capture_ntp_ms,
+                        click(Point::new(500.0, 833.0)),
+                    ))
+                    .await
+                    .unwrap();
+                server
+                    .send_event(ready(
+                        3,
+                        CommandBody::Done {
+                            summary: "End".into(),
+                        },
+                    ))
+                    .await
+                    .unwrap();
+            };
+            let (outcome, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+                tokio::join!(
+                    executor.run_goal(&mut client, "Open the selected item", ExecutionMode::Act, 6),
+                    producer
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(outcome.status, ExecutorStatus::Completed);
+            let expected =
+                mapper().to_global_logical(0, Point::new(500.0, 833.0), CoordMode::Normalized1000);
+            assert_eq!(
+                *injector.events.lock().unwrap(),
+                ["move(960,540)".to_owned(), format!("click({expected:?})")]
+            );
         }
 
         #[tokio::test]

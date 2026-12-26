@@ -153,7 +153,9 @@ pub async fn speech_onset_preview(
     )
 }
 
-/// Compare a small neighborhood rather than rejecting a click for an unrelated ticker.
+const PATCH_RADIUS: u32 = 3;
+
+/// Compare a small neighborhood rather than rejecting a gesture for an unrelated ticker.
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_sign_loss,
@@ -171,14 +173,24 @@ pub(crate) fn target_changed(
     }
     let x = (point.x.clamp(0.0, 1000.0) * (before.width - 1) as f32 / 1000.0).round() as u32;
     let y = (point.y.clamp(0.0, 1000.0) * (before.height - 1) as f32 / 1000.0).round() as u32;
+    patch_changed(before, after, x, y, true)
+}
+
+fn patch_changed(
+    before: &CapturedRgbaFrame,
+    after: &CapturedRgbaFrame,
+    x: u32,
+    y: u32,
+    check_center: bool,
+) -> bool {
     let mut changed = 0;
     let mut count = 0;
-    for row in y.saturating_sub(3)..=(y + 3).min(before.height - 1) {
-        for col in x.saturating_sub(3)..=(x + 3).min(before.width - 1) {
+    for row in y.saturating_sub(PATCH_RADIUS)..=(y + PATCH_RADIUS).min(before.height - 1) {
+        for col in x.saturating_sub(PATCH_RADIUS)..=(x + PATCH_RADIUS).min(before.width - 1) {
             let offset = (row as usize * before.width as usize + col as usize) * 4;
             if (offset..offset + 3).any(|i| before.rgba[i].abs_diff(after.rgba[i]) > 32) {
                 // A small target can occupy only the center pixel after downscaling.
-                if col == x && row == y {
+                if check_center && col == x && row == y {
                     return true;
                 }
                 changed += 1;
@@ -187,6 +199,23 @@ pub(crate) fn target_changed(
         }
     }
     changed * 4 >= count
+}
+
+/// Look for material changes along the control's row and column. Unlike
+/// the click point itself, a single changed pixel is not sufficient here.
+pub(crate) fn changed_bands(
+    before: &CapturedRgbaFrame,
+    after: &CapturedRgbaFrame,
+    (x, y): (u32, u32),
+) -> (bool, bool) {
+    let stride = PATCH_RADIUS as usize;
+    let row = (0..before.width)
+        .step_by(stride)
+        .any(|col| patch_changed(before, after, col, y, false));
+    let column = (0..before.height)
+        .step_by(stride)
+        .any(|row| patch_changed(before, after, x, row, false));
+    (row, column)
 }
 
 pub(crate) struct Evidence {

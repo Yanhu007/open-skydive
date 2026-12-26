@@ -9,7 +9,7 @@ use skydive_proto::{
 };
 use tokio::time::Instant;
 
-use crate::observation::{CaptureScope, thumbnail};
+use crate::observation::{CaptureScope, changed_bands, thumbnail};
 use crate::settlement::{FrameDiffReport, TILE_GRID_DIM};
 use crate::{CapturedRgbaFrame, PlatformError, current_unix_ms};
 
@@ -18,6 +18,8 @@ pub(crate) const MAX_GAP_MS: u64 = 250;
 pub(crate) const MAX_POINTER_AGE_MS: u64 = 120;
 const RADIUS: u32 = 12;
 const DRAG_RADIUS: u32 = 7;
+const TRACK_TOLERANCE: f32 = 8.0;
+const MATCH_MARGIN: u32 = 4;
 
 #[derive(Default)]
 pub(crate) struct VisualFeedback {
@@ -93,7 +95,6 @@ pub(crate) struct TargetTrack {
     started: u64,
     last_motion: u64,
     still_since: Option<u64>,
-    settled_at_decision: bool,
     tentative: Option<(u64, i64, i64)>,
     anchor: Point,
     moved: bool,
@@ -325,7 +326,6 @@ impl TargetTrack {
             started: frame.capture_ntp_ms,
             last_motion: frame.capture_ntp_ms,
             still_since: None,
-            settled_at_decision: false,
             tentative: None,
             anchor: point,
             moved: false,
@@ -343,7 +343,6 @@ impl TargetTrack {
     pub fn begin_turn(&mut self) {
         self.anchor = self.measured.point;
         self.moved = false;
-        self.settled_at_decision = self.measured.stationary_ms.is_some();
     }
 
     pub fn moved_since_decision(&self) -> bool {
@@ -392,20 +391,45 @@ impl TargetTrack {
 
     pub fn verify_click(
         &mut self,
+        decision: &CapturedRgbaFrame,
         frame: &CapturedRgbaFrame,
         point: Point,
     ) -> Result<(), PlatformError> {
-        self.observe(frame)?;
-        let expired = self.pointer_expired(frame.capture_ntp_ms);
+        // Unlike observation, dispatch cannot coast through a gap or outlive the track.
+        self.advance(frame)?;
+        let on_target = |p: Point| (point.x - p.x).hypot(point.y - p.y) <= TRACK_TOLERANCE;
         if self.moved_since_decision()
-            || self.measured.capture_ntp_ms != frame.capture_ntp_ms
-            || (expired
-                && (!self.settled_at_decision
-                    || (point.x - self.anchor.x).hypot(point.y - self.anchor.y) > 8.0))
+            || !on_target(self.anchor)
+            || !on_target(self.measured.point)
+            || (decision.width, decision.height) != self.dimensions
+            || decision.display_id != frame.display_id
+            || self.context_changed(decision, frame)
         {
             return Err(PlatformError::StaleTarget);
         }
         Ok(())
+    }
+
+    fn context_changed(&self, decision: &CapturedRgbaFrame, current: &CapturedRgbaFrame) -> bool {
+        if decision.rgba == current.rgba {
+            return false;
+        }
+        let (x, y) = pixel(decision, self.anchor);
+        let (row, column) = changed_bands(decision, current, (x, y));
+        if row == column {
+            return row;
+        }
+        // Identical controls stacked vertically belong to different rows,
+        // and vice versa. If the layout is ambiguous check both bands.
+        let r = self.radius;
+        let reference_error = self.patch_error(decision, x, y);
+        let repeated = |u: u32, v: u32| {
+            x.abs_diff(u).max(y.abs_diff(v)) > 2 * r
+                && self.patch_error(decision, u, v) <= reference_error + MATCH_MARGIN
+        };
+        let stacked = (r..decision.height - r).any(|v| repeated(x, v));
+        let side_by_side = (r..decision.width - r).any(|u| repeated(u, y));
+        stacked == side_by_side || (stacked && row) || (side_by_side && column)
     }
 
     fn confirm_departure(&mut self, at: u64, dx: i64, dy: i64) -> bool {
@@ -465,7 +489,7 @@ impl TargetTrack {
         let residual = error - penalty(x, y);
         if residual > 76
             || residual * 5 >= self.contrast * 4
-            || rival.is_some_and(|(score, _, _)| score <= error + 4)
+            || rival.is_some_and(|(score, _, _)| score <= error + MATCH_MARGIN)
         {
             return Err(PlatformError::StaleTarget);
         }
@@ -547,7 +571,7 @@ impl TargetTrack {
             x as f32 * 1000.0 / (frame.width - 1) as f32,
             y as f32 * 1000.0 / (frame.height - 1) as f32,
         );
-        self.moved |= (point.x - self.anchor.x).hypot(point.y - self.anchor.y) > 8.0;
+        self.moved |= (point.x - self.anchor.x).hypot(point.y - self.anchor.y) > TRACK_TOLERANCE;
         if (x, y) == (lx, ly) {
             self.still_since.get_or_insert(frame.capture_ntp_ms);
         } else {
@@ -996,6 +1020,48 @@ mod tests {
     }
 
     #[test]
+    fn tracked_click_checks_the_item_not_just_the_glyph() {
+        let point = Point::new(500.0, 500.0);
+        let decision = scene(100, &[(80, 48), (80, 80), (16, 48), (32, 48)]);
+        let track = TargetTrack::new(&decision, point, 1).unwrap();
+        for (label, markers, allowed) in [
+            ("unchanged", vec![(16, 48), (32, 48)], true),
+            (
+                "unrelated activity",
+                vec![(16, 48), (32, 48), (130, 10)],
+                true,
+            ),
+            ("row replaced", vec![(16, 48)], false),
+            ("scrolled", vec![(16, 80), (32, 80)], false),
+            (
+                "other item updated",
+                vec![(16, 48), (32, 48), (80, 16)],
+                true,
+            ),
+        ] {
+            let mut centers = vec![(80, 48), (80, 80)];
+            centers.extend(markers);
+            let after = scene(170, &centers);
+            assert!(!crate::observation::target_changed(
+                &decision, &after, point
+            ));
+            assert_eq!(
+                track.clone().verify_click(&decision, &after, point).is_ok(),
+                allowed,
+                "{label}"
+            );
+        }
+        let cards = scene(100, &[(80, 48), (120, 48), (80, 16)]);
+        let scrolled = scene(170, &[(80, 48), (120, 48), (120, 16)]);
+        assert!(
+            TargetTrack::new(&cards, point, 1)
+                .unwrap()
+                .verify_click(&cards, &scrolled, point)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn a_settled_endpoint_can_be_rechecked_but_never_extends_pointer_motion() {
         let now = 10_000;
         let start = now - MAX_TRACK_AGE_MS - 400;
@@ -1014,22 +1080,40 @@ mod tests {
             assert!(!track.observe(&scene(start + dt, &[(70, 48)])).unwrap());
             if dt == 800 {
                 assert_eq!(track.measured.stationary_ms, Some(200));
+                track.begin_turn();
+                let decision = scene(start + dt, &[(70, 48)]);
+                let next = scene(start + dt + 50, &[(70, 48)]);
+                assert!(
+                    track
+                        .clone()
+                        .verify_click(&decision, &next, track.anchor)
+                        .is_ok()
+                );
+                assert!(
+                    track
+                        .clone()
+                        .verify_click(&decision, &next, Point::new(490.0, 500.0))
+                        .is_err()
+                );
             }
         }
         let point = track.measured.point;
+        let decision = scene(now - 100, &[(70, 48)]);
         let still = scene(now, &[(70, 48)]);
         assert!(
-            track.clone().verify_click(&still, point).is_err(),
-            "the decision preceded rest"
+            track
+                .clone()
+                .verify_click(&decision, &still, point)
+                .is_err()
         );
         track.begin_turn();
         assert!(
             track
                 .clone()
-                .verify_click(&still, Point::new(490.0, 500.0))
-                .is_err()
+                .verify_click(&decision, &still, point)
+                .is_err(),
+            "a fresh measurement cannot renew the original input lease"
         );
-        assert!(track.clone().verify_click(&still, point).is_ok());
         for changed in [
             scene(now, &[(72, 48)]),
             scene(now, &[]),

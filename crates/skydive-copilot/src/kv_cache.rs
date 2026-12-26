@@ -405,7 +405,7 @@ fn append_visual_feedback(prompt: &mut String, tail: &TemporalVisionBundle) {
         if let Some(ms) = target.stationary_ms {
             let _ = write!(
                 prompt,
-                " The same patch has been stationary for {ms} ms after motion. Check the current UI for readiness now. If it visibly permits the requested action, use an explicit current coordinate instead of waiting again. Rest alone is not readiness."
+                " The patch has been stationary for {ms} ms after motion. Verify the surrounding item and current UI before acting. A matching control alone does not identify the item. If uncertain, inspect again."
             );
         }
     } else if tail.visual_warning == Some(VisualWarning::TrackLost) {
