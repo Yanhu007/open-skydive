@@ -217,10 +217,20 @@ prewarming requested outside the timer, and `zero_model` is an observed router h
 Offline cold/warm labels denote order, not network connections.
 
 - `clocks_us` uses microseconds from trial start for timestamps. Speech end is the
-  start of silence, not transcript arrival. The first correct action is the first
+  start of silence, not transcript arrival. `playback_start` marks the start of
+  the audio timeline after the control channel connects. Initial capture is
+  included in `elapsed`, not replayed as a burst of overdue audio or charged
+  to speech-end latency. The first correct action is the first
   successful fixture hit, not a label, move, token or `done`. The cue timestamp is
   the first captured frame showing the cue. Frame age uses the echoed millisecond
   capture timestamp and therefore has millisecond resolution.
+- `time_to_first_correct_action` and `time_to_verified_completion` are durations
+  on passing tasks only, relative to text submission or the end of speech.
+  Completion includes the later of the return and the confirmed result. The
+  stop scenario is measured separately. `by_scenario` splits each profile
+  and path by task, with separate failures, cost and clock counts. Pair raw
+  samples by scenario, seed and path before comparing; aggregate `summaries`
+  alone are not matched cohorts.
 - `control_to_fence_us` runs from local control submission to observing the cancellation
   watermark. It excludes VAD detection and remote transport. `local_ack` is successful
   executor return from a mutation, not batch settlement or a WebSocket round trip.
