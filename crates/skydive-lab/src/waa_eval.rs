@@ -5,16 +5,40 @@
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use skydive_platform::{
     AccessibilityProvider, ClientExecutor, CoordinateMapper, ExecutorConfig, InputInjector,
-    ScreenCaptureProvider, SessionRecorder, SessionTraceLogger,
+    ScreenCaptureProvider, SessionRecorder, SessionTraceLogger, YieldAction,
 };
 use skydive_proto::{ClientEvent, ExecutionMode};
 use skydive_server::{SessionActor, SessionConfig, TurnRunner};
-use skydive_transport::in_memory_pair;
+use skydive_transport::{TaskControls, in_memory_pair};
+
+/// A headless suite cannot resume safely after the operator takes the desktop.
+/// Keep the stop latched between tasks, including while a recorder is flushing.
+#[derive(Debug, Default, Clone)]
+pub struct WaaControls {
+    interrupted: Arc<AtomicBool>,
+    active: TaskControls,
+}
+
+impl WaaControls {
+    pub fn on_input(&self, action: YieldAction) {
+        if action != YieldAction::IgnoreSynthetic
+            && !self.interrupted.swap(true, Ordering::AcqRel)
+            && let Err(err) = self.active.interrupt(true)
+        {
+            eprintln!("error: failed to interrupt WAA task: {err}");
+        }
+    }
+
+    pub fn interrupted(&self) -> bool {
+        self.interrupted.load(Ordering::Acquire)
+    }
+}
 
 /// Deterministic environment setup step executed before a task begins.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -347,21 +371,96 @@ pub async fn run_waa_task_with_options(
     record_video: bool,
     keep_video_only_on_failure: bool,
 ) -> WaaTaskOutcome {
-    let started = Instant::now();
-    if let Err(err) = apply_setup_actions(&spec.setup) {
-        return WaaTaskOutcome {
-            id: spec.id.clone(),
-            domain: spec.domain.clone(),
-            passed: false,
-            evaluator_detail: format!("setup failed: {err}"),
-            executor_status: "SetupFailed".to_owned(),
-            steps_executed: 0,
-            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            trace_log_path: None,
-            trace_audit: None,
-            replay_html: None,
-        };
+    run_controlled_waa_task(
+        spec,
+        runner,
+        mapper,
+        injector,
+        accessibility,
+        capture,
+        record_video,
+        keep_video_only_on_failure,
+        &WaaControls::default(),
+    )
+    .await
+}
+
+fn start_recording(
+    id: &str,
+    capture: Option<&Arc<dyn ScreenCaptureProvider>>,
+) -> Result<SessionRecorder, String> {
+    let source = capture.ok_or("recording requires a capture provider")?;
+    SessionRecorder::start_default(id, Arc::clone(source), 0, 5)
+        .map_err(|err| format!("cannot start recording: {err}"))
+}
+
+fn finish_recording(recorder: SessionRecorder, discard: bool) -> Option<String> {
+    let dir = recorder.dir().to_path_buf();
+    let replay = recorder.finish();
+    if discard {
+        match fs::remove_dir_all(dir) {
+            Ok(()) => return None,
+            Err(err) => eprintln!("warning: could not discard passing WAA recording: {err}"),
+        }
     }
+    Some(replay.display().to_string())
+}
+
+/// Runs one task with the suite's physical takeover latch and cancellation channel.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_controlled_waa_task(
+    spec: &WaaTaskSpec,
+    runner: Arc<dyn TurnRunner>,
+    mapper: CoordinateMapper,
+    injector: Arc<dyn InputInjector>,
+    accessibility: Option<Arc<dyn AccessibilityProvider>>,
+    capture: Option<Arc<dyn ScreenCaptureProvider>>,
+    record_video: bool,
+    keep_video_only_on_failure: bool,
+    controls: &WaaControls,
+) -> WaaTaskOutcome {
+    let started = Instant::now();
+    let not_started = |status: &str, detail: String| WaaTaskOutcome {
+        id: spec.id.clone(),
+        domain: spec.domain.clone(),
+        passed: false,
+        evaluator_detail: detail,
+        executor_status: status.into(),
+        steps_executed: 0,
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        trace_log_path: None,
+        trace_audit: None,
+        replay_html: None,
+    };
+    let lease = match controls.active.claim(spec.id.clone(), ExecutionMode::Act) {
+        Ok(lease) => lease,
+        Err(err) => return not_started("SetupFailed", err.into()),
+    };
+    if controls.interrupted() {
+        return not_started("PausedByUser", "Physical input stopped the suite".into());
+    }
+    if let Err(err) = apply_setup_actions(&spec.setup) {
+        return not_started("SetupFailed", format!("setup failed: {err}"));
+    }
+
+    let logger = match SessionTraceLogger::create_default(&spec.id) {
+        Ok(logger) => Some(Arc::new(logger)),
+        Err(err) if record_video => {
+            return not_started("SetupFailed", format!("cannot start the task trace: {err}"));
+        }
+        Err(err) => {
+            eprintln!("warning: cannot start the task trace: {err}");
+            None
+        }
+    };
+    let recorder = if record_video {
+        match start_recording(&spec.id, capture.as_ref()) {
+            Ok(recorder) => Some(recorder),
+            Err(err) => return not_started("SetupFailed", err),
+        }
+    } else {
+        None
+    };
 
     let (mut client, server) = in_memory_pair(32);
     let actor_handle = tokio::spawn(
@@ -369,49 +468,37 @@ pub async fn run_waa_task_with_options(
     );
     let _ = client.recv_event().await; // SessionCreated
 
-    let recorder = if record_video {
-        capture
-            .as_ref()
-            .and_then(|cap| SessionRecorder::start_default(&spec.id, Arc::clone(cap), 0, 5).ok())
-    } else {
-        None
-    };
-
     let mut executor = ClientExecutor::new(
         ExecutorConfig::default(),
         mapper,
         injector,
         accessibility,
         capture,
-    );
-    if let Ok(logger) = SessionTraceLogger::create_default(&spec.id) {
-        executor = executor.with_trace_logger(Arc::new(logger));
+    )
+    .with_human_interrupt_flag(controls.interrupted.clone());
+    if let Some(logger) = logger {
+        executor = executor.with_trace_logger(logger);
     }
 
     let exec_outcome = executor
-        .run_goal(&mut client, &spec.goal, ExecutionMode::Act, spec.max_steps)
+        .run_goal_with_start(
+            &mut client,
+            &spec.goal,
+            ExecutionMode::Act,
+            spec.max_steps,
+            |tx| lease.connect(tx),
+        )
         .await;
 
+    drop(lease);
     let _ = client.send_event(ClientEvent::SessionStop).await;
     let _ = actor_handle.await;
 
-    let (passed, evaluator_detail) = evaluate_task_result(&spec.evaluator, &exec_outcome.summary);
-    let replay_html = recorder.and_then(|r| {
-        let dir = r.dir().to_path_buf();
-        let replay = r.finish();
-        if passed && keep_video_only_on_failure {
-            let _ = fs::remove_dir_all(&dir);
-            None
-        } else {
-            Some(replay.display().to_string())
-        }
-    });
-
-    let trace_audit = exec_outcome
-        .trace_log_path
-        .as_deref()
-        .map(|p| audit_trace_jsonl(Path::new(p)));
-
+    let (passed, evaluator_detail) = if controls.interrupted() {
+        (false, "Physical input stopped the suite".to_owned())
+    } else {
+        evaluate_task_result(&spec.evaluator, &exec_outcome.summary)
+    };
     WaaTaskOutcome {
         id: spec.id.clone(),
         domain: spec.domain.clone(),
@@ -420,9 +507,13 @@ pub async fn run_waa_task_with_options(
         executor_status: format!("{:?}", exec_outcome.status),
         steps_executed: exec_outcome.steps_executed,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        trace_audit: exec_outcome
+            .trace_log_path
+            .as_deref()
+            .map(|p| audit_trace_jsonl(Path::new(p))),
         trace_log_path: exec_outcome.trace_log_path,
-        trace_audit,
-        replay_html,
+        replay_html: recorder
+            .and_then(|r| finish_recording(r, passed && keep_video_only_on_failure)),
     }
 }
 
@@ -803,6 +894,65 @@ mod tests {
         fn release_all(&self) -> Result<(), PlatformError> {
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn operator_takeover_cancels_blocked_inference_and_prevents_next_setup() {
+        use skydive_copilot::{ConversationPrefix, StreamedTurnItem, TemporalVisionBundle};
+        use skydive_server::TurnFuture;
+        use tokio::sync::{Notify, mpsc};
+        use tokio::time::{Duration, timeout};
+
+        #[derive(Debug, Default)]
+        struct WaitingRunner(Notify);
+        impl TurnRunner for WaitingRunner {
+            fn stream_turn<'a>(
+                &'a self,
+                _: &'a ConversationPrefix,
+                _: &'a TemporalVisionBundle,
+                tx: mpsc::Sender<StreamedTurnItem>,
+            ) -> TurnFuture<'a> {
+                Box::pin(async move {
+                    self.0.notify_one();
+                    tx.closed().await;
+                    Ok(())
+                })
+            }
+        }
+
+        let controls = WaaControls::default();
+        let runner = Arc::new(WaitingRunner::default());
+        let root = std::env::temp_dir().join(format!("skydive-yield-{}", std::process::id()));
+        let tasks = builtin_waa_starter_tasks(&root);
+        let run = |i: usize| {
+            run_controlled_waa_task(
+                &tasks[i],
+                runner.clone(),
+                CoordinateMapper::new(vec![]),
+                Arc::new(NoopInjector),
+                None,
+                None,
+                false,
+                false,
+                &controls,
+            )
+        };
+        let takeover = async {
+            runner.0.notified().await;
+            controls.on_input(YieldAction::IgnoreSynthetic);
+            assert!(!controls.interrupted());
+            controls.on_input(YieldAction::PauseForHuman);
+        };
+        let (first, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(run(0), takeover)
+        })
+        .await
+        .expect("a physical stop must not wait for inference");
+        assert_eq!(first.executor_status, "PausedByUser");
+        assert!(!first.passed);
+        let next = run(3).await;
+        assert_eq!(next.executor_status, "PausedByUser");
+        assert!(!root.exists());
     }
 
     #[tokio::test]

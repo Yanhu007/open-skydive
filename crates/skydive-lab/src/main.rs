@@ -18,14 +18,18 @@ use skydive_lab::grounding::{
 };
 use skydive_lab::safety_eval::{builtin_safety_corpus, evaluate_safety_corpus, load_safety_corpus};
 use skydive_lab::waa_eval::{
-    RecordedWaaRun, aggregate_waa_report, builtin_macos_gui_tasks, builtin_waa_starter_tasks,
-    load_waa_tasks, run_waa_task_with_options,
+    RecordedWaaRun, WaaControls, aggregate_waa_report, builtin_macos_gui_tasks,
+    builtin_waa_starter_tasks, load_waa_tasks, run_controlled_waa_task, run_waa_task_with_options,
 };
 use skydive_lab::{
     run_cjk_emoji_encoding_benchmark, run_human_yield_benchmark, run_local_sidecar_ttfa_benchmark,
     run_multi_dpi_grid_hit_benchmark, run_settlement_throughput_benchmark,
     run_zero_focus_steal_benchmark, run_zero_self_occlusion_benchmark,
 };
+#[cfg(target_os = "macos")]
+use skydive_platform::macos_hook::MacOsPhysicalInputMonitor as PhysicalInputMonitor;
+#[cfg(target_os = "windows")]
+use skydive_platform::windows_hook::Win32PhysicalInputMonitor as PhysicalInputMonitor;
 use skydive_platform::{
     CoordinateMapper, DisplayInfo, InputInjector, PlatformError, SyntheticEventTag,
 };
@@ -211,21 +215,42 @@ async fn run_eval_waa(args: &[String]) {
 
     let count = limit.map_or(specs.len(), |l| l.min(specs.len()));
     let mut outcomes = Vec::with_capacity(count);
-
-    for spec in &specs[..count] {
-        if live {
-            let Ok(token) = std::env::var("SKYDIVE_COPILOT_TOKEN") else {
+    let controls = WaaControls::default();
+    let provider = live.then(|| {
+        let token = std::env::var("SKYDIVE_COPILOT_TOKEN")
+            .ok()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| {
                 eprintln!("error: SKYDIVE_COPILOT_TOKEN must be set for --live");
                 std::process::exit(1);
-            };
-            let provider = Arc::new(StaticTokenProvider::from_lease(HostAuthLease {
-                bearer_token: token,
-                profile_generation: 1,
-                expires_at_unix_ms: u64::MAX,
-                endpoint: std::env::var("SKYDIVE_COPILOT_ENDPOINT").ok(),
-            }));
-            let client =
-                CopilotResponsesClient::new(provider).expect("failed to build Copilot client");
+            });
+        Arc::new(StaticTokenProvider::from_lease(HostAuthLease {
+            bearer_token: token,
+            profile_generation: 1,
+            expires_at_unix_ms: u64::MAX,
+            endpoint: std::env::var("SKYDIVE_COPILOT_ENDPOINT").ok(),
+        }))
+    });
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let tag = SyntheticEventTag::for_current_process();
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let _monitor = live.then(|| {
+        let guard = controls.clone();
+        PhysicalInputMonitor::start(tag, move |action| guard.on_input(action)).unwrap_or_else(
+            |err| {
+                eprintln!("error: cannot run live WAA without physical input monitoring: {err}");
+                std::process::exit(2);
+            },
+        )
+    });
+
+    for spec in &specs[..count] {
+        if controls.interrupted() {
+            break;
+        }
+        if let Some(provider) = &provider {
+            let client = CopilotResponsesClient::new(provider.clone())
+                .expect("failed to build Copilot client");
             let runner: Arc<dyn TurnRunner> = Arc::new(CopilotTurnRunner::new(client));
 
             #[cfg(target_os = "windows")]
@@ -237,7 +262,6 @@ async fn run_eval_waa(args: &[String]) {
                     .displays()
                     .unwrap_or_default();
                 let mapper = CoordinateMapper::new(displays);
-                let tag = SyntheticEventTag::for_current_process();
                 let injector: Arc<dyn InputInjector> =
                     Arc::new(skydive_platform::windows::Win32InputInjector::new(tag));
                 let a11y: Arc<dyn skydive_platform::AccessibilityProvider> = Arc::new(
@@ -245,7 +269,7 @@ async fn run_eval_waa(args: &[String]) {
                 );
                 let cap: Arc<dyn skydive_platform::ScreenCaptureProvider> =
                     Arc::new(skydive_platform::windows_capture::Win32DesktopCapture::new());
-                run_waa_task_with_options(
+                run_controlled_waa_task(
                     spec,
                     runner,
                     mapper,
@@ -254,6 +278,7 @@ async fn run_eval_waa(args: &[String]) {
                     Some(cap),
                     record_video,
                     record_on_failure,
+                    &controls,
                 )
                 .await
             };
@@ -265,7 +290,6 @@ async fn run_eval_waa(args: &[String]) {
                     .displays()
                     .unwrap_or_default();
                 let mapper = CoordinateMapper::new(displays);
-                let tag = SyntheticEventTag::for_current_process();
                 let injector: Arc<dyn InputInjector> =
                     Arc::new(skydive_platform::macos::MacOsInputInjector::new(tag));
                 let a11y: Arc<dyn skydive_platform::AccessibilityProvider> = Arc::new(
@@ -273,7 +297,7 @@ async fn run_eval_waa(args: &[String]) {
                 );
                 let cap: Arc<dyn skydive_platform::ScreenCaptureProvider> =
                     Arc::new(skydive_platform::macos_capture::MacOsDesktopCapture::new());
-                run_waa_task_with_options(
+                run_controlled_waa_task(
                     spec,
                     runner,
                     mapper,
@@ -282,11 +306,12 @@ async fn run_eval_waa(args: &[String]) {
                     Some(cap),
                     record_video,
                     record_on_failure,
+                    &controls,
                 )
                 .await
             };
             #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-            let outcome = run_waa_task_with_options(
+            let outcome = run_controlled_waa_task(
                 spec,
                 runner,
                 CoordinateMapper::new(Vec::new()),
@@ -295,6 +320,7 @@ async fn run_eval_waa(args: &[String]) {
                 None,
                 false,
                 false,
+                &controls,
             )
             .await;
 
@@ -342,10 +368,15 @@ async fn run_eval_waa(args: &[String]) {
             build_id: std::env::var("SKYDIVE_LAB_BUILD_ID").ok(),
         });
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report).unwrap_or_default()
-    );
+    let json = serde_json::to_string_pretty(&report).unwrap_or_else(|err| {
+        eprintln!("error: cannot serialize WAA report: {err}");
+        std::process::exit(2);
+    });
+    println!("{json}");
+    if controls.interrupted() {
+        eprintln!("error: physical input stopped WAA; no further tasks will run");
+        std::process::exit(3);
+    }
 }
 
 struct DryRunInjector;

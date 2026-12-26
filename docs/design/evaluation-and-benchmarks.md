@@ -200,6 +200,12 @@ executor status, and re-audits the actual JSONL files. It checks the replay
 player, ordered manifest and decodable first, middle and final frames for
 each task and a successful standalone desktop session.
 
+Live macOS and Windows WAA runs require the physical input monitor. A
+physical takeover stops the current task and the rest of the suite, including
+subsequent setup actions. The partial report is retained and the CLI exits
+3. Do not splice a resumed subset into a first-pass suite. Recording or
+trace startup failures are setup failures, not unrecorded live attempts.
+
 After the [visual and UX checks](#42-mandatory-verification-gate-three-evidence-check--ux-criteria),
 write `review.json` in each platform directory. Include `platform`, `build_id`,
 `desktop_trace` and `desktop_replay` (relative paths), measured `max_takeover_us`
