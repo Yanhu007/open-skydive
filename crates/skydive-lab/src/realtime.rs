@@ -217,6 +217,9 @@ async fn play_track(
 
 #[derive(Debug, Serialize)]
 pub struct Sample {
+    platform: &'static str,
+    input: &'static str,
+    input_id: String,
     scenario: Case,
     seed: u32,
     profile: Profile,
@@ -362,13 +365,14 @@ async fn replay(
         }
         Err(err) => (false, err.to_string(), execution_errors),
     };
-    finish_sample(&world, profile, path, clocks, calls, elapsed, status)
+    let cohort = (profile, path);
+    finish_sample(&world, cohort, track, clocks, calls, elapsed, status)
 }
 
 fn finish_sample(
     world: &World,
-    profile: Profile,
-    path: &'static str,
+    (profile, path): (Profile, &'static str),
+    track: &Track,
     clocks: Clocks,
     calls: SessionMetrics,
     elapsed: u64,
@@ -449,6 +453,13 @@ fn finish_sample(
     let zero_model =
         profile == Profile::InstantRouter && calls.requests == 0 && case == Case::Route;
     Sample {
+        platform: std::env::consts::OS,
+        input_id: track.input_id(case, seed),
+        input: match case {
+            Case::Stop => "control",
+            Case::OnsetCorrection | Case::Spreadsheet => "speech",
+            Case::Handoff | Case::DelayedToggle | Case::Route => "text",
+        },
         scenario: case,
         seed,
         profile,
@@ -466,13 +477,13 @@ fn finish_sample(
 }
 
 #[derive(Debug, Serialize)]
-struct Distribution {
-    count: usize,
-    p50: u64,
-    p95: u64,
+pub(crate) struct Distribution {
+    pub(crate) count: usize,
+    pub(crate) p50: u64,
+    pub(crate) p95: u64,
 }
 
-fn percentiles(mut values: Vec<u64>) -> Distribution {
+pub(crate) fn percentiles(mut values: Vec<u64>) -> Distribution {
     values.sort_unstable();
     let count = values.len();
     let percentile = |p: usize| values[(p * count).div_ceil(100) - 1];
@@ -604,6 +615,8 @@ fn summarize(
 
 #[derive(Debug, Serialize)]
 pub struct ReplayReport {
+    pub source: &'static str,
+    pub build_id: Option<String>,
     pub model: String,
     pub rounds: u32,
     pub passed: bool,
@@ -680,6 +693,8 @@ pub async fn run_replay(
         }
     }
     Ok(ReplayReport {
+        source: "replay",
+        build_id: std::env::var("SKYDIVE_LAB_BUILD_ID").ok(),
         model: if live {
             SessionConfig::sidecar("report").model
         } else {
@@ -737,7 +752,7 @@ mod tests {
             }
         });
         let pcm = 6000_i16.to_le_bytes().repeat(6400);
-        let track = Track::recorded(&pcm, stt).unwrap();
+        let mut track = Track::recorded(&pcm, stt).unwrap();
         let sample = replay(
             Case::Spreadsheet,
             42,
@@ -757,6 +772,9 @@ mod tests {
             400_000
         );
         assert!(sample.clocks_us["speech_end_to_final_request"] >= 680_000);
+        assert_eq!(sample.input_id, track.input_id(Case::Spreadsheet, 42));
+        track.packets[0][0] = 0;
+        assert_ne!(sample.input_id, track.input_id(Case::Spreadsheet, 42));
     }
 
     #[tokio::test]
@@ -803,8 +821,8 @@ mod tests {
             let (_, fence) = watch::channel(0);
             finish_sample(
                 &World::new(scenario, 43, fence),
-                Profile::Standard,
-                "cold",
+                (Profile::Standard, "cold"),
+                &Track::reference(scenario, 43),
                 Clocks::default(),
                 SessionMetrics {
                     requests: 2,

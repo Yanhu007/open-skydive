@@ -1,6 +1,7 @@
 //! Deterministic validation harness and community benchmark evaluators for `open-skydive`.
 
 pub mod bench_speed;
+pub mod comparison;
 pub mod grounding;
 pub mod realtime;
 pub mod safety_eval;

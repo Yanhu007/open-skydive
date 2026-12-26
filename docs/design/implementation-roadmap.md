@@ -166,6 +166,9 @@ Use [matched, held-out comparisons](evaluation-and-benchmarks.md#general-desktop
 against the product baseline and the preceding build. Keep an experimental
 path off by default when a gate fails or evidence is insufficient. A fix
 for a correctness defect does not need to claim a speedup.
+Run [`compare-desktop`](evaluation-and-benchmarks.md#automatic-desktop-verdict)
+before changing defaults. It checks the two clocks independently. Only
+`PASS` qualifies a speed claim for human review; it never merges a change.
 
 1. **Protect target identity.** A stationary icon can belong to a different
    item after a sort or scroll. Expiry permits observation, not activation.

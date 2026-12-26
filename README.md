@@ -166,6 +166,9 @@ cargo run -p skydive-lab --bin skydive-lab
 # Matched realtime scheduling replay, no desktop injection or network by default
 cargo run -p skydive-lab --bin skydive-lab -- bench-realtime --runs 5
 
+# Compare two raw reports. Only a fully evidenced PASS exits 0.
+cargo run -p skydive-lab --bin skydive-lab -- compare-desktop baseline.json candidate.json --plan plan.json --evidence native
+
 # L1 Offline UI Grounding (ScreenSpot-Pro / OSWorld-G JSON format)
 cargo run -p skydive-lab --bin skydive-lab -- eval-grounding
 
@@ -205,6 +208,9 @@ do not establish a repeatable speedup on correct answers. Both features remain o
 The [general desktop goals](./docs/design/implementation-roadmap.md#general-desktop-optimization-goals)
 put correct first-pass delivery and user control ahead of speed. Measure
 first correct action and verified completion on held-out tasks, not Arena scores.
+The [desktop acceptance command](./docs/design/evaluation-and-benchmarks.md#automatic-desktop-verdict)
+checks each family and platform separately. Two `bench-realtime` reports can
+be compared without a plan or native artifacts for diagnosis, never for promotion.
 The [earlier Arena comparison](./docs/research/miniskydive-realtime-comparison.md#live-handoff-comparison)
 found more correct A1 picks than `main`, but only two jointly correct
 rounds, fewer A2 passes than the previous visual build and no E4 placement.

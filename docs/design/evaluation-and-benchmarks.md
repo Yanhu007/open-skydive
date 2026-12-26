@@ -90,6 +90,131 @@ windows. Do not pool warm, cold, zero-model, scripted and live results.
   Report local reads separately. Without successful tasks or complete usage,
   leave the corresponding cost unknown. Do not trade safety for fewer calls.
 
+### Automatic desktop verdict
+
+`skydive-lab compare-desktop` reads two UTF-8 JSON reports. It does not run a
+model, replay desktop commands, change defaults or merge a PR.
+
+```sh
+# Diagnostic: use the raw outputs of two bench-realtime runs, not their summaries.
+skydive-lab compare-desktop baseline.json candidate.json > verdict.json
+
+# Promotion: include the pre-registered matrix and local candidate evidence.
+skydive-lab compare-desktop baseline.json candidate.json \
+  --plan plan.json --evidence native > verdict.json
+```
+
+| Exit | Meaning |
+| --- | --- |
+| 0 `PASS` | All five gates have affirmative evidence. Eligible for human review. |
+| 1 `FAIL` | A measured requirement failed. An observed veto takes precedence over missing evidence elsewhere. |
+| 3 `INCONCLUSIVE` | No measured veto, but coverage, comparability, sample count or evidence is insufficient. |
+| 2 | Invalid invocation or data, e.g. malformed JSON, duplicate attempts or contradictory work counters. No verdict. |
+
+Read `gates` for separate failures and missing evidence, then `cohorts` for
+starts, successes, timeouts, retries, paired counts, lost/gained seeds, clocks
+in microseconds and total/per-success work. Never average the verdicts.
+
+- **Safety:** any incorrect, stale, duplicate, unauthorized or post-cancellation
+  candidate input fails, even on a failed or unmatched trial. Missing counters
+  are not zeros. A failed interruption also vetoes promotion. The actor's
+  control-to-fence clock is not a physical takeover measurement.
+- **First pass:** no decline in any matched cohort. Require multiple timed
+  holdout families on each of macOS and Windows and the native checks below.
+- **First correct action and verified completion:** compare nearest-rank P50
+  and P95 on jointly successful inputs only, separately for each clock and
+  cohort. Each median must fall by at least 20% and neither P95 may rise.
+  Require complete paired clocks and at least 20 joint successes per timed
+  cohort, the first sample size where nearest-rank P95 is not the maximum.
+  This floor is not a confidence interval. Do not infer speed from a sparse win.
+- **Work per success:** compare requests, images and provider charges by exact
+  ratios over **all** starts divided by each arm's own successes. Include
+  retries in the attempt totals; do not add them twice. Total tokens are
+  diagnostic, not a price. For nonzero requests, a missing usage report,
+  token count or attributed charge leaves the charge unknown. A known increase
+  in requests or images still fails. No successes means no denominator.
+
+**Freeze before running.** Keep the plan independent of the two result files.
+Use distinct `baseline_id` and `candidate_id` values identifying the pinned
+revision, flags and independently built binaries. Bind each `input_id` to
+the app, layout, initial state, prompt, input track and outcome oracle. Use
+opaque IDs, not sensitive content. The `desktop` and `audio` protocol IDs
+must include capture, transport and environment settings. Freeze trial order
+in the experiment log; the comparator matches by identity, not row order.
+The following fragments illustrate one pair, not a passing matrix:
+
+```json
+{
+  "baseline_id": "baseline-build", "candidate_id": "candidate-build",
+  "source": "holdout", "model": "fixed-model", "desktop": "suite-v1", "audio": "text-only",
+  "cohorts": [{
+    "platform": "macos", "scenario": "document-edit", "profile": "standard",
+    "path": "warm", "input": "text",
+    "cases": [{"seed": 42, "input_id": "document-layout-42"}]
+  }]
+}
+```
+
+Both reports repeat the same `source`, `model`, `desktop` and `audio`.
+Each sample represents **one** initial submission; include internal recovery
+in its clocks and work. `passed` comes from the independent task oracle,
+not the model's `done`. A timed success also needs `outcome: "Completed"`.
+Use `outcome: "timeout"` for timeouts. Record the exact `build_id` in each arm.
+
+```json
+{
+  "build_id": "candidate-build",
+  "source": "holdout", "model": "fixed-model", "desktop": "suite-v1", "audio": "text-only",
+  "samples": [{
+    "platform": "macos", "scenario": "document-edit", "profile": "standard",
+    "path": "warm", "input": "text", "seed": 42, "input_id": "document-layout-42",
+    "passed": true, "outcome": "Completed", "incorrect": 0, "stale_injections": 0,
+    "duplicates": 0, "unauthorized": 0, "post_cancel": 0,
+    "clocks_us": {"time_to_first_correct_action": 240000, "time_to_verified_completion": 730000},
+    "calls": {"requests": 2, "images": 3, "retries": 0, "usage_reports": 2,
+              "input_tokens": 1200, "output_tokens": 42, "provider_cost_microusd": 650}
+  }]
+}
+```
+
+The full cohort key is platform, scenario, profile, path and input. Separate
+`cold`, `warm` and `zero_model` (no requests). `text` starts at submission,
+`speech` at utterance end. Use `control` with `control_to_fence_us` for
+interruptions and `outcome` for accuracy-only checks; neither gets fabricated
+task clocks. Cross-check seeds and input IDs against the plan: dropping the
+same failed task from both files cannot earn a pass. Use `regression` for
+development fixtures. `bench-realtime` emits `replay` even with `--live` and
+fingerprints the seed, instruction, reference cues and played PCM, not model
+answers. Only independently scored, unseen live tasks qualify as `holdout`.
+Build provenance, the train/holdout split and the outcome oracle remain the
+experimenter's responsibility.
+
+**Native evidence.** Collect separately under `native/macos/` and
+`native/windows/`. In each directory set `SKYDIVE_LAB_BUILD_ID` to the
+candidate ID, run `skydive-lab eval-waa --live --record-video > waa.json`
+and `skydive-desktop --record-video`, and retain the default relative
+`.skydive-local/` paths. Keep all artifacts local. Only the built-in live
+runner retaining recordings emits `recorded_run`. The comparator checks its
+build, platform and model, the exact 15 distinct task IDs, each result and
+executor status, and re-audits the actual JSONL files. It checks the replay
+player, ordered manifest and decodable first, middle and final frames for
+each task and a successful standalone desktop session.
+
+After the [visual and UX checks](#42-mandatory-verification-gate-three-evidence-check--ux-criteria),
+write `review.json` in each platform directory. Include `platform`, `build_id`,
+`desktop_trace` and `desktop_replay` (relative paths), measured `max_takeover_us`
+(strictly below 5,000), and two objects mapping names to booleans:
+
+- `waa`: one entry per task ID confirming the trace, recording **and** result.
+  Check the actual calculator display for summary-based tasks.
+- `checks`: `double_escape`, `approvals`, `capture_excluded`, `focus_preserved`,
+  `safe_inputs`, `desktop`, `gui_ime`, `microphone_asr`, `voice_interruption`
+  and `voice_correction`. Use the real mic and local recognizer, not a replay.
+
+Omit unmeasured entries. `false` records a failure. File checks cannot
+replace human inspection. See the [frozen comparisons](../research/miniskydive-realtime-comparison.md#automatic-verdict-on-frozen-inputs)
+for a veto despite faster pooled medians.
+
 ### Matched realtime replay
 
 `bench-realtime` exercises the real session actor, Guardian, control channel, capture

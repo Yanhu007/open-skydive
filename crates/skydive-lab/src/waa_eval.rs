@@ -124,6 +124,10 @@ pub fn audit_trace_jsonl(path: &Path) -> TraceAuditReport {
     let Ok(raw) = fs::read_to_string(path) else {
         return TraceAuditReport::default();
     };
+    audit_trace_contents(&raw)
+}
+
+pub(crate) fn audit_trace_contents(raw: &str) -> TraceAuditReport {
     let mut report = TraceAuditReport::default();
     let mut prev_dsl: Option<String> = None;
     let mut current_run = 0usize;
@@ -199,9 +203,19 @@ pub struct WaaTaskOutcome {
     pub replay_html: Option<String>,
 }
 
+/// Run identity emitted only by the built-in native live runner retaining every recording.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordedWaaRun {
+    pub platform: String,
+    pub model: String,
+    pub build_id: Option<String>,
+}
+
 /// Aggregated WAA benchmark suite report.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WaaEvalReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recorded_run: Option<RecordedWaaRun>,
     /// Total tasks executed.
     pub total: usize,
     /// Tasks passing deterministic evaluation.
@@ -430,6 +444,7 @@ pub fn aggregate_waa_report(outcomes: Vec<WaaTaskOutcome>) -> WaaEvalReport {
         total_steps as f64 / total as f64
     };
     WaaEvalReport {
+        recorded_run: None,
         total,
         passed,
         pass_at_1_pct,

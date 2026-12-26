@@ -4,20 +4,22 @@
 //! - `skydive-lab eval-safety [--corpus <json>]`
 //! - `skydive-lab eval-waa [--tasks <json> --live --record-video --limit <n>]`
 //! - `skydive-lab bench-realtime [--runs <rounds>] [--live] [--audio-dir <dir>]`
+//! - `skydive-lab compare-desktop BASELINE CANDIDATE [--plan FILE] [--evidence DIR]`
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use skydive_copilot::{CopilotResponsesClient, StaticTokenProvider};
 use skydive_lab::bench_speed::run_offline_speed_benchmark;
+use skydive_lab::comparison::{Verdict, compare_desktop};
 use skydive_lab::grounding::{
     aggregate_grounding_report, builtin_grounding_smoke_samples, evaluate_grounding_live,
     load_grounding_dataset, score_grounding_prediction,
 };
 use skydive_lab::safety_eval::{builtin_safety_corpus, evaluate_safety_corpus, load_safety_corpus};
 use skydive_lab::waa_eval::{
-    aggregate_waa_report, builtin_macos_gui_tasks, builtin_waa_starter_tasks, load_waa_tasks,
-    run_waa_task_with_options,
+    RecordedWaaRun, aggregate_waa_report, builtin_macos_gui_tasks, builtin_waa_starter_tasks,
+    load_waa_tasks, run_waa_task_with_options,
 };
 use skydive_lab::{
     run_cjk_emoji_encoding_benchmark, run_human_yield_benchmark, run_local_sidecar_ttfa_benchmark,
@@ -38,6 +40,15 @@ async fn main() {
         Some("eval-safety") => run_eval_safety(&args[1..]).await,
         Some("eval-waa") => run_eval_waa(&args[1..]).await,
         Some("bench-speed") => run_bench_speed(&args[1..]),
+        Some("compare-desktop") => match run_comparison(&args[1..]) {
+            Ok(Verdict::Pass) => {}
+            Ok(Verdict::Fail) => std::process::exit(1),
+            Ok(Verdict::Inconclusive) => std::process::exit(3),
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+        },
         Some("bench-realtime") => match run_realtime(&args[1..]).await {
             Ok(true) => {}
             Ok(false) => std::process::exit(1),
@@ -48,6 +59,34 @@ async fn main() {
         },
         _ => run_system_benchmarks().await,
     }
+}
+
+fn run_comparison(args: &[String]) -> Result<Verdict, String> {
+    let [baseline, candidate, options @ ..] = args else {
+        return Err("compare-desktop BASELINE CANDIDATE [--plan FILE] [--evidence DIR]".into());
+    };
+    let mut plan = None;
+    let mut evidence = None;
+    for pair in options.chunks(2) {
+        let [flag, path] = pair else {
+            return Err(format!("missing path for {}", pair[0]));
+        };
+        match flag.as_str() {
+            "--plan" if plan.is_none() => plan = Some(Path::new(path)),
+            "--evidence" if evidence.is_none() => evidence = Some(Path::new(path)),
+            _ => {
+                return Err(format!(
+                    "unknown or repeated compare-desktop argument: {flag}"
+                ));
+            }
+        }
+    }
+    let report = compare_desktop(Path::new(baseline), Path::new(candidate), plan, evidence)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?
+    );
+    Ok(report.verdict)
 }
 
 async fn run_realtime(args: &[String]) -> Result<bool, String> {
@@ -146,6 +185,7 @@ async fn run_eval_waa(args: &[String]) {
     } else {
         std::env::temp_dir().join("skydive-waa-eval")
     };
+    let builtin_waa = tasks_path.is_none() && suite == "waa";
     let specs = if let Some(path) = tasks_path {
         match load_waa_tasks(&path) {
             Ok(s) => s,
@@ -280,7 +320,19 @@ async fn run_eval_waa(args: &[String]) {
         }
     }
 
-    let report = aggregate_waa_report(outcomes);
+    let mut report = aggregate_waa_report(outcomes);
+    if builtin_waa
+        && live
+        && cfg!(any(target_os = "macos", target_os = "windows"))
+        && record_video
+        && !record_on_failure
+    {
+        report.recorded_run = Some(RecordedWaaRun {
+            platform: std::env::consts::OS.into(),
+            model: skydive_server::SessionConfig::sidecar("report").model,
+            build_id: std::env::var("SKYDIVE_LAB_BUILD_ID").ok(),
+        });
+    }
     println!(
         "{}",
         serde_json::to_string_pretty(&report).unwrap_or_default()

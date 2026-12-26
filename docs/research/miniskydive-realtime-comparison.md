@@ -1627,3 +1627,26 @@ promote this as a general speedup.** Next, separate productive UI changes
 from intermediate updates on fresh application families. Preserve evidence
 for verification and do not relax target checks. Native WAA, standalone
 desktop, microphone, ASR and dual-platform acceptance remain open.
+
+### Automatic verdict on frozen inputs
+
+The [desktop comparator](../design/evaluation-and-benchmarks.md#automatic-desktop-verdict)
+re-scored three **separate** archived experiments. We verified the archive
+hashes, original trial order, renderer, matched position and timing inputs,
+click logs, confirmed results and request contents before converting the
+first attempts. The excluded build-cache collision was not used. These
+are regression checks of the decision rule, not new trials or new holdouts.
+
+| Comparison | Joint successes | Requests | Images | Verdict and a decisive observation |
+| --- | ---: | ---: | ---: | --- |
+| Guard vs faster confirmation | 96/96 | 300 to 312 | 540 to 552 | `FAIL`: delayed-result completion P95 rose from 464 to 530 ms. |
+| Guard vs faster passive waits | 120/120 | 404 to 408 | 716 to 720 | `FAIL`: all four extra calls occurred during intermediate loading. |
+| Pinned `main` vs `75ac978` with visual control | 120/120 | 384 to 404 | 648 to 716 | `FAIL`: loading first-action P95 rose from 529 to 567 ms and completion P95 from 707 to 736 ms. |
+
+In the product comparison the **two timing gates and work per success failed**.
+Only waiting for readiness met both clock targets without more requests or
+images. Safety and generalization were **inconclusive**, not passed: the old
+fixture did not measure all five input violations and cannot supply native
+evidence. No token charge was inferred from a constructed request. The live
+WAA prerequisite was missing before the first task; this is not a zero score.
+No polling or executor behavior changed as part of this evaluation.

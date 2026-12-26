@@ -1,8 +1,10 @@
 //! Matched 20 ms audio packets. A recorded track has no reference transcript.
 
+use std::fmt::Write as _;
 use std::io::Read;
 use std::path::Path;
 
+use ring::digest::{Context, SHA256};
 use skydive_platform::speech::{FRAME_MS, FRAME_SAMPLES, RecognitionQueue, RecognitionRequest};
 use skydive_platform::{LocalSttClient, STT_SAMPLE_RATE_16K, SttBackend};
 
@@ -91,6 +93,26 @@ impl Track {
 
     pub fn recorded_input(&self) -> bool {
         matches!(self.source, Source::Recorded(_))
+    }
+
+    // A file name or a seed alone cannot tell whether two replays heard the
+    // same utterance. Hash the played packets, not the ASR or model results.
+    pub fn input_id(&self, case: Case, seed: u32) -> String {
+        let cues = match &self.source {
+            Source::Reference(cues) => Some(cues),
+            Source::Recorded(_) => None,
+        };
+        let mut hash = Context::new(&SHA256);
+        let input = (case, seed, case.goal(), cues);
+        hash.update(&serde_json::to_vec(&input).expect("serializable replay input"));
+        for packet in &self.packets {
+            hash.update(packet.map(i16::to_le_bytes).as_flattened());
+        }
+        let mut id = String::with_capacity(64);
+        for byte in hash.finish().as_ref() {
+            write!(id, "{byte:02x}").expect("writing to a string");
+        }
+        id
     }
 
     pub fn recognize(
