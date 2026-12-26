@@ -147,6 +147,8 @@ pub(super) struct Decision {
     pub result_visible: bool,
     pub batch_seq: Option<u64>,
     pub done: bool,
+    pub dispatched_inputs: Vec<&'static str>,
+    pub applied_inputs: Vec<&'static str>,
     #[serde(skip)]
     capture_ms: u64,
 }
@@ -169,8 +171,25 @@ impl Decision {
             result_visible: has_confirmation(frame),
             batch_seq: None,
             done: false,
+            dispatched_inputs: Vec::new(),
+            applied_inputs: Vec::new(),
             capture_ms: tail.capture_ntp_ms,
         }
+    }
+}
+
+// Keep only command classes. A ready command can still be refused locally.
+fn mutation_kind(command: &CommandBody) -> Option<&'static str> {
+    match command {
+        CommandBody::Click { .. } | CommandBody::ClickElement { .. } => Some("click"),
+        CommandBody::Drag { .. } => Some("drag"),
+        CommandBody::Text { .. } | CommandBody::TextElement { .. } => Some("text"),
+        CommandBody::Press { .. }
+        | CommandBody::Hotkey { .. }
+        | CommandBody::Hold { .. }
+        | CommandBody::KeyOnCue { .. } => Some("key"),
+        CommandBody::Scroll { .. } => Some("scroll"),
+        _ => command.mutates_desktop().then_some("other"),
     }
 }
 
@@ -248,15 +267,25 @@ impl World {
                     {
                         decision.batch_seq = Some(*batch_seq);
                         decision.done |= matches!(update.command, Some(CommandBody::Done { .. }));
+                        if let Some(kind) = update.command.as_ref().and_then(mutation_kind) {
+                            decision.dispatched_inputs.push(kind);
+                        }
                     }
                 }
             }
-            ExecutorEvent::Applied(_) => {
+            ExecutorEvent::Applied(command) => {
                 let mut state = self.state();
                 if state.first_correct.is_some() {
                     state
                         .ack
                         .get_or_insert_with(|| micros(self.started.elapsed()));
+                }
+                if let Some(kind) = mutation_kind(command)
+                    && let Some(decision) =
+                        self.decisions.lock().expect("replay decisions").last_mut()
+                    && decision.batch_seq == Some(state.batch)
+                {
+                    decision.applied_inputs.push(kind);
                 }
             }
             ExecutorEvent::PassiveWait { batch_seq, timing } => {

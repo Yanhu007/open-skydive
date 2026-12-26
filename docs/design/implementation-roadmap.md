@@ -190,11 +190,17 @@ Keep the original polling policy. The [completion study](../research/miniskydive
 distinguishes a result captured locally, evidence available to the deciding
 request and a completion withheld by the server. Continue a verifier's read
 without an extra round of routine inference. The [paired live audit](../research/miniskydive-realtime-comparison.md#paired-live-result-audit)
-failed first pass and work per success. Next, keep the post-action image,
-effort, instruction and connection fixed while varying only the prior
-image, change description or wait receipt. Require correct behavior on
-immediate, delayed, missing, reversed and unrelated changes. Measure
-waiting for a user signal separately. Do not tune on fixture timings.
+failed first pass and work per success. In the [frozen decision study](../research/miniskydive-realtime-comparison.md#which-evidence-helps-a-completion-decision)
+the apparent gain from more context did not transfer to the two document
+interfaces. Do not change the prompt, wait budget or image policy.
+
+**Next: distinguish a retry from an intentional second activation.**
+Compare the requested count, actions dispatched, actions actually applied
+and application outcomes. Use no feedback, unrelated activity, delayed or
+withdrawn results, two distinct adjacent controls and an explicit repeat
+with a pause. A wider inhibition radius cannot identify intent. Require
+zero accidental repeats, no loss of legitimate repeats, and successful
+recovery on independent layouts before testing a policy on native devices.
 Generalization and native release evidence remain open.
 
 ### Visual reliability plan

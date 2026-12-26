@@ -398,6 +398,14 @@ Offline cold/warm labels denote order, not network connections.
   or model recognition. The live fixture includes a local decode in its
   timer. `calls.requests` still charges attempts interrupted before the
   runner starts.
+- On matched model decisions, `dispatched_inputs` lists mutating command
+  classes received as `ready` by the executor and `applied_inputs` lists
+  the classes it subsequently reported as applied. A local guard can
+  reject a dispatched click before injection. The lists omit parameters,
+  key values, text, pointer motion, annotations and observation-only commands.
+  These are not the model's unfiltered proposals or proof of application
+  success. Direct router actions have no model decision. Keep checking the
+  independent injector and outcome; see the [repeat controls](../research/miniskydive-realtime-comparison.md#repeated-activation-is-a-separate-risk).
 - For tasks requiring visual confirmation (all except `stop` and `route`),
   `passed` also requires the confirmation in the **current full frame of
   the decision that sent `done`**. A preview, earlier observation or final

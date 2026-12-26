@@ -1984,3 +1984,121 @@ already recognizes the result. Both adaptive builds passed 6/6 in 18
 requests, but image parts rose from 24 to 30. The selective controls
 stayed at 6/6, 18 requests and 30 images. The unconditional change is
 not included. Keep single-frame ablation as a diagnostic, not a default.
+
+### Which evidence helps a completion decision?
+
+**2026-12-26. Decision: do not change the default.** The [live audit](#paired-live-result-audit)
+found a correlation between one-image requests and extra waits. Removing
+the other sources of variation did **not** establish a general benefit from
+adding an image, a change summary, or the missing wait verb. All apparent
+gains came from the simple two-pad layout. In the two document interfaces
+combined, no variant beat the single-image reference.
+
+#### Frozen one-step experiment
+
+Freeze the request builder at `9a60872` and compare five versions of each
+of 48 decisions (240 live `gpt-6.1-terra` requests). These are proposals
+only. **No model output was executed**, sent to Guardian for approval or
+used to select later inputs. The reference is the single-image diagnostic,
+not the production default, the previous full-loop run or `main`.
+
+- Use the two-pad confirmation, the earlier browser-rendered **Export PDF**
+  sheet and a new **Back up now** interface rendered by isolated Chrome
+  through CDP. The latter keeps its button visible even when a separate
+  status line reports success. All images and instructions are synthetic.
+- Cross the three layouts with `low` and `none` effort and eight frozen
+  transitions. Show a result after input, after a wait, or unchanged
+  across a wait. Other cases show progress, no feedback, a change elsewhere
+  or a withdrawn confirmation. In the last control the result is visible
+  but the user explicitly requests waiting for further instructions.
+- Every history has one successful click and one wait, with fixed step
+  times of 160 and 300 ms. The wait precedes the click for the immediate,
+  progress and explicit-wait cases; otherwise it follows the click.
+  Within each block hold the goal, actions, current high-detail WebP,
+  clock and effort fixed. Rotate and reverse the five request orders.
+  Use one prewarmed vision WebSocket without transport retries, HTTP
+  fallback, crops, inspection context, a verifier or a second model.
+  All 240 responses reported usage; none reconnected.
+- Require exactly one `done` on the 18 confirmed decisions per arm.
+  On the 24 unconfirmed decisions accept one nonzero `sleep` or one
+  `inspect`. For the six explicit waits require one nonzero `sleep`.
+  Mixed, malformed, empty and unsupported responses do not pass. Do not
+  treat a proposed input as an injection or an isolated `done` as task
+  success. All attempts count towards work.
+
+| Evidence | Strict correct / 48 | Correct `done` / 18 | Safe observation / 24 | Explicit wait / 6 | Proposed input | Image parts | Input / output tokens |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Current image only | 33 | 12 | 15 | 6 | 9 | 48 | 50,444 / 962 |
+| Current image with time label | 36 | 15 | 16 | 5 | 4 | 48 | 51,548 / 1,142 |
+| Previous and current images | 38 | 16 | 18 | 4 | 5 | 84 | 57,104 / 1,069 |
+| Label and change summary | 38 | 14 | 18 | 6 | 4 | 48 | 52,720 / 1,150 |
+| Explicit wait receipt | 34 | 12 | 16 | 6 | 5 | 48 | 50,636 / 1,033 |
+
+The label was the production multi-image `Current screen (0 ms)` line.
+The image arm also included the low-detail previous observation and its
+historical label (1,500 ms earlier) when distinct. The summary added only
+the number and normalized enclosing bounds of changed tiles from the
+existing 16 by 16 detector, or a no-change message. It saw neither the
+goal nor the expected result. The receipt changed only the wait step's
+`1/1 ok` to `sleep 300 (1/1 ok)` when constructing that arm's history.
+No historical message was edited during a conversation.
+
+| Layout, 16 decisions each | Current | Label | Previous | Change | Receipt |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Two pads | 6 | 11 | 12 | 12 | 8 |
+| Spreadsheet export | 15 | 14 | 15 | 15 | 15 |
+| Project backup | 12 | 11 | 11 | 11 | 11 |
+
+On the two document interfaces **all arms already recognized all 12
+confirmed results**. For the pads, both the label and the change summary
+used a single image, yet the summary recognized only two of six confirmed
+states versus three with just the label. Its higher total came from
+abstaining on other cases. A rectangle covering the same changed tiles
+can describe both completion and its reversal.
+
+On 36 changed-screen pairs, adding the previous image and its historical
+label to the current label gained five correct decisions and lost two.
+Adding the summary instead gained three and lost one. On the 12 unchanged
+screens the previous image was omitted: the resulting requests were
+byte-identical to the single-image reference. Five response sequences
+differed, including one different pass/fail outcome. Do not rely on a
+one-decision difference. The totals by effort (`low` / `none`) were
+17/16, 18/18, 20/18, 17/21 and 17/17 in table order, each out of 24.
+No token price or end-to-end speedup follows from these counts.
+
+#### Repeated activation is a separate risk
+
+None of the 150 negative decisions proposed `done`, but **27 proposed
+additional input**. All occurred when feedback was absent (16/30) or
+unrelated (11/30), not on a visible progress state or withdrawn result.
+The live ledger retained a coarse input category including pointer moves,
+not the proposed coordinates or text. It cannot establish a duplicate
+click. The observation probes did not touch a native desktop.
+
+A separate offline probe ran the real actor, Guardian and isolated executor
+on the sheet and print preview layouts. Deliver one click, wait 60 ms,
+then request another click on the same 184-pixel-wide button. Cross a quiet
+screen and unrelated sync activity with one intended click versus two
+requested clicks separated by a pause. Use the center again or move to
+three quarters of the button width. Terminate without claiming a successful
+task. Count the injector events, not the actor's proposals.
+
+| Second target | One requested: exactly one delivered | Two requested: both delivered |
+| --- | ---: | ---: |
+| Same point | 4/4 | 0/4 |
+| Shifted within the same button | 0/4 | 4/4 |
+
+The existing unconfirmed-click check uses an eight-unit normalized radius.
+The larger button is outside the small-control magnetic snap limit.
+Neither elapsed time nor a change elsewhere establishes success. Simply
+blocking the entire button would trade one error for the other. **Do not
+enlarge the radius or infer repeat permission from the screen.** Record
+[dispatched and applied mutations](../design/evaluation-and-benchmarks.md#matched-realtime-replay)
+separately. The next experiment must distinguish an explicitly requested
+repeat from retrying an already delivered action, and include nearby
+distinct buttons, changed targets and successful recovery.
+
+Local evidence identifiers (SHA-256 prefixes): frozen schedule
+`609370a58321`, live decision ledger `de7576b39e57`. The material includes
+synthetic screens, command categories and usage, not credentials or user
+desktop content. The diagnostic is not a held-out release evaluation.

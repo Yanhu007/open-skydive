@@ -251,6 +251,9 @@ The [completion study](./docs/research/miniskydive-realtime-comparison.md#when-t
 separates a result in a model request from a later screenshot. A verifier
 that asks for another observation can continue the same check; neither a
 wait nor a changed screen counts as completion.
+In a [240-request controlled comparison](./docs/research/miniskydive-realtime-comparison.md#which-evidence-helps-a-completion-decision),
+the benefit of extra evidence did not transfer to the document interfaces.
+The default image and prompt policies are unchanged.
 
 | Benchmark Suite | Scope | Verified Baseline (`gpt-6.1-terra`) |
 | --- | --- | --- |

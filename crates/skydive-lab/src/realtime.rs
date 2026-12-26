@@ -968,6 +968,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unconfirmed_repeat_is_dispatched_but_not_applied() {
+        use skydive_proto::{CommandBody, MouseButton, Point};
+
+        struct Unchanged(CapturedRgbaFrame);
+        impl ScreenCaptureProvider for Unchanged {
+            fn capture_display(&self, _: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+                let mut frame = self.0.clone();
+                frame.capture_ntp_ms = skydive_platform::current_unix_ms();
+                Ok(frame)
+            }
+        }
+
+        let (mut client, server) = in_memory_pair(16);
+        let world = Arc::new(World::new(Case::Ready, 42, client.cancellation_watch()));
+        let events = world.clone();
+        let mut executor = ClientExecutor::new(
+            ExecutorConfig {
+                max_settle_wait_ms: 30,
+                visual_control: false,
+                ..ExecutorConfig::default()
+            },
+            CoordinateMapper::new(vec![fixture::display()]),
+            world.clone(),
+            None,
+            Some(Arc::new(Unchanged(world.capture_display(0).unwrap()))),
+        )
+        .with_isolated_desktop()
+        .with_event_observer(Arc::new(move |event| events.record(event)));
+        let click = CommandBody::Click {
+            button: MouseButton::Left,
+            point: Some(Point::new(250.0, 500.0)),
+        };
+        let runner = skydive_server::ScriptedTurnRunner::new(vec![
+            vec![click.clone()],
+            vec![CommandBody::Sleep { ms: 60 }],
+            vec![click],
+            vec![CommandBody::Done {
+                summary: "Stop the probe".into(),
+            }],
+        ]);
+        let task = start_actor(&world, server, Profile::Standard, Some(Arc::new(runner)));
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            executor.run_goal(&mut client, world.case.goal(), ExecutionMode::Act, 8),
+        )
+        .await
+        .unwrap();
+        drop(client);
+        task.await.unwrap().0.unwrap();
+        assert!(
+            outcome
+                .trace
+                .iter()
+                .any(|v| v.contains("not yet confirmed"))
+        );
+        assert_eq!(world.snapshot().duplicates, 0);
+        let decisions = world.decisions.lock().unwrap();
+        assert_eq!(decisions[0].dispatched_inputs, ["click"]);
+        assert_eq!(decisions[0].applied_inputs, ["click"]);
+        assert!(decisions[1].dispatched_inputs.is_empty());
+        assert_eq!(decisions[2].dispatched_inputs, ["click"]);
+        assert!(decisions[2].applied_inputs.is_empty());
+        assert!(decisions[3].done && !decisions[3].result_visible);
+    }
+
+    #[tokio::test]
     async fn the_final_capture_cannot_verify_a_done_from_behind_an_overlay() {
         let (sample, _) = progress_replay(true).await;
         assert!(sample.clocks_us.contains_key("visible_result"));
