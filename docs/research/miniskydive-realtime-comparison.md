@@ -8,8 +8,15 @@ The source comparison focuses on the macOS desktop paths. The
 [A1 and E4 retest](#targeted-a1-and-e4-retest), [visual-control experiment](#visual-control-experiment)
 and [one-step watch experiments](#live-one-step-watch-experiments)
 compare builds of **this** client, not the three products head to head.
-The [decision-age audit](#decision-age-audit) informs the next
-[visual reliability plan](../design/implementation-roadmap.md#visual-reliability-plan).
+The [decision-age audit](#decision-age-audit) and
+[tracking handoff and position checks](#tracking-handoff-and-position-checks)
+inform the [visual reliability plan](../design/implementation-roadmap.md#visual-reliability-plan).
+
+**Latest [33-trial comparison](#live-handoff-comparison):** the candidate
+answered 15/40 A1 rounds correctly versus 5/40 on `main`, but the two
+builds shared only two correct picks. A2 fell from 4/5 on the previous
+visual build to 1/5. No build sorted an E4 item. Do not enable the
+experiment by default.
 
 **Recommendation:** keep the Rust executor, SkyLink and Copilot `/responses`. Retire
 old work before starting new work, then overlap speech, visual observation and
@@ -1198,7 +1205,7 @@ at 74.8 s instead of the 130 s limit was therefore a failure, not a speedup.
 
 ### Final matched text comparison
 
-**The latest opt-in build reached the results page sooner on all four A1
+**In this window the opt-in build reached the results page sooner on all four A1
 ladders and answered more rounds correctly. It was not faster on the small
 jointly correct subset.** This final window comprised 22 new trials, 11
 per arm, on [`ac1ae71`](https://github.com/Yanhu007/open-skydive/tree/ac1ae71dec446ff6b9a97d99b20284a3a28dbfbc)
@@ -1297,3 +1304,229 @@ all tables offline with `python3 source/render_results.py arena-live-p0 --check`
 No browser profile, credential, launcher or third-party suite source is
 needed for that check. These page-only recordings do not replace the
 [native release gates](../design/implementation-roadmap.md#visual-reliability-plan).
+
+## Tracking handoff and position checks
+
+**2026-12-25.** Two failures in the recordings call for different fixes.
+Losing an object requires new evidence. A slow decision about an object
+that stopped moving can still be useful, but only if the same location
+has been checked continuously. Neither case justifies a longer pointer
+lease or an automatic click.
+
+### Following a target through selection
+
+Of the eight [previously matched first moves](#final-matched-text-comparison),
+seven hit the target. Five of those seven also hit at the final shuffle
+sample and ended in correct picks. The other two lost the target by the
+last sample and ended in errors. In the first official ladder, two of the
+five correct picks took an extra decision:
+
+| Round | First click request | First browser click | Observed behavior |
+| --- | ---: | ---: | --- |
+| L1 R1 | 11.400 s | 13.517 s | Request rejected; the next decision clicked |
+| L2 R1 | 8.738 s | 12.608 s | Request rejected; the next decision clicked |
+
+These times start at the **original tracking frame**, not at selection
+opening. Both requests had a target measurement on their own decision
+frame and arrived after the eight-second pointer limit. This identifies
+a recovery opportunity, not the time the fix would have saved. It does
+not account for the rounds that lost the target or never acquired one.
+
+[`e3c9f4b`](https://github.com/Yanhu007/open-skydive/tree/e3c9f4bc60351e4d57551f578c7dad913a662873)
+separates following from [checking a fixed endpoint](../design/protocol-and-host-integration.md#visual-controls).
+After motion, the primary can see how long the target has been at rest.
+After pointer expiry it must have seen a settled frame, explicitly name
+the same position and pass a fresh match. Displacement or loss invalidates
+the action, not the collection of authorized motion previews.
+
+A deterministic lab case then exposed a second problem: discarding the
+sample window on a policy verdict cleared the record of a lost target.
+An allowed Space press went through without a new observation.
+[`30f39ae`](https://github.com/Yanhu007/open-skydive/tree/30f39aeae0e03892d273a4c4f4e92a1b0fd639e7)
+preserves that rejection across a policy event or capture failure. The
+same lab case now returns `stale_frame` without a key press. A passive
+wait still delivers motion previews without following a replacement.
+
+### Measuring transport independently of the pointer
+
+In the [E4 L2 lift](#gesture-checkpoint-retest), the old estimate reported
+zero vertical displacement on every comparable drag. The stationary
+conveyor edge could dominate the smaller moving marker. We ran both Rust
+estimators on the **same** eight before/after JPEG pairs between lift and
+release. Both withheld an estimate for the 4.399 s pair, outside the
+two-second window. For the other seven, the reference was the change in
+the colored marker's centroid in the recorded overhead view, measured
+offline. It is not simulation ground truth or a signal to the agent.
+
+| Mean absolute error in 820x461 recording pixels | `3710411` | `e3c9f4b` |
+| --- | ---: | ---: |
+| Horizontal | 1.281 | 0.425 |
+| Vertical | 2.822 | 0.449 |
+
+The refined estimate uses the center of an unambiguous grab patch and
+matches the destination separately. Two consistent shortfalls can trigger
+a single fresh inspection before an activation. A safety key-up is never
+delayed. Better marker localization does **not** establish a successful
+grasp, transport or drop.
+
+### Fixed action controls
+
+These **16 pairs, 32 page recordings and 2,700 screencast frames** compare
+`3710411` (the executable code of `ee92df7`) and `e3c9f4b`. They are
+unscored. The subsequent lab fix above was not in these recordings.
+
+| Fixed requests | What reached the browser |
+| --- | --- |
+| Normal A1 handoff, then three delays on that same script | Both delivered the timely click. With an extra observation, only `e3c9f4b` delivered the three delayed clicks (browser input at 9.348, 10.298 and 11.295 s from the original frame). The decision frames showed 914, 1,183 and 950 ms of rest. No pointer movement continued beyond eight seconds. |
+| Two delayed clicks back at the original location | Both builds rejected both requests. Neither substituted a different coordinate. |
+| Three repetitions of the original late anchor; two more scripts without a pick | Both rejected the anchor in all three repetitions. A later independent decision clicked after re-observation, **not** a successful handoff. Both rejected north and followed east. |
+| A2 connected and independent strokes | Both delivered one stroke on the connected path and two on the independent paths. |
+| E4 combined gesture and two L2 transport sequences | Both delivered the combined drag and hold. Both recorded two short drags before a deliberately early Space request. `3710411` tapped at 44.908 s; `e3c9f4b` withheld it and supplied a new observation at 44.986 s. With the longer sequence both delivered all nine drags and the later tap. |
+
+The two recordings immediately before the early tap show the gripper
+still holding the object away from the requested bin. The script tests
+whether the tap was withheld, not whether the model could complete the
+remaining work. No fixed action, recorded color or page-specific rule was
+added to the production executor.
+
+### Live handoff comparison
+
+**2026-12-26. More correct A1 picks, no repeatable speedup and fewer
+A2 passes than the previous visual build.** All 33 fresh trials reached
+official results. We used the [same text-and-pixel protocol](#from-late-tracking-to-verified-manipulation)
+with three separate release builds: `main` at
+[`ac1ae71`](https://github.com/Yanhu007/open-skydive/tree/ac1ae71dec446ff6b9a97d99b20284a3a28dbfbc),
+the previous PR at
+[`3710411`](https://github.com/Yanhu007/open-skydive/tree/371041183ba2685cc691dcd11216413bc4ca768e)
+and the candidate at `30f39ae`. Both PR builds enabled visual control;
+`main` used defaults. All used Terra alone with a warm socket. Only the
+candidate revision changed after the fixed controls, before any model
+request. The 11 groups retained their registered seeds and rotating order.
+All matched; no missing current images, confirmation stops or excluded
+attempts. This is a comparison of builds, not an isolated switch test.
+
+| A1 ladder | Order (M = main, P = previous, C = candidate) | M: seconds / correct | P: seconds / correct | C: seconds / correct |
+| --- | --- | ---: | ---: | ---: |
+| Official 1 | P, C, M | 157.004 / 1 | 150.826 / 4 | 146.948 / 6 |
+| `handoff-nw` | M, P, C | 149.118 / 1 | 163.311 / 0 | 154.924 / 2 |
+| `handoff-se` | C, M, P | 145.980 / 1 | 162.595 / 4 | 161.707 / 3 |
+| Official 2 | M, C, P | 164.369 / 2 | 142.636 / 4 | 140.922 / 4 |
+| Mean seconds / total correct | | **154.118 / 5 of 40** | **154.842 / 12 of 40** | **151.125 / 15 of 40** |
+
+There were 30 distinct scripts: the two official ladders repeat the same
+ten. The candidate reached results **1.9% sooner than `main`** on average
+but won only those two repeats. It was **7.3% slower on the two new
+ladders** (158.316 vs 147.549 s), with 5/20 correct vs 2/20. It beat
+the previous build on all four ladder times by 2.4% on average. Total
+seconds divided by the number correct fell from 123.29 (`main`) and
+51.61 (previous) to 40.30. This is **throughput**, not reaction time.
+
+Only two rounds were correct on both `main` and the candidate, both on
+the second official ladder. From selection opening to submission, L2 R2
+went from 10,916 to 5,180 ms and L4 R1 from 4,011 to 4,099 ms. Against
+the previous build, the candidate was faster on four of seven jointly
+correct rounds, with a median paired change of **-1 ms**. Neither
+comparison supports a stable improvement in correct-completion time.
+
+**Where the handoff worked.** For a click to count, its decision had to
+contain a matching target, and the browser had to receive it before a
+replacement decision. We matched the ordered browser coordinates to the
+official pointer-downs and required the final selection within 2 ms of
+`pickDone`. Seven of eight candidate click proposals with an active track
+reached the page; all seven scored correct. Four arrived after the pointer
+lease: 9.455, 8.179, 9.427 and 10.181 s after the original tracking frame.
+A fifth late proposal was 11.312 normalized units from its measured
+location, outside the allowed eight; it did not reach the browser. All
+seven submitted cases were L1 or L2. This is a selected subset, not a
+general tracking success rate.
+
+**Where it failed.** Only 22 of 40 tracking requests produced a move in
+the command batch (previous: 30/45). On 11 first moves uniquely matched
+to the official shuffle trace, all 11 were on target at that sample but
+only **three** still were at the last shuffle sample. Of the other eight,
+seven ended wrong. This is a separate association from matching actual
+clicks. A stationary location does not establish identity through a
+crossing. The mean official follow rate was 18.22%, 33.65% and 32.23%
+respectively. A1 timeouts were 0, 1 and 0.
+
+| A2 L1 layout | `main` | `3710411` | `30f39ae` |
+| --- | ---: | ---: | ---: |
+| `live-01` first | Failed | 37.925 s | 44.346 s |
+| `draw-25-east` | Failed | 62.172 s | Failed |
+| `handoff-ne` | Failed | 36.506 s | Failed |
+| `handoff-sw` | Failed | Failed | Failed |
+| `live-01` second | Failed | 44.454 s | Failed |
+| Official passes | **0/5** | **4/5** | **1/5** |
+
+There is no successful pair against `main`. On the one shared pass the
+candidate took **6.421 s longer** than the previous build. It submitted
+50 drag commands to the executor: 15 became browser downs and official
+strokes, 35 were followed by re-observation without a down. The previous
+build had 16 strokes in 38 attempts. The candidate's median decision-frame
+age at the executor was 2.250 s for delivered drags and 4.264 s for the
+other 35. The association does not establish why a particular drag was
+rejected. Neither the new shortfall warning nor the activation hold fired
+on A2. The median first-to-second stroke interval was 2.931 s vs 3.116 s
+previously, but two failed attempts had gaps of 30.364 and 26.181 s. On
+`handoff-ne` both builds delivered two early strokes less than 0.8 s apart;
+only one completed the route. Earlier drawing alone is not sufficient.
+
+**A2 replay diagnostic, not a live rejection log.** We ran the unchanged
+Rust `target_changed` check on the closest screencast images to each
+decision, one second later and at the last read before dispatch or
+re-observation. Across the 88 PR-build attempts, the maximum timestamp
+error was 121 ms. The frames also differ in resolution and compression.
+
+| Actual A2 outcome | Attempts | Start patch changed at 1 s | Changed at last read |
+| --- | ---: | ---: | ---: |
+| Previous: mouse-down | 16 | 2 | 2 |
+| Previous: re-observe only | 22 | 21 | 21 |
+| Candidate: mouse-down | 15 | 2 | 3 |
+| Candidate: re-observe only | 35 | 26 | 32 |
+
+The candidate's start patch often changed even within one second. None
+of the 35 withheld proposals was the second drag in a response. The
+recording disagrees with three delivered strokes and three withheld
+proposals on this build. Do not infer exact rejection reasons or lower
+the guard threshold from these frames. Capture the actual check outcome
+next, and separate foreground motion from moving surroundings.
+
+**E4 failed before transport.** Each arm sorted 0/7 across L1 and L2.
+There were no official grasps or lifts, even where the final classification
+was `dropped`. On the candidate 31 drags produced 25 measurements, ten
+with an independent destination. Three horizontal shortfalls on L2 led
+to two further drags and one conditional key request, not an immediate
+activation to withhold. Neither of the two five-second conditional Space
+requests fired. The 101 local reads are not the 50 lower-rate recorded
+frames: rechecking the specified boxes in those recordings found cyan
+in all 50 and green in none, using a three-pixel minimum. A missed brief
+transition remains possible. Do not substitute cyan or an unconditional
+tap. The early-release control did not demonstrate live placement.
+
+| Timing and work | `main` | `3710411` | `30f39ae` |
+| --- | ---: | ---: | ---: |
+| A1 interval between requests P50 / P95 (ms) | 3,414 / 5,414 | 2,086 / 4,625 | 2,028.5 / 4,483 |
+| A1 first parsed command P50 / P95 (ms) | 1,316 / 2,102 | 1,468 / 3,927 | 1,475 / 4,034 |
+| A1 requests with a command / attempts | 122/187 | 224/242 | 227/244 |
+| A1 local reads / image parts sent | 690 / 501 | 8,969 / 885 | 9,129 / 900 |
+| A1 images per correct answer | 100.2 | 73.75 | 60 |
+| All tasks: local reads / image parts | 1,155 / 707 | 15,010 / 1,336 | 14,878 / 1,324 |
+| All tasks: usage reports / requests | 263/273 | 247/362 | 239/364 |
+
+The candidate started A1 requests closer together, **not** with lower
+first-command latency. It omitted ten old keyframes on A1 but still sent
+80% more image parts than `main`. No candidate motion deadline fired.
+Only 749 of 999 requests reported usage, so total token cost is unknown.
+Keep the experimental switches off and continue the
+[visual reliability plan](../design/implementation-roadmap.md#visual-reliability-plan).
+
+The local evidence bundle separates 11,491 live screencast frames from
+the fixed controls. `python3 -B source/render.py arena-handoff --check`
+recomputes the tables from the extracted measurement archive without
+provider access. `a1-pairs.csv`, `track-ages.csv` and `drag-intents.csv`
+separate official outcomes, target observations and attempted input.
+`source/drag_review.py` checks the archived frame selection and the
+replayed Rust measurements separately from the live outcomes.
+The full recording bundle also contains the synchronized replay and the
+frames for `python3 source/audit_cues.py arena-handoff` (Pillow and NumPy).
+Neither archive is a native desktop or microphone test.

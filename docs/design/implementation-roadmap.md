@@ -217,7 +217,7 @@ the one-replacement timeout and manipulation checks are implemented. In the
 [final comparison](../research/miniskydive-realtime-comparison.md#final-matched-text-comparison)
 the corrected build scored 10/40 on A1, passed 2/5 A2 tasks and sorted
 0/7 E4 items. Only three A1 picks were jointly correct. Keep visual control
-and delegation opt-in. The next work is:
+and delegation opt-in. This defined the next checks:
 
 1. **P0-A/B: retain a usable target through the action window.** For each
    matched trajectory, distinguish a rejected anchor, first on-target move,
@@ -235,6 +235,30 @@ and delegation opt-in. The next work is:
 3. **P0-C, then P1-B and P2:** compare calls, image parts and complete usage
    per correct result before adding parallel inference. The nonblocking
    observer and full native acceptance gates above remain outstanding.
+
+**After the [handoff comparison](../research/miniskydive-realtime-comparison.md#live-handoff-comparison)
+(2026-12-26):** fixed-position rechecks, tracking-loss recovery and
+per-axis drag warnings are implemented, not accepted for default use.
+Four late, revalidated clicks scored correct, but only two picks overlapped
+with `main`. Prioritize the following before expanding the experiment:
+
+1. **P0-A: isolate identity loss.** Of 11 uniquely matched first hits only
+   three remained on target at the last shuffle sample. Replay crossings,
+   occlusions and changed surroundings with independent identities. Count
+   wrong associations separately from abstentions and explicit reacquisition.
+   Preserve the fixed-endpoint and lost-target controls.
+2. **P0-B/C: reduce time spent chasing obsolete positions.** On A2, 35/50
+   candidate drag requests led to re-observation without a mouse-down.
+   In replay, 26 of those start patches changed within one second. Log
+   the actual rejection stage, not just the retry count. Compare decision age,
+   confirmed strokes, time to the next effective action and image cost on
+   moving and stationary surfaces. Do not relax preflight or replay input.
+   Recover the previous build's 4/5 passes on fresh matched trials.
+3. **P1-A: test approach before release.** No live E4 grasp reached the
+   transport stage. Measure relative motion of the handle and intended
+   target, confirm alignment before a bounded cue wait, then verify grasp,
+   lift and placement independently. Keep the conditional input fail-closed.
+   P1-B and P2 still depend on the original promotion gates above.
 
 ---
 

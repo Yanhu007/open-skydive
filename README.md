@@ -205,8 +205,9 @@ do not establish a repeatable speedup on correct answers. Both features remain o
 The [visual reliability plan](./docs/design/implementation-roadmap.md#visual-reliability-plan)
 tracks the remaining acceptance gates and the first changes for
 [late tracking decisions](./docs/research/miniskydive-realtime-comparison.md#decision-age-audit).
-The [latest matched comparison](./docs/research/miniskydive-realtime-comparison.md#final-matched-text-comparison)
-separates time to results from reaction time on jointly correct answers.
+The [latest matched comparison](./docs/research/miniskydive-realtime-comparison.md#live-handoff-comparison)
+found more correct A1 picks than `main`, but only two jointly correct
+rounds, fewer A2 passes than the previous visual build and no E4 placement.
 
 | Benchmark Suite | Scope | Verified Baseline (`gpt-6.1-terra`) |
 | --- | --- | --- |
