@@ -11,15 +11,14 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use skydive_copilot::{
-    ConversationPrefix, CopilotResponsesClient, StaticTokenProvider, StreamedTurnItem,
-    TemporalVisionBundle,
+    ConversationPrefix, CopilotResponsesClient, StreamedTurnItem, TemporalVisionBundle, standalone,
 };
 use skydive_platform::speech::{
     FRAME_MS, RecognitionQueue, SpeechEvent, SpeechStream, Transcript, is_stop_directive,
 };
 use skydive_platform::{ClientExecutor, CoordinateMapper, ExecutorConfig, ExecutorStatus};
 use skydive_proto::{
-    ClientEvent, ExecutionMode, HostAuthLease, PassiveWaitTiming, PassiveWaitTrigger, ServerEvent,
+    ClientEvent, ExecutionMode, PassiveWaitTiming, PassiveWaitTrigger, ServerEvent,
 };
 use skydive_server::{
     CopilotTurnRunner, SessionActor, SessionConfig, SessionMetrics, TurnFuture, TurnPolicy,
@@ -768,16 +767,7 @@ async fn run_cases(
         return Err("--runs must be between 1 and 100".into());
     }
     let provider = if live {
-        let token = std::env::var("SKYDIVE_COPILOT_TOKEN")
-            .ok()
-            .filter(|t| !t.trim().is_empty())
-            .ok_or("SKYDIVE_COPILOT_TOKEN is required for --live")?;
-        Some(Arc::new(StaticTokenProvider::from_lease(HostAuthLease {
-            bearer_token: token,
-            profile_generation: 1,
-            expires_at_unix_ms: u64::MAX,
-            endpoint: std::env::var("SKYDIVE_COPILOT_ENDPOINT").ok(),
-        })))
+        Some(standalone::provider().await.map_err(|e| e.to_string())?)
     } else {
         None
     };

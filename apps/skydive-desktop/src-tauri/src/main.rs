@@ -12,14 +12,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use microphone::Microphone;
-use skydive_copilot::{CopilotResponsesClient, StaticTokenProvider};
+use skydive_copilot::{CopilotResponsesClient, standalone};
 use skydive_desktop::{DesktopSessionController, DesktopTasks, DesktopUiEvent};
 use skydive_platform::{
     AccessibilityProvider, ClientExecutor, CoordinateMapper, ExecutorConfig, ExecutorEvent,
     InputInjector, ScreenCaptureProvider, SessionRecorder, SessionTraceLogger, SyntheticEventTag,
     TraceRecord, current_unix_ms, sanitize_command_for_log,
 };
-use skydive_proto::{ApprovalScope, CursorSpeed, ExecutionMode, HostAuthLease};
+use skydive_proto::{ApprovalScope, CursorSpeed, ExecutionMode};
 use skydive_server::{CopilotTurnRunner, TurnRunner};
 use tauri::{Emitter as _, Manager as _, State};
 #[cfg(target_os = "macos")]
@@ -108,17 +108,10 @@ fn parse_speed(s: &str) -> CursorSpeed {
     }
 }
 
-fn build_client() -> Result<CopilotResponsesClient, String> {
-    let token = std::env::var("SKYDIVE_COPILOT_TOKEN")
-        .ok()
-        .filter(|t| !t.trim().is_empty())
-        .ok_or("Configure SKYDIVE_COPILOT_TOKEN to run desktop tasks")?;
-    let provider = Arc::new(StaticTokenProvider::from_lease(HostAuthLease {
-        bearer_token: token,
-        profile_generation: 1,
-        expires_at_unix_ms: u64::MAX,
-        endpoint: std::env::var("SKYDIVE_COPILOT_ENDPOINT").ok(),
-    }));
+async fn build_client() -> Result<CopilotResponsesClient, String> {
+    let provider = standalone::provider()
+        .await
+        .map_err(|err| err.to_string())?;
     CopilotResponsesClient::new(provider).map_err(|err| err.to_string())
 }
 
@@ -193,7 +186,7 @@ fn main() {
     let client = if opts.overlay_daemon {
         Err("Overlay daemon is display only".to_owned())
     } else {
-        build_client()
+        rt.block_on(build_client())
     };
     let _keepalive = client.as_ref().ok().and_then(|client| {
         let _enter = rt.enter();

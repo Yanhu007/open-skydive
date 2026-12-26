@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use skydive_copilot::{CopilotResponsesClient, StaticTokenProvider};
+use skydive_copilot::{CopilotResponsesClient, TokenProvider, standalone};
 use skydive_lab::bench_speed::run_offline_speed_benchmark;
 use skydive_lab::comparison::{Verdict, compare_desktop};
 use skydive_lab::grounding::{
@@ -33,7 +33,7 @@ use skydive_platform::windows_hook::Win32PhysicalInputMonitor as PhysicalInputMo
 use skydive_platform::{
     CoordinateMapper, DisplayInfo, InputInjector, PlatformError, SyntheticEventTag,
 };
-use skydive_proto::{CommandBody, HostAuthLease, MouseButton};
+use skydive_proto::{CommandBody, MouseButton};
 use skydive_server::{CopilotTurnRunner, ScriptedTurnRunner, TurnRunner};
 
 #[tokio::main]
@@ -216,21 +216,11 @@ async fn run_eval_waa(args: &[String]) {
     let count = limit.map_or(specs.len(), |l| l.min(specs.len()));
     let mut outcomes = Vec::with_capacity(count);
     let controls = WaaControls::default();
-    let provider = live.then(|| {
-        let token = std::env::var("SKYDIVE_COPILOT_TOKEN")
-            .ok()
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| {
-                eprintln!("error: SKYDIVE_COPILOT_TOKEN must be set for --live");
-                std::process::exit(1);
-            });
-        Arc::new(StaticTokenProvider::from_lease(HostAuthLease {
-            bearer_token: token,
-            profile_generation: 1,
-            expires_at_unix_ms: u64::MAX,
-            endpoint: std::env::var("SKYDIVE_COPILOT_ENDPOINT").ok(),
-        }))
-    });
+    let provider = if live {
+        Some(live_provider().await)
+    } else {
+        None
+    };
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     let tag = SyntheticEventTag::for_current_process();
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -455,6 +445,13 @@ async fn run_system_benchmarks() {
     println!("  [6] Local Sidecar TTFA Overhead : {ttfa_dur:?}");
 }
 
+async fn live_provider() -> Arc<dyn TokenProvider> {
+    standalone::provider().await.unwrap_or_else(|err| {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    })
+}
+
 async fn run_eval_grounding(args: &[String]) {
     let mut dataset_path: Option<PathBuf> = None;
     let mut images_dir = PathBuf::from(".");
@@ -493,16 +490,7 @@ async fn run_eval_grounding(args: &[String]) {
             }
         };
         if live {
-            let Ok(token) = std::env::var("SKYDIVE_COPILOT_TOKEN") else {
-                eprintln!("error: SKYDIVE_COPILOT_TOKEN must be set for --live");
-                std::process::exit(1);
-            };
-            let provider = Arc::new(StaticTokenProvider::from_lease(HostAuthLease {
-                bearer_token: token,
-                profile_generation: 1,
-                expires_at_unix_ms: u64::MAX,
-                endpoint: std::env::var("SKYDIVE_COPILOT_ENDPOINT").ok(),
-            }));
+            let provider = live_provider().await;
             let client = Arc::new(
                 CopilotResponsesClient::new(provider).expect("failed to build Copilot client"),
             );

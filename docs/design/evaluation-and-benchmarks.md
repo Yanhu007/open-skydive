@@ -237,7 +237,7 @@ cargo run -p skydive-lab --bin skydive-lab -- bench-realtime --runs 5
 # Matched text-only controls for pre-action readiness and delayed results
 cargo run -p skydive-lab --bin skydive-lab -- bench-realtime --readiness --runs 2
 
-# Same fixtures, actual Copilot model (requires SKYDIVE_COPILOT_TOKEN)
+# Same fixtures, actual Copilot model (saved login or SKYDIVE_COPILOT_TOKEN)
 cargo run -p skydive-lab --bin skydive-lab -- bench-realtime --runs 5 --live
 
 # Local whisper.cpp on recorded audio; add --live to also use the real task model
@@ -249,6 +249,9 @@ not a reproduction of Skydive-Arena. Use the same model, transport, network and
 recordings across profiles. Each scenario/seed pair shares one track across all six
 profiles, whose execution order rotates each round. Each trial gets a new task and
 world. Only the upstream client pool is reused within a scenario/profile.
+For `--live`, resolve [standalone credentials](../../README.md#standalone-copilot-sign-in)
+before starting the fixture timer. A shared credential provider does not
+share a connection across profiles. Unattended runs never start a device flow.
 
 | Scenario | Independent success condition |
 | --- | --- |

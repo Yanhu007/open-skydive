@@ -1,24 +1,19 @@
 //! One-command CLI for live testing `open-skydive`:
-//! - `skydive-cli login [--client-id <id>]` (GitHub OAuth Device Code -> Copilot session token)
+//! - `skydive-cli login [--client-id <id>]` / `logout` (OS-protected standalone login)
 //! - `skydive-cli inspect` (live multi-DPI topology + desktop WebP capture + frontmost inspect)
 //! - `skydive-cli run "<goal>" [--dry-run] [--max-steps 30]` (live multi-step desktop execution)
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
-use skydive_copilot::{
-    CopilotResponsesClient, DevicePollStatus, GitHubDeviceAuthClient, StaticTokenProvider,
-};
+use skydive_copilot::{AuthError, CopilotResponsesClient, standalone};
 use skydive_mcp::{ComputerTaskArgs, McpBackend as _, SidecarMcpBackend};
 use skydive_platform::{
     AccessibilityProvider, CoordinateMapper, InputInjector, ScreenCaptureProvider,
     SettlementDetector, SyntheticEventTag, build_screen_frame_payload,
 };
-use skydive_proto::{CursorSpeed, ExecutionMode, HostAuthLease};
+use skydive_proto::{CursorSpeed, ExecutionMode};
 use skydive_server::{CopilotTurnRunner, ScriptedTurnRunner, TurnRunner};
-
-const DEFAULT_OAUTH_CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -33,9 +28,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
 
     match sub.as_str() {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         "login" => rt.block_on(cmd_login(&args)),
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        "logout" => {
+            if !args.is_empty() {
+                return Err("logout takes no arguments".into());
+            }
+            match rt.block_on(standalone::forget()) {
+                Ok(()) => println!("Removed the saved open-skydive login."),
+                Err(AuthError::NotSignedIn) => println!("No saved open-skydive login."),
+                Err(err) => return Err(err.into()),
+            }
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        "login" | "logout" => Err("OS login storage requires macOS or Windows. Set SKYDIVE_COPILOT_TOKEN for this platform.".into()),
         "inspect" => cmd_inspect(),
-        "doctor" => cmd_doctor(&args),
+        "doctor" => rt.block_on(cmd_doctor(&args)),
         "notes" => cmd_notes(&args),
         "run" => cmd_run(rt.handle(), &args),
         _ => {
@@ -49,6 +59,7 @@ fn print_usage() {
     println!("open-skydive live test CLI");
     println!("Usage:");
     println!("  skydive-cli login [--client-id <id>]");
+    println!("  skydive-cli logout");
     println!("  skydive-cli inspect");
     println!("  skydive-cli doctor [--write-readiness <path>]");
     println!("  skydive-cli notes [list | add <app> <note> | remove <app>]");
@@ -56,7 +67,7 @@ fn print_usage() {
 }
 
 #[allow(clippy::too_many_lines)]
-fn cmd_doctor(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+async fn cmd_doctor(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut readiness_out: Option<std::path::PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
@@ -143,10 +154,19 @@ fn cmd_doctor(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 .iter()
                 .any(|k| k == spec.preset.api_key_env)
         {
-            problems.push(format!(
-                "Environment variable `{}` is not set for `{selected_model}`",
-                spec.preset.api_key_env
-            ));
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            let saved = spec.preset.kind == skydive_copilot::ProviderKind::Copilot
+                && std::env::var_os("SKYDIVE_COPILOT_ENDPOINT").is_none()
+                && std::env::var_os("SKYDIVE_COPILOT_TOKEN").is_none()
+                && standalone::has_login().await?;
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            let saved = false;
+            if !saved {
+                problems.push(format!(
+                    "Environment variable `{}` is not set for `{selected_model}`",
+                    spec.preset.api_key_env
+                ));
+            }
         }
     }
 
@@ -192,20 +212,30 @@ fn cmd_notes(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 async fn cmd_login(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let mut client_id = DEFAULT_OAUTH_CLIENT_ID.to_owned();
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--client-id" && i + 1 < args.len() {
-            client_id.clone_from(&args[i + 1]);
-            i += 2;
-        } else {
-            i += 1;
+    use skydive_copilot::{DevicePollStatus, GitHubDeviceAuthClient};
+    use std::time::{Duration, Instant};
+
+    let client_id = match args {
+        [] => "Iv1.b507a08c87ecfe98",
+        [flag, id] if flag == "--client-id" && !id.trim().is_empty() => id.as_str(),
+        _ => return Err("Usage: skydive-cli login [--client-id <id>]".into()),
+    };
+    match standalone::saved_provider().await {
+        Ok(_) if args.is_empty() => {
+            println!("Reused the saved open-skydive login. Copilot access verified.");
+            return Ok(());
         }
+        Ok(_) => return Err("Run `skydive-cli logout` before changing the OAuth client.".into()),
+        Err(AuthError::NotSignedIn) => {}
+        Err(err) => return Err(err.into()),
     }
 
     let auth = GitHubDeviceAuthClient::new()?;
-    let prompt = auth.request_device_code(&client_id).await?;
+    let prompt = auth.request_device_code(client_id).await?;
+    let issued = Instant::now();
+    println!("After approval, open-skydive will save this login in your OS credential store.");
     println!(
         "Open {} and enter code: {}",
         prompt.verification_uri, prompt.user_code
@@ -214,8 +244,11 @@ async fn cmd_login(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut poll_secs = prompt.interval.max(5);
     loop {
         tokio::time::sleep(Duration::from_secs(poll_secs)).await;
+        if issued.elapsed().as_secs() >= prompt.expires_in {
+            return Err("Device authorization expired. Run `skydive-cli login` again.".into());
+        }
         match auth
-            .poll_oauth_token(&client_id, &prompt.device_code)
+            .poll_oauth_token(client_id, &prompt.device_code)
             .await?
         {
             DevicePollStatus::AuthorizationPending => {}
@@ -223,22 +256,10 @@ async fn cmd_login(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 poll_secs += 5;
             }
             DevicePollStatus::Authorized(oauth_token) => {
-                let lease = auth.exchange_copilot_token(&oauth_token, 1).await?;
-                println!("Authorized! Set in your current shell (not saved to disk):");
-                #[cfg(target_os = "windows")]
-                {
-                    println!("  $env:SKYDIVE_COPILOT_TOKEN = \"{}\"", lease.bearer_token);
-                    if let Some(ep) = lease.endpoint {
-                        println!("  $env:SKYDIVE_COPILOT_ENDPOINT = \"{ep}\"");
-                    }
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    println!("  export SKYDIVE_COPILOT_TOKEN=\"{}\"", lease.bearer_token);
-                    if let Some(ep) = lease.endpoint {
-                        println!("  export SKYDIVE_COPILOT_ENDPOINT=\"{ep}\"");
-                    }
-                }
+                standalone::remember(oauth_token).await?;
+                println!(
+                    "Copilot access verified. Saved login; remove it with `skydive-cli logout`."
+                );
                 return Ok(());
             }
         }
@@ -380,18 +401,15 @@ fn cmd_run(rt: &tokio::runtime::Handle, args: &[String]) -> Result<(), Box<dyn s
         return Err("missing goal string (e.g. `skydive-cli run \"Open Calculator\"`)".into());
     }
 
-    let runner: Arc<dyn TurnRunner> = if let Ok(token) = std::env::var("SKYDIVE_COPILOT_TOKEN") {
-        let provider = Arc::new(StaticTokenProvider::from_lease(HostAuthLease {
-            bearer_token: token,
-            profile_generation: 1,
-            expires_at_unix_ms: u64::MAX,
-            endpoint: std::env::var("SKYDIVE_COPILOT_ENDPOINT").ok(),
-        }));
-        let client = CopilotResponsesClient::new(provider)?;
-        Arc::new(CopilotTurnRunner::new(client))
-    } else {
-        println!("SKYDIVE_COPILOT_TOKEN not set; running offline scripted dry runner.");
-        Arc::new(ScriptedTurnRunner::default())
+    let runner: Arc<dyn TurnRunner> = match rt.block_on(standalone::provider()) {
+        Ok(provider) => Arc::new(CopilotTurnRunner::new(CopilotResponsesClient::new(
+            provider,
+        )?)),
+        Err(AuthError::NotSignedIn) => {
+            println!("No standalone login; running offline scripted dry runner.");
+            Arc::new(ScriptedTurnRunner::default())
+        }
+        Err(err) => return Err(err.into()),
     };
 
     let tag = SyntheticEventTag::for_current_process();

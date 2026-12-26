@@ -7,6 +7,7 @@ pub mod device_auth;
 pub mod kv_cache;
 pub mod providers;
 pub mod sse;
+pub mod standalone;
 pub mod stream_guard;
 
 pub use auth::{
@@ -310,6 +311,59 @@ mod tests {
             provider.acquire_for_request().await,
             Err(AuthError::Revoked(3))
         ));
+    }
+
+    #[tokio::test]
+    async fn device_login_requires_a_usable_lease_and_refreshes_before_expiry() {
+        use std::sync::Arc;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let api = GitHubDeviceAuthClient::with_bases(&base, &base).unwrap();
+        let server = tokio::spawn(async move {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            for (token, expiry) in [
+                ("", now + 600),
+                ("expired", now - 1),
+                ("first", now + 30),
+                ("renewed", now + 600),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                assert!(request.starts_with(b"GET /copilot_internal/v2/token "));
+                let body = format!(r#"{{"token":"{token}","expires_at":{expiry}}}"#);
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        assert!(matches!(
+            api.exchange_copilot_token("fixture", 1).await,
+            Err(AuthError::AcquisitionFailed(_))
+        ));
+        assert!(matches!(
+            api.exchange_copilot_token("fixture", 1).await,
+            Err(AuthError::Expired)
+        ));
+        let provider = HostRpcTokenProvider::new(Arc::new(move || {
+            let api = api.clone();
+            Box::pin(async move { api.exchange_copilot_token("fixture", 1).await })
+        }));
+        for expected in ["first", "renewed", "renewed"] {
+            let token = provider.acquire_for_request().await.unwrap();
+            assert_eq!(token.bearer_secret(), expected);
+        }
+        server.await.unwrap();
     }
 
     #[tokio::test]

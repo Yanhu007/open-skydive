@@ -119,6 +119,7 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
   - [x] Implement near-target interactive `GuardianCard` (`Approve Once` / `Session` / `Cancel`) and per-annotation `dismissAnnotation(id)` support.
 - [x] **8.3 Standalone Device Code Login UX**
   - [x] Present GitHub Device Code `user_code` and one-click `verification_uri` launch banner in HUD (`DeviceCodePrompt`).
+  - [x] Reuse an explicitly approved [standalone login](../../README.md#standalone-copilot-sign-in) through macOS Keychain or Windows Credential Manager. Refresh API leases in memory, refuse endpoint overrides without explicit credentials and support local logout.
 
 ### Stage 9 — `skydive-lab` Acceptance Benchmarks, macOS Native Backend & Community Eval Suites (`79c6550` .. `4992e12`)
 > Pass all six objective acceptance criteria, deliver real-device macOS native support, and establish Windows / macOS / Linux (`OSWorld-Verified`) baselines.

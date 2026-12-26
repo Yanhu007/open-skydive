@@ -131,9 +131,8 @@ cargo test --workspace
 # 2. Check local multi-DPI topology, capture, and IUIAutomation inspection
 cargo run -p skydive-mcp --bin skydive-cli -- inspect
 
-# 3. Acquire a request-scoped GitHub Copilot token (Device Code, never saved to disk)
+# 3. Sign in once. A later login checks and reuses the saved authorization.
 cargo run -p skydive-mcp --bin skydive-cli -- login
-# Set $env:SKYDIVE_COPILOT_TOKEN in your current shell
 
 # 4. Launch the dual-window Tauri v2 desktop app (HUD pill + click-through GPU overlay)
 cargo run -p skydive-desktop --bin skydive-desktop
@@ -141,6 +140,27 @@ cargo run -p skydive-desktop --bin skydive-desktop
 # 5. Or run a recorded one-shot desktop task from the CLI
 cargo run -p skydive-desktop --bin skydive-desktop -- --goal "Open Calculator and compute 15 * 24" --record-video --exit-on-done
 ```
+
+### Standalone Copilot sign-in
+
+`skydive-cli login` saves the approved GitHub device authorization in
+macOS Keychain or Windows Credential Manager, **not** a shell export.
+The CLI, standalone desktop and explicit `skydive-lab --live` runs reuse
+it. Copilot API leases stay in memory and refresh on demand starting
+60 seconds before expiry. The OS may ask you to allow access for a new
+or rebuilt executable. Offline lab runs do not read the saved login.
+
+Use `skydive-cli logout` to remove this application's saved login. Stop
+running clients before switching accounts; a previously issued lease can
+remain usable until refresh. To revoke the grant at GitHub, use GitHub's
+authorized applications settings. If the grant expires or is revoked,
+run `logout` and then `login` again.
+
+An explicit `SKYDIVE_COPILOT_TOKEN` takes precedence. Custom
+`SKYDIVE_COPILOT_ENDPOINT` values require an explicit token; the saved
+authorization is never paired with an environment endpoint. The remote
+server, MCP and host delegation do not inherit this login. Use the
+environment or host credentials for those clients and on other platforms.
 
 ### Optional local voice input
 

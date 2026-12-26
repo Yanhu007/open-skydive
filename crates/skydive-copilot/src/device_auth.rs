@@ -172,6 +172,7 @@ impl GitHubDeviceAuthClient {
         let resp = self
             .http
             .get(&url)
+            .timeout(std::time::Duration::from_secs(30))
             .header(ACCEPT, "application/json")
             .header(USER_AGENT, "open-skydive")
             .header(AUTHORIZATION, format!("token {github_oauth_token}"))
@@ -194,6 +195,7 @@ impl GitHubDeviceAuthClient {
         let token = body
             .get("token")
             .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| {
                 AuthError::AcquisitionFailed(
                     "missing `token` in Copilot exchange response".to_owned(),
@@ -204,6 +206,10 @@ impl GitHubDeviceAuthClient {
             .get("expires_at")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0);
+        let expires_at_unix_ms = expires_at_sec.saturating_mul(1_000);
+        if expires_at_unix_ms <= current_unix_ms() {
+            return Err(AuthError::Expired);
+        }
         let endpoint = body
             .get("endpoints")
             .and_then(|e| e.get("api"))
@@ -214,7 +220,7 @@ impl GitHubDeviceAuthClient {
         Ok(HostAuthLease {
             bearer_token: token,
             profile_generation,
-            expires_at_unix_ms: expires_at_sec.saturating_mul(1_000),
+            expires_at_unix_ms,
             endpoint,
         })
     }
