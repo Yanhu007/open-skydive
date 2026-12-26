@@ -292,7 +292,9 @@ and recovery context. `minimal_effort` requests `none` on routine static turns,
 `instant_router` enables deterministic routing, and
 `selective_verification` challenges unverified completion after selected mutations.
 `adaptive` combines the first two changes on static turns and verification, not
-routing. It keeps temporal context on dynamic turns. Without visual
+routing. Both verification profiles can
+[continue a check](protocol-and-host-integration.md#continuing-a-result-check)
+after one acknowledged read. Adaptive keeps temporal context on dynamic turns. Without visual
 controls, if an ordinary moving-screen request produces no parsed command
 for 12 seconds, only `adaptive` drops it and
 requests a fresh observation once. Static images, speech anchors, inspection,
@@ -383,6 +385,31 @@ Offline cold/warm labels denote order, not network connections.
   watermark. It excludes VAD detection and remote transport. `local_ack` is successful
   executor return from a mutation, not batch settlement or a WebSocket round trip.
   Visual confirmation requires a later frame with the expected result.
+- `samples[].decisions` records the runner's current WebP **before** each
+  decision: `at_us`, effort, previous keyframe age when present, preview
+  count, crop presence and whether the rendered confirmation is visible.
+  No image contents are logged. A matching dispatched command adds its
+  `batch_seq` and `done` indicates a dispatched terminal, not a proposal
+  withheld by the actor. A null batch can also mean interruption or an
+  invalid response. This measures the runner input, not network delivery
+  or model recognition. The live fixture includes a local decode in its
+  timer. `calls.requests` still charges attempts interrupted before the
+  runner starts.
+- For tasks requiring visual confirmation (all except `stop` and `route`),
+  `passed` also requires the confirmation in the **current full frame of
+  the decision that sent `done`**. A preview, earlier observation or final
+  executor capture cannot supply it. The input identity includes this
+  oracle revision; rerun the baseline rather than pairing with older reports.
+  `visible_result` timestamps the fixture capture, `result_request` the
+  first decision with that evidence. `visible_result_to_request` measures
+  the gap. `result_request_to_completion` is reported only on successful
+  timed tasks.
+- `waits_on_result` joins wait-only batches to their **source** decision
+  with a visible result. A wait that first reveals the result is not one
+  of them. Explicitly requested waiting can still be correct. Count
+  `verification_challenges` (withheld edit or gesture completions) and
+  `verification_followups` (continued checks on another observation)
+  separately from retries. They are not extra charges to add to `requests`.
 - `samples[].passive_waits` lists the batch sequence and [local observation
   timing](protocol-and-host-integration.md#23-interrupting-a-turn) for each
   published wait-only batch. `summaries`, `by_scenario` and `compare-desktop`

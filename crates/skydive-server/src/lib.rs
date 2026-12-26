@@ -589,6 +589,18 @@ mod tests {
             };
             assert_eq!(updates.len(), 1);
             assert_eq!(updates[0].command, Some(expected));
+            if matches!(updates[0].command, Some(CommandBody::Inspect)) {
+                client
+                    .send_event(ClientEvent::ComputerInspectResult {
+                        id: updates[0].id.clone(),
+                        frontmost_app: "Document".into(),
+                        window_bounds: RectPx::default(),
+                        focused_element: None,
+                        interactive_nodes: vec![],
+                    })
+                    .await
+                    .unwrap();
+            }
             turn.commands
                 .send(StreamedTurnItem::Completed {
                     ttft_ms: 8,
@@ -943,6 +955,127 @@ mod tests {
                 let metrics = task.await.unwrap();
                 assert_eq!(metrics.fresh_retries, 1);
                 assert_eq!(metrics.retries, usize::from(at != 20));
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_read_requested_by_the_verifier_continues_the_same_check() {
+            for (policy, visual, read) in [
+                (TurnPolicy::Adaptive, false, CommandBody::Sleep { ms: 150 }),
+                (
+                    TurnPolicy::SelectiveVerification,
+                    false,
+                    CommandBody::Inspect,
+                ),
+                (TurnPolicy::Adaptive, true, CommandBody::Sleep { ms: 150 }),
+            ] {
+                let (mut client, mut turns, task) = start_watch_test(visual, policy).await;
+                let action = turns.recv().await.unwrap();
+                let edit = CommandBody::Text {
+                    content: "Note".into(),
+                };
+                action.emit(edit.clone()).await;
+                finish_one(&mut client, action, edit, 40).await;
+                let done = CommandBody::Done {
+                    summary: "Saved".into(),
+                };
+                let first = turns.recv().await.unwrap();
+                first.emit(done.clone()).await;
+                first.finish();
+                if visual {
+                    reply_to_refresh(&mut client, 60).await;
+                }
+                let check = turns.recv().await.unwrap();
+                assert_eq!(check.effort, ReasoningEffort::Medium);
+                check.emit(read.clone()).await;
+                if !visual && matches!(read, CommandBody::Sleep { .. }) {
+                    check.emit(done.clone()).await;
+                }
+                finish_with_observation(
+                    &mut client,
+                    check,
+                    read.clone(),
+                    frame(80, 1),
+                    vec![],
+                    None,
+                )
+                .await;
+                let result = turns.recv().await.unwrap();
+                assert_eq!(result.effort, ReasoningEffort::Medium);
+                assert!(!result.observation.fast_watch);
+                let context = result.observation.inspect_summary.as_deref().unwrap();
+                assert!(context.contains("Verify the result"));
+                if read == CommandBody::Inspect {
+                    assert!(context.contains("Document"));
+                }
+                result.emit(done.clone()).await;
+                assert!(matches!(
+                    timeout(Duration::from_secs(1), client.recv_event()).await.unwrap(),
+                    Some(ServerEvent::ComputerCommands { updates, .. })
+                        if updates[0].command.as_ref() == Some(&done)
+                            && updates[0].input_video_capture_ntp_ms == 80
+                ));
+                client.send_event(ClientEvent::SessionStop).await.unwrap();
+                let counts = task.await.unwrap();
+                assert_eq!((counts.requests, counts.verification_challenges), (4, 1));
+                assert_eq!(counts.verification_followups, 1);
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_review_cannot_carry_over_stale_evidence_or_another_edit() {
+            for (at, generation, another_command) in [
+                (40, 1, None),
+                (60, 2, None),
+                (60, 1, Some(CommandBody::Press { key: "Tab".into() })),
+                (60, 1, Some(CommandBody::Sleep { ms: 150 })),
+            ] {
+                let (mut client, mut turns, task) =
+                    start_watch_test(false, TurnPolicy::Adaptive).await;
+                let action = turns.recv().await.unwrap();
+                let edit = CommandBody::Press { key: "Tab".into() };
+                action.emit(edit.clone()).await;
+                finish_one(&mut client, action, edit, 40).await;
+                let done = CommandBody::Done {
+                    summary: "Ready".into(),
+                };
+                let first = turns.recv().await.unwrap();
+                first.emit(done.clone()).await;
+                first.finish();
+                let check = turns.recv().await.unwrap();
+                let wait = CommandBody::Sleep { ms: 150 };
+                check.emit(wait.clone()).await;
+                finish_with_observation(
+                    &mut client,
+                    check,
+                    wait,
+                    frame(at, generation),
+                    vec![],
+                    None,
+                )
+                .await;
+                if let Some(command) = another_command {
+                    let correction = turns.recv().await.unwrap();
+                    correction.emit(command.clone()).await;
+                    finish_one(&mut client, correction, command, 80).await;
+                }
+                let next = turns.recv().await.unwrap();
+                next.emit(done).await;
+                next.finish();
+                let recheck = timeout(Duration::from_secs(1), turns.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(recheck.effort, ReasoningEffort::Medium);
+                assert!(
+                    recheck
+                        .observation
+                        .inspect_summary
+                        .unwrap()
+                        .contains("Verify the result")
+                );
+                client.send_event(ClientEvent::SessionStop).await.unwrap();
+                assert_eq!(task.await.unwrap().verification_challenges, 2);
             }
         }
 

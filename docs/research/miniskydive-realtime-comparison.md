@@ -1816,3 +1816,171 @@ indexed text entry. Stable same-app input and semantic writes remained
 available. These are controlled regressions, not a native rerun. Same-app
 dialogs, physical takeover latency on hardware, real microphone/ASR and
 Windows native acceptance remain unverified.
+
+### When the result is already on screen
+
+**2026-12-26.** The four long tails in the [previous run](#live-readiness-and-macos-audit)
+are not evidence of a single cause. Both `current_frame` trials had **zero**
+in-turn retries. The two adaptive trials had two and three. Those counts
+alone cannot identify what was in a request or why it was retried.
+
+**Measure before attributing.** A local capture, a request containing the
+result and a dispatched `done` are different events. In particular the
+executor takes another screenshot *after* `done`. In an overlay control
+the fixture produced the result and the final screenshot showed it, yet
+the deciding request could not see it. The executor returned `Completed`;
+the [replay oracle](../design/evaluation-and-benchmarks.md#matched-realtime-replay)
+now rejects that attempt and records no successful completion time. Decode
+the current WebP at the runner boundary, not the previous image or crop.
+Keep this check in the isolated fixture, never in the product's decision
+logic. The model gets no success flag.
+
+**Reproduced a loop.** After an edit, the selective and adaptive policies
+withheld `done` for a deliberate check. When that check asked to wait or
+inspect, a successful command result reset reasoning to routine but left
+verification pending. The next `done` was challenged as if the verifier had
+never asked to see that screen. In adaptive mode the intervening request
+could use `none` effort with no previous image. Replacing `sleep` with
+`inspect` reproduced the extra request without a wait deadline.
+
+The [fix](../design/protocol-and-host-integration.md#continuing-a-result-check)
+continues the **same** deliberate check on one newer, matching observation.
+The new decision can still wait, inspect, correct an edit or reject the
+result. Neither delivery nor time passing is proof of success. No model,
+polling interval, default policy or gesture checkpoint changed.
+
+**Controlled counterfactual.** Run both binaries against a loopback SSE
+endpoint with the five text fixtures, one cold round and all six profiles.
+The endpoint checked the vision header and decoded the first high-detail
+WebP in the actual request independently of the runner probe. It waited
+for an enabled control and clicked once. After confirmation it followed
+the response rules below. In the repeated-read condition, the endpoint
+asked for one more wait whenever called again with the same completed
+step history. A new step and visible confirmation elicited `done`. No
+rule used a build ID, profile, seed or scenario name.
+
+These are **scripted** outcomes, not model accuracy. Each row covers the
+ten affected-profile inputs (five per profile). Counts include the first
+request, all retries and unsuccessful attempts. Images are request parts.
+
+| Response after visible confirmation | Verified before / after | Requests before / after | Images before / after |
+| --- | ---: | ---: | ---: |
+| Confirm immediately, including on review | 10 / 10 | 40 / 40 | 59 / 59 |
+| Wait once before proposing completion | 10 / 10 | 50 / 50 | 59 / 59 |
+| First review asks for a wait | 10 / 10 | 60 / 50 | 79 / 69 |
+| First review asks for inspection | 10 / 10 | 60 / 50 | 99 / 79 |
+| Every repeated decision asks for a wait | 0 / 10 | 220 / 50 | 239 / 69 |
+| Always wait, never declare completion | 0 / 0 | 120 / 120 | 129 / 129 |
+
+The one-read cases saved **one request per affected trial**, with the
+same number of deliberate decisions. In the loop, all ten earlier
+trials hit the step cap. The other four profiles retained their response
+sequences in all 120 comparisons. All 30 never-finish controls in each
+arm exhausted their budgets rather than receiving an invented success.
+There were no incorrect, stale or duplicate inputs in either arm.
+The endpoint and runner agreed on result visibility on 1,110 requests
+before and 920 after. A visible result in a request says nothing about
+whether a real model recognizes it.
+
+The ordinary offline pixel policy never needed this continuation. With
+`bench-realtime --readiness --runs 2`, both arms passed 60/60 with 200
+requests and 292 image parts each. The paired verdict was `INCONCLUSIVE`.
+The candidate also passed 60/60 with visual controls and 36/36 on the
+separate default replay. These exercises do not test native apps or ASR.
+
+**Does the loop depend on the two-pad drawing?** Reuse the frozen note,
+spreadsheet export and print preview images from the [intermediate screen
+study](#intermediate-screen-study). These are regression inputs, not new
+holdouts. Build the `7185ffd` and changed actors against identical executor
+and transport libraries. Cross each layout with two verification profiles,
+two read commands and five state sequences, alternating build order. The
+offline policy saw the current pixels and its own earlier commands. If called
+again immediately after proposing `done`, it requested another observation.
+The injector checked the exact active control and allowed only one click.
+Require a final confirmed request and application state within seven steps.
+
+| Application state after input | Verified before / after (12 pairs per row) | Requests before / after | Images before / after |
+| --- | ---: | ---: | ---: |
+| Confirmed immediately | 6 / 12 | 138 / 48 | 198 / 72 |
+| Confirmed after 160 ms | 6 / 12 | 138 / 48 | 198 / 72 |
+| Confirmation withdrawn, then restored | 0 / 12 | 144 / 84 | 231 / 144 |
+| Unrelated change, no confirmation | 0 / 0 | 84 / 84 | 88 / 88 |
+| Confirmation withdrawn on the read | 0 / 0 | 96 / 96 | 129 / 132 |
+
+Each layout went from **4/12 to 12/12** on the positive sequences. All
+120 attempts delivered exactly one correct click. Neither build reported
+completion on the 24 negative inputs; the policy never proposed `done`
+on an unconfirmed image. This does not prove the actor could detect a
+fabricated claim. On withdrawal after a wait, the continued adaptive
+check included the changed screen's previous keyframe in three cases.
+That cost **three extra images** on failed tasks. There is no per-success
+denominator in that group, and no reason to turn verification on by default.
+
+#### Paired live result audit
+
+**Verdict: `FAIL` for promotion.** Run `bench-realtime --readiness --runs 2
+--live` with `gpt-6.1-terra` on macOS, without visual controls, extra sampling
+or the watch model. First run the instrumented `7185ffd` policy, then the
+continuation build (binary SHA-256 prefixes `6a3dd0edae04` and `9e270c3c0f37`).
+Both arms use the new oracle and the same input IDs. The earlier 59/60 run
+at `624d664` did not have request-level evidence and is **not** the baseline.
+These are sequential provider windows, not a randomized comparison to `main`.
+
+| Policy build | Path | Verified | Trials waiting on a result | Such waits | Ended >10 s after visible result | Requests / images | Usage reports |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before | Cold | 26/30 | 5 | 45 | 5 | 139 / 212 | 128 |
+| Continued check | Cold | 29/30 | 3 | 24 | 3 | 114 / 188 | 108 |
+| Before | Warm | 30/30 | 2 | 4 | 0 | 93 / 162 | 87 |
+| Continued check | Warm | 30/30 | 2 | 7 | 1 | 99 / 172 | 94 |
+
+The result reached the runner in every trial. In trials with post-result
+waits, the first request carrying the result started **113.9 to 136.3 ms**
+after the fixture saw it. Every such wait ended at its deadline.
+The remaining delay was not a multi-second wait for the first result image.
+All five failures hit the step limit. No incorrect, stale or duplicate
+injection was observed; this is not a native takeover or authorization test.
+
+The old adaptive delayed-toggle cold run withheld four completion proposals
+and executed eight waits on visible confirmation. But **three of the four
+baseline failures had no verification challenge at all**. The new continuation
+ran in only one trial, a warm adaptive quiet-ready input. It still took
+20.80 s from the first result request to completion versus 2.72 s before.
+The candidate had already waited three times before its first challenge.
+The first result request also differed: the baseline supplied a previous
+image, current image and crop; the candidate supplied just the current
+image. Neither the regression nor the four recovered trials can be
+attributed to the fix from these runs.
+
+The [comparator](../design/evaluation-and-benchmarks.md#automatic-desktop-verdict)
+found 25 common cold successes and 30 warm ones. One cold `current_frame`
+quiet-ready input regressed; this lab ablation does not use the changed
+guard. Some cohorts also spent more requests or images per success,
+including warm adaptive quiet-ready (4 to 14 requests, 8 to 16 images).
+First pass and work failed. Safety and both latency gates were inconclusive.
+Incomplete usage and missing provider charges rule out a billing claim.
+
+**Next hypothesis: the first view of a changed screen.** Group by the
+evidence actually present in the **first** result request, not the profile
+name. A task can have more than one later wait.
+
+| First result request | Trials with a later or immediate wait, before | With continued checks |
+| --- | ---: | ---: |
+| Current image only | 7/10 | 5/7 |
+| Previous and current | 0/14 | 0/17 |
+| Previous, current and cursor crop | 0/36 | 0/36 |
+
+This association does not identify the missing signal. Inspection can add
+a crop and change effort; earlier images also change the temporal labels.
+A wait-only step records the status but omits the `sleep` verb. Hold the
+same post-action screen, prior input, clock, effort and connection fixed.
+Vary the previous image, a text-only change description and the receipt
+of a prior wait independently. Include pending, reversed, absent and
+unrelated changes as well as explicit requests to keep waiting.
+
+**Rejected shortcut.** In a separate offline build, always retain an
+available previous frame while adaptive verification is pending. Use the
+three office layouts, immediate and delayed success and a policy that
+already recognizes the result. Both adaptive builds passed 6/6 in 18
+requests, but image parts rose from 24 to 30. The selective controls
+stayed at 6/6, 18 requests and 30 images. The unconditional change is
+not included. Keep single-frame ablation as a diagnostic, not a default.

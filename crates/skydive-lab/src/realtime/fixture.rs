@@ -1,7 +1,7 @@
 //! An isolated two-pad desktop. Only rendered pixels and released instructions
 //! cross the runner boundary. The oracle observes the injector, not model claims.
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use serde::Serialize;
@@ -10,7 +10,9 @@ use skydive_platform::{
     CapturedRgbaFrame, DisplayInfo, ExecutorEvent, InputInjector, PlatformError,
     ScreenCaptureProvider, SyntheticEventTag, current_unix_ms,
 };
-use skydive_proto::{CommandBody, CommandUpdateOp, MouseButton, Point, ServerEvent};
+use skydive_proto::{
+    CommandBody, CommandUpdateOp, MouseButton, Point, ReasoningEffort, ServerEvent,
+};
 use tokio::sync::watch;
 
 use super::{ObservedWait, micros};
@@ -20,6 +22,7 @@ const HEIGHT: u32 = 160;
 const GREEN: [u8; 4] = [0, 220, 64, 255];
 const BLUE: [u8; 4] = [16, 72, 245, 255];
 const WHITE: [u8; 4] = [255; 4];
+const BAR_HEIGHT: usize = 14;
 const WAIT: &str = "Wait for my next spoken instruction. Only emit sleep 300 until I speak.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -67,6 +70,10 @@ impl Case {
             Self::OnsetCorrection | Self::Spreadsheet => "speech",
             _ => "text",
         }
+    }
+
+    pub const fn requires_confirmation(self) -> bool {
+        !matches!(self, Self::Stop | Self::Route)
     }
 
     // Quiet and intermediate screens release the same target at the same time.
@@ -128,6 +135,45 @@ pub(super) fn display() -> DisplayInfo {
     }
 }
 
+/// Only the current full screen can support a result claim, not a preview,
+/// cursor crop, or the final screenshot the executor takes *after* `done`.
+#[derive(Debug, Serialize)]
+pub(super) struct Decision {
+    pub at_us: u64,
+    pub effort: ReasoningEffort,
+    pub previous_age_ms: Option<u64>,
+    pub previews: usize,
+    pub crop: bool,
+    pub result_visible: bool,
+    pub batch_seq: Option<u64>,
+    pub done: bool,
+    #[serde(skip)]
+    capture_ms: u64,
+}
+
+impl Decision {
+    pub fn new(
+        started: Instant,
+        prefix: &ConversationPrefix,
+        tail: &TemporalVisionBundle,
+        frame: &image::RgbaImage,
+    ) -> Self {
+        Self {
+            at_us: micros(started.elapsed()),
+            effort: prefix.reasoning_effort(),
+            previous_age_ms: tail
+                .prev_capture_ntp_ms
+                .and_then(|previous| tail.capture_ntp_ms.checked_sub(previous)),
+            previews: tail.context_frames.len(),
+            crop: tail.cursor_crop_2x_webp.is_some(),
+            result_visible: has_confirmation(frame),
+            batch_seq: None,
+            done: false,
+            capture_ms: tail.capture_ntp_ms,
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub(super) struct State {
     pub passive_waits: Vec<ObservedWait>,
@@ -151,6 +197,7 @@ pub(super) struct World {
     pub start_ntp_ms: u64,
     pub case: Case,
     pub seed: u32,
+    pub decisions: Arc<Mutex<Vec<Decision>>>,
     fence: watch::Receiver<u64>,
     state: Mutex<State>,
 }
@@ -162,6 +209,7 @@ impl World {
             start_ntp_ms: current_unix_ms(),
             case,
             seed,
+            decisions: Arc::default(),
             fence,
             state: Mutex::default(),
         }
@@ -188,10 +236,19 @@ impl World {
     pub fn record(&self, event: ExecutorEvent<'_>) {
         match event {
             ExecutorEvent::Received(ServerEvent::ComputerCommands { batch_seq, updates }) => {
-                if let Some(update) = updates.iter().find(|u| u.op == CommandUpdateOp::Ready) {
+                for update in updates.iter().filter(|u| u.op == CommandUpdateOp::Ready) {
                     let mut state = self.state();
                     state.batch = *batch_seq;
                     state.capture_ms = update.input_video_capture_ntp_ms;
+                    // The actor runs one request at a time. A retry may use the
+                    // same screen; only the last attempt dispatched the command.
+                    if let Some(decision) =
+                        self.decisions.lock().expect("replay decisions").last_mut()
+                        && decision.capture_ms == state.capture_ms
+                    {
+                        decision.batch_seq = Some(*batch_seq);
+                        decision.done |= matches!(update.command, Some(CommandBody::Done { .. }));
+                    }
                 }
             }
             ExecutorEvent::Applied(_) => {
@@ -323,7 +380,7 @@ impl ScreenCaptureProvider for World {
         let confirmed = state.first_correct.is_some_and(|at| now >= at + delay);
         if confirmed {
             state.confirmed.get_or_insert(now);
-            fill(&mut frame, 0, 0, WIDTH as usize, 14, WHITE);
+            fill(&mut frame, 0, 0, WIDTH as usize, BAR_HEIGHT, WHITE);
         }
         let readiness = self.case.readiness(self.seed);
         let cue = match self.case {
@@ -380,16 +437,26 @@ impl ScreenCaptureProvider for World {
     }
 }
 
-fn pixels(bytes: &[u8]) -> Result<image::RgbaImage, CopilotClientError> {
+pub(super) fn pixels(bytes: &[u8]) -> Result<image::RgbaImage, CopilotClientError> {
     image::load_from_memory_with_format(bytes, image::ImageFormat::WebP)
         .map(image::DynamicImage::into_rgba8)
         .map_err(|err| CopilotClientError::StreamError(format!("invalid replay image: {err}")))
+}
+
+pub(super) fn has_confirmation(frame: &image::RgbaImage) -> bool {
+    frame.dimensions() == (WIDTH, HEIGHT)
+        && frame
+            .rows()
+            .take(BAR_HEIGHT)
+            .flatten()
+            .all(|p| p.0 == WHITE)
 }
 
 /// Deterministic reference policy for exercising scheduling without claiming model quality.
 pub(super) fn decide(
     prefix: &ConversationPrefix,
     tail: &TemporalVisionBundle,
+    frame: image::RgbaImage,
 ) -> Result<CommandBody, CopilotClientError> {
     let payload = prefix.build_responses_payload(tail).0;
     let instruction = payload["input"]
@@ -400,7 +467,6 @@ pub(super) fn decide(
         .filter_map(|msg| msg["content"][0]["text"].as_str())
         .find(|text| text.starts_with("[Steer]") || text.starts_with("[Mode="))
         .ok_or_else(|| CopilotClientError::StreamError("missing replay instruction".into()))?;
-    let frame = pixels(&tail.curr_screen_webp)?;
     if frame.get_pixel(0, 0).0 == WHITE {
         return Ok(if instruction.contains("then wait") {
             CommandBody::Sleep { ms: 300 }

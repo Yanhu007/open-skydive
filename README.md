@@ -227,6 +227,10 @@ The [live readiness and macOS audit](./docs/research/miniskydive-realtime-compar
 found a correct visible result without timely completion and a real focus
 change during a click-and-type batch. The executor now requests a new
 observation before sending dependent keyboard input to a different app.
+The [completion study](./docs/research/miniskydive-realtime-comparison.md#when-the-result-is-already-on-screen)
+separates a result in a model request from a later screenshot. A verifier
+that asks for another observation can continue the same check; neither a
+wait nor a changed screen counts as completion.
 
 | Benchmark Suite | Scope | Verified Baseline (`gpt-6.1-terra`) |
 | --- | --- | --- |

@@ -395,6 +395,28 @@ be undone. Physical input remains an independent local stop path. A hard stop is
 before the task publishes its sender is latched during startup. These are ordering
 guarantees, not a network latency bound.
 
+#### Continuing a result check
+
+The adaptive policy and the lab's selective-verification profile still
+withhold the first unverified `done` after an edit or activation. The
+primary can answer the challenge, correct the edit, or request more
+evidence. A leading wait in this check ends the batch even without visual
+controls. Discard speculative commands behind it, including `done`.
+
+For a single nonzero `sleep` or `inspect`, require exactly one successful
+result matching the issued command ID and, for inspection, its matching
+reply. A strictly newer nonempty image on the same display, generation and
+dimensions can continue that check **once**. Keep the verification prompt,
+any inspection context and `medium` effort on the primary. An explicit
+`done` on this request does not need another identical challenge. A read
+receipt alone never completes a task.
+
+An interruption, nack, missing or mismatched result, stale frame, speech
+anchor, new edit or further read cannot reuse that continuation. Ordinary
+waits before a challenge do not qualify. The separate gesture checkpoint,
+same-batch mutation guard, Guardian and step limit still apply. This uses
+existing command results and observations, not a new wire capability.
+
 ### 2.4 Desktop speech and task ownership
 
 The desktop worker owns the only event receiver. CLI goals, HUD input, microphone

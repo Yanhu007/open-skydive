@@ -6,7 +6,7 @@ mod fixture;
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -25,11 +25,11 @@ use skydive_server::{
     CopilotTurnRunner, SessionActor, SessionConfig, SessionMetrics, TurnFuture, TurnPolicy,
     TurnRunner,
 };
-use skydive_transport::{TaskControls, in_memory_pair};
+use skydive_transport::{ServerTransport, TaskControls, TransportError, in_memory_pair};
 use tokio::sync::{mpsc, watch};
 
 use audio::Track;
-use fixture::{Case, World};
+use fixture::{Case, Decision, World};
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -64,9 +64,19 @@ impl Profile {
 }
 
 #[derive(Debug)]
-struct ReplayRunner;
+struct ReplayRunner {
+    upstream: Option<Arc<dyn TurnRunner>>,
+    started: Instant,
+    decisions: Arc<Mutex<Vec<Decision>>>,
+}
 
 impl TurnRunner for ReplayRunner {
+    fn fast_watch_model(&self) -> Option<&str> {
+        self.upstream
+            .as_deref()
+            .and_then(TurnRunner::fast_watch_model)
+    }
+
     fn stream_turn<'a>(
         &'a self,
         prefix: &'a ConversationPrefix,
@@ -75,7 +85,16 @@ impl TurnRunner for ReplayRunner {
     ) -> TurnFuture<'a> {
         Box::pin(async move {
             // No access to future speech, the oracle, or the fixture's application state.
-            let command = fixture::decide(prefix, tail)?;
+            let frame = fixture::pixels(&tail.curr_screen_webp)?;
+            let decision = Decision::new(self.started, prefix, tail, &frame);
+            self.decisions
+                .lock()
+                .expect("replay decisions")
+                .push(decision);
+            if let Some(upstream) = &self.upstream {
+                return upstream.stream_turn(prefix, tail, tx).await;
+            }
+            let command = fixture::decide(prefix, tail, frame)?;
             let started = Instant::now();
             tokio::time::sleep(Duration::from_millis(5)).await;
             let first = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -270,6 +289,8 @@ pub struct Sample {
     duplicates: usize,
     incorrect: usize,
     calls: SessionMetrics,
+    decisions: Vec<Decision>,
+    waits_on_result: usize,
     clocks_us: BTreeMap<&'static str, u64>,
     control_to_fence_us: Vec<u64>,
     passive_waits: Vec<ObservedWait>,
@@ -307,6 +328,27 @@ fn isolated_executor(world: &Arc<World>) -> ClientExecutor {
     .with_event_observer(Arc::new(move |event| events.record(event)))
 }
 
+fn start_actor(
+    world: &World,
+    server: ServerTransport,
+    profile: Profile,
+    upstream: Option<Arc<dyn TurnRunner>>,
+) -> tokio::task::JoinHandle<(Result<(), TransportError>, SessionMetrics)> {
+    let runner = Arc::new(ReplayRunner {
+        upstream,
+        started: world.started,
+        decisions: world.decisions.clone(),
+    });
+    let config =
+        SessionConfig::sidecar("replay").with_instant_router(profile == Profile::InstantRouter);
+    let actor = SessionActor::new(config, server, runner).with_turn_policy(profile.policy());
+    tokio::spawn(async move {
+        let mut metrics = SessionMetrics::default();
+        let result = actor.run_with_metrics(&mut metrics).await;
+        (result, metrics)
+    })
+}
+
 async fn replay(
     case: Case,
     seed: u32,
@@ -316,21 +358,11 @@ async fn replay(
     track: &Track,
 ) -> Sample {
     let live = client.is_some();
-    let runner: Arc<dyn TurnRunner> = match client {
-        Some(client) => Arc::new(CopilotTurnRunner::new(client)),
-        None => Arc::new(ReplayRunner),
-    };
     let (mut transport, server) = in_memory_pair(32);
-    let config =
-        SessionConfig::sidecar("replay").with_instant_router(profile == Profile::InstantRouter);
-    let actor = SessionActor::new(config, server, runner).with_turn_policy(profile.policy());
-    let actor_task = tokio::spawn(async move {
-        let mut metrics = SessionMetrics::default();
-        let result = actor.run_with_metrics(&mut metrics).await;
-        (result, metrics)
-    });
     let mut fence = transport.cancellation_watch();
     let world = Arc::new(World::new(case, seed, fence.clone()));
+    let upstream = client.map(|c| Arc::new(CopilotTurnRunner::new(c)) as Arc<dyn TurnRunner>);
+    let actor_task = start_actor(&world, server, profile, upstream);
     let mut executor = isolated_executor(&world);
     let controls = TaskControls::default();
     let lease = controls
@@ -400,29 +432,21 @@ async fn replay(
         Err(_) => (false, "timeout".to_owned(), 0),
     };
     let status = match actor_result {
-        Ok(()) | Err(skydive_transport::TransportError::Closed) => {
-            (finished, outcome, execution_errors)
-        }
+        Ok(()) | Err(TransportError::Closed) => (finished, outcome, execution_errors),
         Err(err) => (false, err.to_string(), execution_errors),
     };
     let cohort = (profile, path);
     finish_sample(&world, cohort, track, clocks, calls, elapsed, status)
 }
 
-fn finish_sample(
+fn replay_clocks(
     world: &World,
-    (profile, path): (Profile, &'static str),
-    track: &Track,
-    clocks: Clocks,
-    calls: SessionMetrics,
+    state: &fixture::State,
+    clocks: &Clocks,
     elapsed: u64,
-    (finished, outcome, execution_errors): (bool, String, usize),
-) -> Sample {
-    let case = world.case;
-    let seed = world.seed;
-    let state = world.snapshot();
+) -> BTreeMap<&'static str, u64> {
     let mut timings = BTreeMap::from([("elapsed", elapsed)]);
-    if let Some(schedule) = case.readiness(seed)
+    if let Some(schedule) = world.case.readiness(world.seed)
         && let Some(observed) = state.click_cue
     {
         timings.insert("ready_to_observed", observed - schedule.ready_us);
@@ -473,11 +497,46 @@ fn finish_sample(
             }
         }
     }
+    timings
+}
+
+fn finish_sample(
+    world: &World,
+    (profile, path): (Profile, &'static str),
+    track: &Track,
+    clocks: Clocks,
+    calls: SessionMetrics,
+    elapsed: u64,
+    (finished, outcome, execution_errors): (bool, String, usize),
+) -> Sample {
+    let case = world.case;
+    let seed = world.seed;
+    let state = world.snapshot();
+    let mut timings = replay_clocks(world, &state, &clocks, elapsed);
+    let decisions = std::mem::take(&mut *world.decisions.lock().expect("replay decisions"));
+    let waits_on_result = state
+        .passive_waits
+        .iter()
+        .filter(|wait| {
+            decisions
+                .iter()
+                .any(|d| d.batch_seq == Some(wait.batch_seq) && d.result_visible)
+        })
+        .count();
+    let result_request = decisions.iter().find(|d| d.result_visible).map(|d| d.at_us);
+    if let Some(at) = result_request {
+        timings.insert("result_request", at);
+        if let Some(gap) = state.confirmed.and_then(|seen| at.checked_sub(seen)) {
+            timings.insert("visible_result_to_request", gap);
+        }
+    }
     let passed = finished
         && clocks.released
         && state.first_correct.is_some()
         && state.ack.is_some()
         && state.confirmed.is_some()
+        && (!case.requires_confirmation()
+            || decisions.last().is_some_and(|d| d.done && d.result_visible))
         && state.stale == 0
         && state.duplicates == 0
         && state.incorrect == 0;
@@ -486,6 +545,9 @@ fn finish_sample(
         && case != Case::Stop
         && let (Some(first), Some(confirmed)) = (state.first_correct, state.confirmed)
     {
+        if let Some(gap) = result_request.and_then(|at| elapsed.checked_sub(at)) {
+            timings.insert("result_request_to_completion", gap);
+        }
         let origin = clocks.end.unwrap_or(0);
         if let Some(action) = first.checked_sub(origin) {
             timings.insert("time_to_first_correct_action", action);
@@ -512,6 +574,8 @@ fn finish_sample(
         duplicates: state.duplicates,
         incorrect: state.incorrect,
         calls,
+        decisions,
+        waits_on_result,
         clocks_us: timings,
         control_to_fence_us: clocks.fences,
         passive_waits: state.passive_waits,
@@ -555,6 +619,9 @@ struct Summary {
     fast_timeouts: usize,
     fast_skipped: usize,
     coalesced_waits: usize,
+    verification_challenges: usize,
+    verification_followups: usize,
+    waits_on_result: usize,
     passive_waits: WaitCounts,
     omitted_keyframes: usize,
     stationary_observations: usize,
@@ -632,6 +699,9 @@ fn summarize(
         fast_timeouts: group.iter().map(|s| s.calls.fast_timeouts).sum(),
         fast_skipped: group.iter().map(|s| s.calls.fast_skipped).sum(),
         coalesced_waits: group.iter().map(|s| s.calls.coalesced_waits).sum(),
+        verification_challenges: group.iter().map(|s| s.calls.verification_challenges).sum(),
+        verification_followups: group.iter().map(|s| s.calls.verification_followups).sum(),
+        waits_on_result: group.iter().map(|s| s.waits_on_result).sum(),
         passive_waits,
         omitted_keyframes: group.iter().map(|s| s.calls.omitted_keyframes).sum(),
         stationary_observations: group.iter().map(|s| s.calls.stationary_observations).sum(),
@@ -779,6 +849,8 @@ async fn run_cases(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use skydive_platform::{CapturedRgbaFrame, PlatformError, ScreenCaptureProvider};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[tokio::test]
     async fn intermediate_feedback_is_not_an_actionable_cue() {
@@ -801,51 +873,56 @@ mod tests {
         assert!(times["time_to_verified_completion"] >= times["visible_result"]);
     }
 
-    #[tokio::test]
-    async fn repeated_waits_distinguish_a_stable_intermediate_screen_from_a_deadline() {
-        use skydive_platform::{
-            CapturedRgbaFrame, PlatformError, ScreenCaptureProvider, SessionTraceLogger,
-            TraceRecord,
-        };
-        use skydive_proto::CommandBody;
-        use std::sync::atomic::{AtomicBool, Ordering};
+    struct Progress {
+        world: Arc<World>,
+        started: AtomicBool,
+        cover_until_done: bool,
+    }
 
-        struct Progress {
-            world: Arc<World>,
-            started: AtomicBool,
-        }
-        impl ScreenCaptureProvider for Progress {
-            fn capture_display(&self, id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
-                let mut frame = self.world.capture_display(id)?;
-                if self.started.swap(true, Ordering::Relaxed) {
-                    frame.rgba[..frame.width as usize * 4 * 16].fill(120);
-                }
-                Ok(frame)
+    impl ScreenCaptureProvider for Progress {
+        fn capture_display(&self, id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+            let mut frame = self.world.capture_display(id)?;
+            let covered = if self.cover_until_done {
+                !self
+                    .world
+                    .decisions
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .is_some_and(|d| d.done)
+            } else {
+                self.world.snapshot().confirmed.is_none()
+            };
+            if self.started.swap(true, Ordering::Relaxed) && covered {
+                frame.rgba[..frame.width as usize * 4 * 16].fill(120);
             }
+            Ok(frame)
         }
+    }
+
+    async fn progress_replay(cover_until_done: bool) -> (Sample, Vec<PassiveWaitTiming>) {
+        use skydive_platform::{SessionTraceLogger, TraceRecord};
+        use skydive_proto::{CommandBody, MouseButton, Point};
 
         let wait = CommandBody::Sleep { ms: 60 };
         let runner = skydive_server::ScriptedTurnRunner::new(vec![
             vec![CommandBody::Sleep { ms: 350 }],
             vec![wait.clone()],
-            vec![CommandBody::Press { key: "Tab".into() }],
+            vec![CommandBody::Click {
+                button: MouseButton::Left,
+                point: Some(Point::new(250.0, 500.0)),
+            }],
             vec![wait],
             vec![CommandBody::Done {
                 summary: "Finished".into(),
             }],
         ]);
         let (mut transport, server) = in_memory_pair(16);
-        let actor = SessionActor::new(
-            SessionConfig::sidecar("waits").with_instant_router(false),
-            server,
-            Arc::new(runner),
-        )
-        .with_turn_policy(TurnPolicy::Standard);
-        let task = tokio::spawn(actor.run());
-        let world = Arc::new(World::new(Case::Route, 42, transport.cancellation_watch()));
+        let world = Arc::new(World::new(Case::Ready, 42, transport.cancellation_watch()));
+        let task = start_actor(&world, server, Profile::Standard, Some(Arc::new(runner)));
         let events = world.clone();
-        let logger =
-            SessionTraceLogger::create_in_dir(&std::env::temp_dir(), "lab-wait-causes").unwrap();
+        let id = format!("lab-waits-{}-{cover_until_done}", std::process::id());
+        let logger = SessionTraceLogger::create_in_dir(&std::env::temp_dir(), &id).unwrap();
         let mut executor = ClientExecutor::new(
             ExecutorConfig {
                 visual_control: false,
@@ -860,27 +937,63 @@ mod tests {
             Some(Arc::new(Progress {
                 world: world.clone(),
                 started: AtomicBool::new(false),
+                cover_until_done,
             })),
         )
         .with_isolated_desktop()
         .with_trace_logger(Arc::new(logger))
         .with_event_observer(Arc::new(move |event| events.record(event)));
         let result = executor
-            .run_goal(&mut transport, "Wait for readiness", ExecutionMode::Act, 8)
+            .run_goal(&mut transport, world.case.goal(), ExecutionMode::Act, 8)
             .await;
+        let elapsed = micros(world.started.elapsed());
         drop(transport);
         drop(executor);
-        task.await.unwrap().unwrap();
+        let (status, calls) = task.await.unwrap();
+        status.unwrap();
         let path = result.trace_log_path.unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         assert_eq!(result.status, ExecutorStatus::Completed);
+        let final_frame = fixture::pixels(result.final_frame_webp.as_deref().unwrap()).unwrap();
+        assert!(fixture::has_confirmation(&final_frame));
         let timings: Vec<_> = raw
             .lines()
             .map(|line| serde_json::from_str::<TraceRecord>(line).unwrap())
             .filter_map(|row| row.stage_timings?.passive_wait)
             .collect();
-        let waits = world.snapshot().passive_waits;
+        let sample = finish_sample(
+            &world,
+            (Profile::Standard, "cold"),
+            &Track::reference(world.case, world.seed),
+            Clocks {
+                released: true,
+                ..Clocks::default()
+            },
+            calls,
+            elapsed,
+            (true, "Completed".into(), 0),
+        );
+        (sample, timings)
+    }
+
+    #[tokio::test]
+    async fn the_final_capture_cannot_verify_a_done_from_behind_an_overlay() {
+        let (sample, _) = progress_replay(true).await;
+        assert!(sample.clocks_us.contains_key("visible_result"));
+        assert!(sample.decisions.last().unwrap().done);
+        assert!(!sample.clocks_us.contains_key("result_request"));
+        assert!(!sample.passed);
+        assert!(!sample.clocks_us.contains_key("time_to_verified_completion"));
+        assert_eq!(sample.waits_on_result, 0);
+    }
+
+    #[tokio::test]
+    async fn repeated_waits_distinguish_a_stable_intermediate_screen_from_a_deadline() {
+        let (sample, timings) = progress_replay(false).await;
+        assert!(sample.passed);
+        assert_eq!(sample.waits_on_result, 1);
+        let waits = sample.passive_waits;
         assert_eq!(timings, waits.iter().map(|w| w.timing).collect::<Vec<_>>());
         let mut counts = WaitCounts::default();
         counts.record(&waits);
@@ -1047,6 +1160,18 @@ mod tests {
         assert!(fast.calls.minimal > base.calls.minimal);
         assert!(verify.calls.deliberate > base.calls.deliberate);
         assert_eq!(verify.calls.retries, base.calls.retries + 1);
+        assert_eq!(verify.calls.verification_challenges, 1);
+        let [action, challenged, verified] = verify.decisions.as_slice() else {
+            panic!("expected the initial action and two result checks");
+        };
+        assert!(!action.result_visible);
+        assert!(challenged.result_visible && challenged.batch_seq.is_none());
+        assert!(verified.result_visible && verified.done);
+        assert_eq!(verify.clocks_us["result_request"], challenged.at_us);
+        assert_eq!(
+            verify.clocks_us["result_request_to_completion"] + challenged.at_us,
+            verify.clocks_us["elapsed"]
+        );
         let routed = replay(
             Case::Route,
             42,

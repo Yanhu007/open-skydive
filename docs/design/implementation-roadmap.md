@@ -186,10 +186,16 @@ Intermediate loading states caused 20 extra requests across 24 offline
 tasks compared with `main`. The [independent layout study](../research/miniskydive-realtime-comparison.md#intermediate-screen-study)
 reproduced early repeat waits. Deferring disabled-button changes reduced
 calls but regressed long waits, even with a simulated enable notification.
-Keep the original policy. Next, use measured wake causes and real request
-times to evaluate readiness across consecutive waits, including slow and
-missing signals. Do not tune on fixture timings. Generalization and native
-release evidence remain open.
+Keep the original polling policy. The [completion study](../research/miniskydive-realtime-comparison.md#when-the-result-is-already-on-screen)
+distinguishes a result captured locally, evidence available to the deciding
+request and a completion withheld by the server. Continue a verifier's read
+without an extra round of routine inference. The [paired live audit](../research/miniskydive-realtime-comparison.md#paired-live-result-audit)
+failed first pass and work per success. Next, keep the post-action image,
+effort, instruction and connection fixed while varying only the prior
+image, change description or wait receipt. Require correct behavior on
+immediate, delayed, missing, reversed and unrelated changes. Measure
+waiting for a user signal separately. Do not tune on fixture timings.
+Generalization and native release evidence remain open.
 
 ### Visual reliability plan
 

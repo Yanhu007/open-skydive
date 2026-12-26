@@ -36,6 +36,7 @@ const OBSERVATION_DRAIN_GRACE: Duration = Duration::from_millis(250);
 const MOTION_DECISION_BUDGET: Duration = Duration::from_secs(12);
 const WATCH_BUDGET: Duration = Duration::from_millis(2_500);
 const WATCH_TIMEOUTS_PER_GOAL: u8 = 2;
+const VERIFY_EDIT: &str = "Verify the result of the last edit or activation against the current screen. Do not repeat the action. Return done only for a verified result; otherwise inspect or continue with the missing step.";
 
 fn is_window_launch_hotkey(keys: &[String]) -> bool {
     let lower: Vec<String> = keys.iter().map(|k| k.to_ascii_lowercase()).collect();
@@ -217,6 +218,10 @@ pub struct SessionMetrics {
     pub fast_timeouts: usize,
     pub fast_skipped: usize,
     pub fresh_retries: usize,
+    /// Proposed completions withheld for an edit or gesture check, not transport retries.
+    pub verification_challenges: usize,
+    /// Deliberate checks continued on a new observation requested by the verifier.
+    pub verification_followups: usize,
     pub coalesced_waits: usize,
     pub omitted_keyframes: usize,
     pub stationary_observations: usize,
@@ -276,6 +281,46 @@ enum NextObservation {
     Handoff,
     MotionRefresh,
     Retry,
+}
+
+/// A verification request may need one more observation. Acknowledging that
+/// read does not verify the edit; the primary must still decide on new pixels.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Verification {
+    #[default]
+    Clear,
+    Pending,
+    Checking,
+    Reading(String),
+    FollowUp,
+}
+
+impl Verification {
+    fn interrupt(&mut self) {
+        if *self != Self::Clear {
+            *self = Self::Pending;
+        }
+    }
+
+    fn dispatched(&mut self, command: &CommandBody, id: &str) {
+        match command {
+            CommandBody::Click { .. }
+            | CommandBody::ClickElement { .. }
+            | CommandBody::Text { .. }
+            | CommandBody::TextElement { .. }
+            | CommandBody::Press { .. }
+            | CommandBody::KeyOnCue { .. }
+            | CommandBody::Hold { .. }
+            | CommandBody::Hotkey { .. }
+            | CommandBody::Drag { .. } => *self = Self::Pending,
+            CommandBody::VerifyUia { .. } => *self = Self::Clear,
+            CommandBody::Sleep { ms: 1.. } | CommandBody::Inspect if *self == Self::Checking => {
+                *self = Self::Reading(id.to_owned());
+            }
+            // A mixed batch is not a verification-only read.
+            _ => self.interrupt(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -383,7 +428,7 @@ pub struct SessionActor {
     interactive_approvals: bool,
     held_telemetry: Option<ServerEvent>,
     policy: TurnPolicy,
-    needs_verification: bool,
+    verification: Verification,
     instant_router: InstantRouter,
     prefix: Option<ConversationPrefix>,
     prev_keyframe: Option<ScreenFramePayload>,
@@ -428,7 +473,7 @@ impl SessionActor {
             } else {
                 TurnPolicy::Standard
             },
-            needs_verification: false,
+            verification: Verification::Clear,
             instant_router: InstantRouter::for_current_os(),
             prefix: None,
             prev_keyframe: None,
@@ -499,6 +544,7 @@ impl SessionActor {
 
     fn clear_pending_batch(&mut self) {
         self.guardian.cancel_pending();
+        self.verification.interrupt();
         self.visual = VisualControl {
             enabled: self.visual.enabled,
             ..VisualControl::default()
@@ -640,7 +686,7 @@ impl SessionActor {
                         return Ok(());
                     }
                     self.cancel_batch(0).await?;
-                    self.needs_verification = false;
+                    self.verification = Verification::Clear;
                     self.goal_completed = false;
                     self.total_mutating_actions_emitted = 0;
                     self.last_turn_nav_only_count = 0;
@@ -747,7 +793,14 @@ impl SessionActor {
                     let next = self.visual.next;
                     let VisualBatch { gesture, last_drag } = self.visual.batch;
                     let previous_drag = self.visual.previous_drag;
+                    let read_completed = self.pending_inspects.is_empty()
+                        && matches!((&self.verification, results.as_slice()),
+                            (Verification::Reading(id), [result])
+                                if result.command_id == *id && result.ok && result.error.is_none());
                     self.clear_pending_batch();
+                    if read_completed {
+                        self.verification = Verification::FollowUp;
+                    }
                     if self.visual.enabled
                         && results.iter().all(|r| r.ok)
                         && let Some(last) = results.last()
@@ -1011,17 +1064,17 @@ impl SessionActor {
             .map_or_else(Bytes::new, |f| f.webp_bytes.clone());
         let (visual_control, tracked_target, drag_feedback) = self.visual.take_for(frame);
         let next = std::mem::take(&mut self.visual.next);
-        let fresh = visual_control
-            && self
-                .prev_keyframe
-                .as_ref()
-                .zip(frame)
-                .is_some_and(|(old, current)| {
-                    old.frame_generation == current.frame_generation
-                        && old.display_id == current.display_id
-                        && (old.width, old.height) == (current.width, current.height)
-                        && old.capture_ntp_ms < current.capture_ntp_ms
-                });
+        let newer = self
+            .prev_keyframe
+            .as_ref()
+            .zip(frame)
+            .is_some_and(|(old, current)| {
+                old.frame_generation == current.frame_generation
+                    && old.display_id == current.display_id
+                    && (old.width, old.height) == (current.width, current.height)
+                    && old.capture_ntp_ms < current.capture_ntp_ms
+            });
+        let fresh = visual_control && newer;
         if next != NextObservation::Primary && !fresh {
             return self
                 .reject_observation(
@@ -1074,6 +1127,23 @@ impl SessionActor {
             self.prev_keyframe = Some(current.clone());
         }
         let context_frames = observation.map(|obs| obs.context).unwrap_or_default();
+        let speech_anchor = context_frames.iter().any(|frame| frame.speech_onset);
+        let resume_check = self.verification == Verification::FollowUp
+            && next == NextObservation::Primary
+            && newer
+            && frame_generation != 0
+            && !curr_webp.is_empty()
+            && !speech_anchor;
+        if self.verification == Verification::FollowUp {
+            self.verification = Verification::Pending;
+        }
+        if resume_check {
+            let context = self.pending_inspect_summary.get_or_insert_with(String::new);
+            if !context.is_empty() {
+                context.push('\n');
+            }
+            context.push_str(VERIFY_EDIT);
+        }
 
         self.batch_seq += 1;
         self.state = SessionState::Streaming;
@@ -1101,8 +1171,7 @@ impl SessionActor {
                 && self.pending_inspect_summary.is_none()
                 && crop_webp.is_none();
             let static_turn = routine && context_frames.is_empty() && tracked_target.is_none();
-            let speech_anchor = context_frames.iter().any(|frame| frame.speech_onset);
-            let verification_pending = self.needs_verification
+            let verification_pending = self.verification != Verification::Clear
                 && (checkpoint
                     || matches!(
                         self.policy,
@@ -1128,6 +1197,10 @@ impl SessionActor {
             let fast_watch = watch_model.is_some();
             let mut prefix =
                 watch_model.map_or_else(|| primary.clone(), |model| primary.for_fast_watch(model));
+            if resume_check && attempt == 0 {
+                prefix.escalate_effort();
+                metrics.verification_followups += 1;
+            }
             let routine_motion =
                 routine && !curr_webp.is_empty() && !context_frames.is_empty() && !speech_anchor;
             // A replacement normally has an inspect result and no motion previews.
@@ -1235,6 +1308,7 @@ impl SessionActor {
             let mut saw_nav_action = false;
             let mut saw_non_nav_edit = false;
             let mut challenged_terminal_reason: Option<String> = None;
+            let mut checking_edit = false;
             let mut mutating_action_count: usize = 0;
             let mut awaiting_run_dialog_enter = false;
             let mut saw_text_this_turn = false;
@@ -1398,6 +1472,7 @@ impl SessionActor {
                             }
                             if attempt == 0 && self.fail_challenge_count == 0 {
                                 self.fail_challenge_count += 1;
+                                checking_edit = false;
                                 challenged_terminal_reason = Some(format!(
                                     "Guard: you emitted `fail` ({reason}). Before giving up, double-check you did not miss a file/setting due to case-sensitive search, a different folder (check open windows and list Desktop/Documents/Downloads), or an alternative GUI/shortcut/CLI path. If you have thoroughly verified the task is genuinely impossible, emit `fail` again now; otherwise continue with an alternative approach."
                                 ));
@@ -1408,11 +1483,17 @@ impl SessionActor {
                             if saw_mutating_action && !saw_local_verify {
                                 continue;
                             }
-                            if attempt == 0 && verification_pending && !saw_local_verify {
+                            if attempt == 0
+                                && verification_pending
+                                && !saw_local_verify
+                                && !resume_check
+                            {
+                                metrics.verification_challenges += 1;
                                 challenged_terminal_reason = Some(if checkpoint {
                                     "Verify the result on the fresh screen, not the input acknowledgment. For object placement, confirm the intended object has settled inside the destination. If lost or dropped, locate it again and correct the missing step. Do not blindly repeat or toggle.".to_owned()
                                 } else {
-                                    "Verify the result of the last edit or activation against the current screen. Do not repeat the action. Return done only for a verified result; otherwise inspect or continue with the missing step.".to_owned()
+                                    checking_edit = true;
+                                    VERIFY_EDIT.to_owned()
                                 });
                                 continue;
                             }
@@ -1564,7 +1645,11 @@ impl SessionActor {
                                 }
                                 _ => false,
                             };
-                        let passive_wait = visual_control
+                        // A verifier asking for another look cannot also finish
+                        // or change the desktop on the pre-wait observation.
+                        let passive_wait = (visual_control
+                            || self.verification == Verification::Checking
+                            || (resume_check && attempt == 0))
                             && !saw_non_inspect
                             && !saw_inspect
                             && matches!(cmd, CommandBody::Sleep { .. });
@@ -1804,6 +1889,14 @@ impl SessionActor {
                     )
                 }));
                 if attempt == 0 {
+                    if checking_edit
+                        && !speech_anchor
+                        && capture_ntp_ms != 0
+                        && frame_generation != 0
+                        && !curr_webp.is_empty()
+                    {
+                        self.verification = Verification::Checking;
+                    }
                     if visual_control && !speech_anchor {
                         metrics.fresh_retries += 1;
                         self.visual.next = NextObservation::Retry;
@@ -1837,22 +1930,7 @@ impl SessionActor {
         if matches!(cmd, CommandBody::Inspect | CommandBody::OpenUri { .. }) {
             self.pending_inspects.insert(cmd_id.clone());
         }
-        if matches!(
-            cmd,
-            CommandBody::Click { .. }
-                | CommandBody::ClickElement { .. }
-                | CommandBody::Text { .. }
-                | CommandBody::TextElement { .. }
-                | CommandBody::Press { .. }
-                | CommandBody::KeyOnCue { .. }
-                | CommandBody::Hold { .. }
-                | CommandBody::Hotkey { .. }
-                | CommandBody::Drag { .. }
-        ) {
-            self.needs_verification = true;
-        } else if matches!(cmd, CommandBody::VerifyUia { .. }) {
-            self.needs_verification = false;
-        }
+        self.verification.dispatched(&cmd, &cmd_id);
         if matches!(cmd, CommandBody::Done { .. } | CommandBody::Fail { .. }) {
             self.goal_completed = true;
         }

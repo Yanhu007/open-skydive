@@ -105,6 +105,9 @@ impl Track {
         let mut hash = Context::new(&SHA256);
         let input = (case, seed, case.goal(), cues);
         hash.update(&serde_json::to_vec(&input).expect("serializable replay input"));
+        if case.requires_confirmation() {
+            hash.update(b"confirmation-on-done-request-v1");
+        }
         if let Some(schedule) = case.readiness(seed) {
             hash.update(&serde_json::to_vec(&schedule).expect("serializable readiness schedule"));
         }
