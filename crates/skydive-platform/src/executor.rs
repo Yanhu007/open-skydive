@@ -134,8 +134,8 @@ impl Default for ExecutorConfig {
     }
 }
 
-/// Callback invoked right before each command executes (used by desktop overlays to animate
-/// the virtual cursor and annotations in real time).
+/// Callback for virtual cursor and overlay updates. Focus-guarded text is
+/// reported only after dispatch so a rejected write cannot enter a recording.
 pub type CommandObserver = Arc<dyn Fn(&CommandBody) + Send + Sync>;
 
 /// Passive instrumentation; the executor remains the only owner of the event stream.
@@ -166,6 +166,27 @@ struct PublishedObservation {
     webp: Option<Bytes>,
     track_motion: bool,
     passive_wait: Option<PassiveWaitTiming>,
+}
+
+/// A click may focus a different application even when the clicked pixels did
+/// not change. Only a new decision may authorize typing into that application.
+struct PointerFocus {
+    batch_seq: u64,
+    app: Option<String>,
+    provider: Arc<dyn AccessibilityProvider>,
+}
+
+impl PointerFocus {
+    fn check(&self) -> Result<(), PlatformError> {
+        if let Some(app) = self.app.as_deref()
+            && !app.is_empty()
+            && self.provider.frontmost_app_name().as_deref() == Some(app)
+        {
+            Ok(())
+        } else {
+            Err(PlatformError::WindowChanged)
+        }
+    }
 }
 
 /// Multi-step client execution engine for `open-skydive`.
@@ -449,6 +470,7 @@ impl ClientExecutor {
         let mut consecutive_empty_turns = 0u32;
         let mut batch_results: Vec<CommandExecutionResult> = Vec::new();
         let mut current_batch_seq: u64 = 0;
+        let mut pointer_focus: Option<PointerFocus> = None;
         let mut nacked_batch_seq = None;
         let mut failed_batch_seq: Option<u64> = None;
         let mut overlay_commands = Vec::new();
@@ -847,10 +869,47 @@ impl ClientExecutor {
                         }
 
                         let exec_start = Instant::now();
-                        if let Some(observer) = &self.command_observer {
+                        let frontmost_app = self.observe_frontmost_app();
+                        if mode == ExecutionMode::Act
+                            && matches!(
+                                cmd,
+                                CommandBody::Click { .. }
+                                    | CommandBody::ClickElement { .. }
+                                    | CommandBody::FocusElement { .. }
+                                    | CommandBody::TextElement { .. }
+                                    | CommandBody::Drag { .. }
+                            )
+                            && pointer_focus
+                                .as_ref()
+                                .is_none_or(|scope| scope.batch_seq != batch_seq)
+                            && let Some(provider) = &self.accessibility
+                        {
+                            pointer_focus = Some(PointerFocus {
+                                batch_seq,
+                                app: frontmost_app.clone(),
+                                provider: provider.clone(),
+                            });
+                        }
+                        let keyboard_focus = pointer_focus.as_ref().filter(|scope| {
+                            scope.batch_seq == batch_seq
+                                && matches!(
+                                    cmd,
+                                    CommandBody::Text { .. }
+                                        | CommandBody::TextElement { .. }
+                                        | CommandBody::Press { .. }
+                                        | CommandBody::Hotkey { .. }
+                                        | CommandBody::Hold { .. }
+                                        | CommandBody::KeyOnCue { .. }
+                                )
+                        });
+                        let guarded_text = keyboard_focus.is_some()
+                            && matches!(
+                                cmd,
+                                CommandBody::Text { .. } | CommandBody::TextElement { .. }
+                            );
+                        if !guarded_text && let Some(observer) = &self.command_observer {
                             observer(&cmd);
                         }
-                        let frontmost_app = self.observe_frontmost_app();
                         let focused_pw = self.is_focused_password();
                         let dsl_line = sanitize_command_for_log(&cmd, focused_pw);
                         let hold_limit = held.as_ref().map(|key| key.limit);
@@ -945,6 +1004,7 @@ impl ClientExecutor {
                                     transport,
                                     &mut overlay_commands,
                                     observation.as_ref(),
+                                    keyboard_focus,
                                     &mut held,
                                     motion.as_deref_mut(),
                                     feedback.as_deref_mut(),
@@ -983,6 +1043,9 @@ impl ClientExecutor {
                         };
                         match res {
                             Ok(snapped_point) => {
+                                if guarded_text && let Some(observer) = &self.command_observer {
+                                    observer(&cmd);
+                                }
                                 if mode == ExecutionMode::Act
                                     && (cmd.mutates_desktop()
                                         || (matches!(cmd, CommandBody::Release)
@@ -1073,8 +1136,40 @@ impl ClientExecutor {
                                     observation = None;
                                 }
                                 let err_str = err.to_string();
-                                trace.push(format!("{dsl_line} -> ERR: {err_str}"));
-                                if matches!(err, PlatformError::StaleTarget) {
+                                let nack = match err {
+                                    PlatformError::WindowChanged => Some(NackReason::WindowChanged),
+                                    PlatformError::StaleTarget => Some(NackReason::StaleFrame),
+                                    _ => None,
+                                };
+                                let log_command =
+                                    if guarded_text || nack == Some(NackReason::WindowChanged) {
+                                        "keyboard input withheld"
+                                    } else {
+                                        &dsl_line
+                                    };
+                                trace.push(format!("{log_command} -> ERR: {err_str}"));
+                                if let Some(logger) = &self.trace_logger {
+                                    logger.write_record(TraceRecord {
+                                        ts_unix_ms: current_unix_ms(),
+                                        session_id: String::new(),
+                                        turn: turns,
+                                        step: total_steps,
+                                        event: if nack.is_some() { "nack" } else { "command" }
+                                            .into(),
+                                        dsl: (nack.is_none() && !guarded_text).then_some(dsl_line),
+                                        frontmost_app,
+                                        normalized_point: norm_pt,
+                                        mapped_logical: nack
+                                            .is_none()
+                                            .then_some(self.last_cursor_logical),
+                                        snapped_logical: None,
+                                        ok: Some(false),
+                                        error: Some(err_str.clone()),
+                                        exec_ms: Some(exec_ms),
+                                        stage_timings: None,
+                                    });
+                                }
+                                if let Some(reason) = nack {
                                     nacked_batch_seq = Some(batch_seq);
                                     batch_results.clear();
                                     observation = None;
@@ -1084,31 +1179,13 @@ impl ClientExecutor {
                                         .send_event(ClientEvent::ComputerInputNack {
                                             batch_seq,
                                             aborted_from_command_id: upd.id,
-                                            reason: NackReason::StaleFrame,
+                                            reason,
                                         })
                                         .await
                                     {
                                         tracing::warn!(%err, "target invalidation was not delivered");
                                     }
                                     break;
-                                }
-                                if let Some(logger) = &self.trace_logger {
-                                    logger.write_record(TraceRecord {
-                                        ts_unix_ms: current_unix_ms(),
-                                        session_id: String::new(),
-                                        turn: turns,
-                                        step: total_steps,
-                                        event: "command".to_owned(),
-                                        dsl: Some(dsl_line),
-                                        frontmost_app,
-                                        normalized_point: norm_pt,
-                                        mapped_logical: Some(self.last_cursor_logical),
-                                        snapped_logical: None,
-                                        ok: Some(false),
-                                        error: Some(err_str.clone()),
-                                        exec_ms: Some(exec_ms),
-                                        stage_timings: None,
-                                    });
                                 }
                                 batch_results.push(CommandExecutionResult {
                                     command_id: upd.id,
@@ -1464,6 +1541,7 @@ impl ClientExecutor {
         transport: &ClientTransport,
         overlay_commands: &mut Vec<CommandBody>,
         observation: Option<&Observation>,
+        keyboard_focus: Option<&PointerFocus>,
         held: &mut Option<HeldKey>,
         motion: Option<&mut MotionWindow>,
         feedback: Option<&mut VisualFeedback>,
@@ -1472,6 +1550,9 @@ impl ClientExecutor {
         // Recheck at the commit point, not just when the command was dequeued.
         let interrupted = self.human_interrupted.clone();
         let check_batch = || {
+            if let Some(focus) = keyboard_focus {
+                focus.check()?;
+            }
             if batch_seq <= transport.cancelled_through() {
                 return Err(PlatformError::InputInjection(
                     "batch cancelled before input dispatch".to_owned(),

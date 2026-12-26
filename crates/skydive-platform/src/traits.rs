@@ -18,6 +18,8 @@ pub enum PlatformError {
     Capture(String),
     #[error("desktop target changed or its previous activation is not yet confirmed")]
     StaleTarget,
+    #[error("foreground application changed or became unavailable after pointer selection")]
+    WindowChanged,
     /// Accessibility / `UIAutomation` query failed.
     #[error("accessibility query failed: {0}")]
     Accessibility(String),

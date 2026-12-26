@@ -2310,6 +2310,138 @@ mod tests {
             server.abort();
         }
 
+        struct FocusAfterClick {
+            injector: Arc<RecordingInjector>,
+            after: Option<&'static str>,
+            writes: AtomicUsize,
+        }
+        impl AccessibilityProvider for FocusAfterClick {
+            fn frontmost_app_name(&self) -> Option<String> {
+                if self.injector.events.lock().unwrap().is_empty() {
+                    Some("Editor".into())
+                } else {
+                    self.after.map(str::to_owned)
+                }
+            }
+            fn element_at_point(
+                &self,
+                _: f32,
+                _: f32,
+            ) -> Result<Option<InteractiveNode>, PlatformError> {
+                Ok(None)
+            }
+            fn inspect_frontmost(&self) -> Result<AccessibilitySnapshot, PlatformError> {
+                Ok(AccessibilitySnapshot {
+                    frontmost_app: self.frontmost_app_name().unwrap_or_default(),
+                    window_bounds: RectPx {
+                        x: 0,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                    },
+                    interactive_nodes: vec![InteractiveNode {
+                        role: "Edit".into(),
+                        name: "Title".into(),
+                        bounds: RectPx {
+                            x: 100,
+                            y: 120,
+                            width: 240,
+                            height: 36,
+                        },
+                        enabled: true,
+                        is_password: false,
+                    }],
+                    focused_element: None,
+                })
+            }
+            fn try_background_set_value(&self, _: &str) -> Result<bool, PlatformError> {
+                self.writes.fetch_add(1, Ordering::Relaxed);
+                Ok(true)
+            }
+        }
+
+        #[tokio::test]
+        async fn pointer_focus_change_retires_keyboard_tail_until_reobservation() {
+            for (first, after) in [
+                (
+                    vec!["click left 500,500", "text \"draft\"", "press Return"],
+                    Some("Dialog"),
+                ),
+                (vec!["click left 500,500", "sleep 10", "press Return"], None),
+                (vec!["text #1 \"draft\"", "press Return"], Some("Other")),
+            ] {
+                let injector = Arc::new(RecordingInjector::default());
+                let provider = Arc::new(FocusAfterClick {
+                    injector: injector.clone(),
+                    after,
+                    writes: AtomicUsize::new(0),
+                });
+                let refreshes = Arc::new(AtomicUsize::new(0));
+                let inspections = refreshes.clone();
+                let recorded = Arc::new(AtomicUsize::new(0));
+                let captions = recorded.clone();
+                let mut executor = ClientExecutor::new(
+                    ExecutorConfig::default(),
+                    mapper(),
+                    injector.clone(),
+                    Some(provider.clone()),
+                    Some(Arc::new(StaticCapture)),
+                )
+                .with_isolated_desktop()
+                .with_command_observer(Arc::new(move |cmd| {
+                    if matches!(
+                        cmd,
+                        CommandBody::Text { .. } | CommandBody::TextElement { .. }
+                    ) {
+                        captions.fetch_add(1, Ordering::Relaxed);
+                    }
+                }))
+                .with_event_observer(Arc::new(move |event| {
+                    if matches!(
+                        event,
+                        skydive_platform::ExecutorEvent::Received(
+                            ServerEvent::ComputerInspectStarted { .. }
+                        )
+                    ) {
+                        inspections.fetch_add(1, Ordering::Relaxed);
+                    }
+                }));
+                let runner = ScriptedTurnRunner::new(vec![
+                    first
+                        .iter()
+                        .map(|line| skydive_proto::parse_dsl_line(line).unwrap().unwrap())
+                        .collect(),
+                    vec![CommandBody::Press { key: "Tab".into() }],
+                    vec![CommandBody::Done {
+                        summary: "Reobserved".into(),
+                    }],
+                ]);
+                let (mut client, server) = in_memory_pair(32);
+                let actor = SessionActor::new(
+                    SessionConfig::sidecar("focus-change").with_instant_router(false),
+                    server,
+                    Arc::new(runner),
+                );
+                let task = tokio::spawn(actor.run());
+                let outcome = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    executor.run_goal(&mut client, "Edit the title", ExecutionMode::Act, 6),
+                )
+                .await
+                .unwrap();
+                drop(client);
+                task.await.unwrap().unwrap();
+                assert_eq!(outcome.status, ExecutorStatus::Completed);
+                let events = injector.events.lock().unwrap();
+                assert!(events[0].starts_with("click("));
+                assert_eq!(events[1..], ["press(Tab)"], "{first:?}");
+                assert_eq!(refreshes.load(Ordering::Relaxed), 1);
+                assert_eq!(provider.writes.load(Ordering::Relaxed), 0);
+                assert_eq!(recorded.load(Ordering::Relaxed), 0);
+                assert!(!outcome.trace.iter().any(|line| line.contains("draft")));
+            }
+        }
+
         #[tokio::test]
         async fn stage5_client_executor_multi_step_nack_and_human_yield() {
             let mapper = mapper();
@@ -2360,6 +2492,14 @@ mod tests {
                 .await;
             assert_eq!(outcome.status, ExecutorStatus::Completed);
             assert_eq!(outcome.steps_executed, 3);
+            assert!(
+                injector
+                    .events
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .is_some_and(|event| event.starts_with("text("))
+            );
             assert!(outcome.final_frame_webp.is_some());
             assert!(*injector.released.lock().unwrap() >= 1);
             let _ = client.send_event(ClientEvent::SessionStop).await;

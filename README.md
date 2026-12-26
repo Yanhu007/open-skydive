@@ -223,6 +223,10 @@ proposals were rejected because they increased work per successful task.
 The [intermediate-screen study](./docs/research/miniskydive-realtime-comparison.md#intermediate-screen-study)
 found fewer requests but a worse long-load P95 when deferring disabled
 controls. Only the wait diagnostics ship, not the experimental delay.
+The [live readiness and macOS audit](./docs/research/miniskydive-realtime-comparison.md#live-readiness-and-macos-audit)
+found a correct visible result without timely completion and a real focus
+change during a click-and-type batch. The executor now requests a new
+observation before sending dependent keyboard input to a different app.
 
 | Benchmark Suite | Scope | Verified Baseline (`gpt-6.1-terra`) |
 | --- | --- | --- |

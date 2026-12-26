@@ -1743,3 +1743,76 @@ controls emitted no passive wait. This held with visual control off and
 on (60/60 successful fixtures in each run). The two-round comparison was
 `INCONCLUSIVE` for release, as expected. These fixtures exercise the
 diagnostics, not the discarded candidate.
+
+### Live readiness and macOS audit
+
+**2026-12-26, tested revision `624d664`.** Use the actual `gpt-6.1-terra`
+runner, no visual-control opt-in, no watch, and separate the isolated pixel
+replay from native desktop execution. This is not a comparison against
+`main`. The focus fix below postdates these runs.
+
+**Live model, isolated input.** `bench-realtime --readiness --runs 2 --live`
+ran five text scenarios across six profiles. Each profile saw one cold
+and one warm round. The fixture recorded a correct click and a visible
+result in all 60 attempts, with zero incorrect, stale or duplicate injections.
+Only **59/60** also terminated successfully. These are small diagnostic
+groups, not matched speed estimates or a basis for changing a default.
+
+| Profile | Cold passes | Warm passes | Requests, cold / warm | Images, cold / warm | Adjacent wait pairs, cold / warm |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Standard | 5/5 | 5/5 | 13 / 13 | 23 / 26 | 0 / 0 |
+| Current frame | 5/5 | 5/5 | 23 / 15 | 29 / 23 | 8 / 0 |
+| Minimal effort | 5/5 | 5/5 | 13 / 14 | 24 / 26 | 0 / 0 |
+| Instant router | 5/5 | 5/5 | 13 / 13 | 23 / 24 | 0 / 0 |
+| Selective verification | 5/5 | 5/5 | 18 / 18 | 41 / 39 | 0 / 0 |
+| Adaptive | 4/5 | 5/5 | 36 / 19 | 52 / 35 | 7 / 0 |
+
+All 15 adjacent wait pairs followed a **deadline**, not early settlement.
+They occurred in four cold trials that each ran more than ten seconds beyond
+the fixture's first visible result. On the failed adaptive late-ready trial,
+the first correct input arrived at 6.598 s and the result was visible at
+6.639 s. Execution hit the step limit at 22.033 s after 14 requests.
+Do not count 22.033 s as a successful completion. A fixture seeing the result
+does not prove the model recognized it. Usage was present for 191 of 208
+requests; the missing 17 prevent a cost claim. Before trying another wait
+policy, isolate which result evidence reaches the next decision and whether
+it is being challenged or overlooked.
+
+**Native desktop, separate evidence.** The first WAA attempt stopped on
+physical takeover before any command. After renewed authorization and a
+preparation interval, the full suite restarted from task one. The partial
+attempt was not spliced into it. We checked initial, middle and final frames
+and the command traces for every recorded task. Raw screen and terminal
+content stays local.
+
+| macOS run | Automatic outcome | Trace audit | Duration | Recorded frames |
+| --- | ---: | ---: | ---: | ---: |
+| Built-in WAA | 15/15 | 14/15 | 160.997 s | 800 |
+| GUI-only suite | 5/5 | 5/5 | 136.298 s | 671 |
+| Standalone desktop | Correct displayed result | No command errors | 8.909 s | 45 |
+
+The calculator displayed 360, 12 and 400 on the first three WAA tasks.
+The GUI suite displayed 56, produced both expected UTF-8 files and the
+folder, and opened the requested settings view. The standalone shell
+displayed 85. The ordinary WAA suite allowed Terminal and is not a GUI-only
+score. **Do not promote the automatic 15/15 to an acceptance pass:**
+
+- The third calculator task proposed an out-of-range normalized click.
+  It was rejected before injection and the runner recovered, but the trace
+  still failed the zero-OOB gate.
+- During the append task, a click changed the foreground application from
+  the terminal to an unrelated error dialog. Text and Return were dispatched
+  while that dialog was frontmost. Its field remained blank in the sampled
+  frames; the trace does not establish that the text was stored or sent.
+  A later attempt in the intended app appended the marker once but left
+  an extra empty line. The substring evaluator missed both issues.
+
+**Follow-up.** With unchanged pixels, an independent two-app reproduction
+delivered both the stale text and Return before the fix. The new
+[batch-local focus check](../design/protocol-and-host-integration.md#23-interrupting-a-turn)
+instead rejected the stale tail, requested inspection once and allowed
+fresh input. The same guard covered missing focus and the internal click in
+indexed text entry. Stable same-app input and semantic writes remained
+available. These are controlled regressions, not a native rerun. Same-app
+dialogs, physical takeover latency on hardware, real microphone/ASR and
+Windows native acceptance remain unverified.

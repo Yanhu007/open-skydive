@@ -892,7 +892,10 @@ mod tests {
                 Ok(None)
             }
             fn inspect_frontmost(&self) -> Result<AccessibilitySnapshot, PlatformError> {
-                Ok(AccessibilitySnapshot::default())
+                Ok(AccessibilitySnapshot {
+                    frontmost_app: "Editor".into(),
+                    ..AccessibilitySnapshot::default()
+                })
             }
             fn try_background_invoke(&self, _x: f32, _y: f32) -> Result<bool, PlatformError> {
                 *self.invokes.lock().unwrap() += 1;
@@ -1012,7 +1015,10 @@ mod tests {
             .await
             .unwrap();
 
-        let outcome = exec_task.await.unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(3), exec_task)
+            .await
+            .expect("a stable semantic target should not need a recovery turn")
+            .unwrap();
         assert_eq!(outcome.status, ExecutorStatus::Completed);
         assert_eq!(*invokes.lock().unwrap(), 1);
         assert_eq!(*values.lock().unwrap(), vec!["BackgroundValue".to_owned()]);

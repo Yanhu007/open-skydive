@@ -380,6 +380,13 @@ old or mismatched screen on visual recovery or watch handoff produces
   interactive desktop holds batch completion for the current Guardian check, discards
   speculative lines behind it and uses the original frame generation on approval.
   Declining stops the goal. Headless executors return `needs_confirmation`.
+- For Act batches with accessibility, the first click, drag or indexed selection
+  pins the foreground app for subsequent keyboard input, including the write
+  inside indexed text entry. Recheck immediately before dispatch. A different
+  or unavailable app yields `window_changed`; discard the dependent tail and
+  inspect again. The pointer operation may already have happened. Do not
+  replay it automatically or log the withheld text. A new batch can target
+  the newly observed app. Keyboard-only launch sequences are unaffected.
 
 The Rust executor checks the cutoff before dispatch and wakes pending asynchronous waits,
 including click pacing and settlement. The cutoff is local to a sidecar or takes effect

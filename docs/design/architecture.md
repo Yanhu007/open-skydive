@@ -118,6 +118,7 @@ press Return
    - A successful mutation starts a scoped observation while the model can still be generating. A later mutation replaces that worker. Samples must be newer than the action and the preceding sample; changes wake interruptible waits. An AX/UIA notification can wake polling early.
    - Polling starts at 33 ms and backs off to four intervals on quiet frames. Require two stable samples after at least 50 ms. Clicks and Space wait for change or the 800 ms deadline. A standalone `sleep` instead observes for the requested wait (capped at 350 ms, with at least one poll); it cannot shorten a pending activation check. On timeout, bypass the cache and require a fresh sample. A pull has its own one-second timeout; a stale or unauthorized capture is not proof of success.
    - Recheck the target neighborhood after pacing and before dispatch. A moved target or an unconfirmed repeated activation produces `stale_frame` and a fresh inspection. This is a pixel-change guard, not proof of the application's semantic state.
+   - With an accessibility provider, bind keyboard input after a pointer selection to the pre-selection foreground application for that batch. A change or loss of application identity triggers `window_changed` and a fresh decision. A stable button image alone cannot establish keyboard focus. This is an application-name check, not a same-application window or field identity guarantee.
 
 ### Engine 3: Temporal Vision Bundle, Persistent `ws:/responses` & Local VFS Memory
 
