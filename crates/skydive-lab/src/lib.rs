@@ -1,7 +1,9 @@
 //! Deterministic validation harness and community benchmark evaluators for `open-skydive`.
 
 pub mod bench_speed;
+pub mod comparison;
 pub mod grounding;
+pub mod realtime;
 pub mod safety_eval;
 pub mod waa_eval;
 
@@ -232,7 +234,9 @@ pub async fn run_local_sidecar_ttfa_benchmark() -> Duration {
             mode: ExecutionMode::Act,
             steer: false,
             partial: false,
+            visual_control: false,
             target_os: None,
+            desktop_state: None,
         })
         .await
         .expect("send goal");
@@ -419,36 +423,59 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[allow(clippy::too_many_lines)]
-    async fn stage5_client_executor_multi_step_nack_and_human_yield() {
+    mod executor {
         use std::sync::Mutex;
-        use std::sync::atomic::Ordering;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         use skydive_platform::{
             AccessibilityProvider, AccessibilitySnapshot, CapturedRgbaFrame, ClientExecutor,
-            ExecutorConfig, ExecutorStatus, InputInjector, PlatformError, ScreenCaptureProvider,
+            DragPhase, ExecutorConfig, ExecutorStatus, InputInjector, PlatformError,
+            ScreenCaptureProvider,
         };
         use skydive_proto::MouseButton;
+        use skydive_transport::ServerTransport;
+        use tokio::sync::Notify;
+
+        use super::*;
 
         #[derive(Default)]
         struct RecordingInjector {
             events: Mutex<Vec<String>>,
             released: Mutex<usize>,
+            pointer: Option<(f32, f32)>,
+            drag: Mutex<Vec<(DragPhase, (f32, f32))>>,
+            moved: Notify,
+            fail_motion: bool,
+            held: Mutex<Option<String>>,
+            down: Notify,
         }
         impl InputInjector for RecordingInjector {
             fn event_tag(&self) -> SyntheticEventTag {
                 SyntheticEventTag::from_nonce(1)
+            }
+            fn cursor_position(&self) -> Result<Option<(f32, f32)>, PlatformError> {
+                Ok(self.pointer)
             }
             fn move_cursor(&self, x: f32, y: f32) -> Result<(), PlatformError> {
                 self.events
                     .lock()
                     .unwrap()
                     .push(format!("move({x:.0},{y:.0})"));
+                self.moved.notify_one();
                 Ok(())
             }
             fn click(&self, _b: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError> {
                 self.events.lock().unwrap().push(format!("click({at:?})"));
+                Ok(())
+            }
+            fn drag_event(&self, phase: DragPhase, at: (f32, f32)) -> Result<(), PlatformError> {
+                if phase == DragPhase::Move {
+                    self.moved.notify_one();
+                    if self.fail_motion {
+                        return Err(PlatformError::InputInjection("drag motion failed".into()));
+                    }
+                }
+                self.drag.lock().unwrap().push((phase, at));
                 Ok(())
             }
             fn scroll(&self, _dy: i32, _dx: i32) -> Result<(), PlatformError> {
@@ -462,10 +489,19 @@ mod tests {
                 self.events.lock().unwrap().push(format!("press({key})"));
                 Ok(())
             }
+            fn hold_key(&self, key: &str) -> Result<(), PlatformError> {
+                assert!(self.held.lock().unwrap().replace(key.into()).is_none());
+                self.events.lock().unwrap().push(format!("down({key})"));
+                self.down.notify_one();
+                Ok(())
+            }
             fn hotkey(&self, _keys: &[String]) -> Result<(), PlatformError> {
                 Ok(())
             }
             fn release_all(&self) -> Result<(), PlatformError> {
+                if let Some(key) = self.held.lock().unwrap().take() {
+                    self.events.lock().unwrap().push(format!("up({key})"));
+                }
                 *self.released.lock().unwrap() += 1;
                 Ok(())
             }
@@ -475,7 +511,7 @@ mod tests {
         impl ScreenCaptureProvider for StaticCapture {
             fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
                 Ok(CapturedRgbaFrame {
-                    capture_ntp_ms: 42,
+                    capture_ntp_ms: skydive_platform::current_unix_ms(),
                     display_id,
                     width: 64,
                     height: 64,
@@ -486,6 +522,7 @@ mod tests {
 
         struct MockA11y {
             app: String,
+            button: &'static str,
         }
         impl AccessibilityProvider for MockA11y {
             fn element_at_point(
@@ -495,7 +532,7 @@ mod tests {
             ) -> Result<Option<InteractiveNode>, PlatformError> {
                 Ok(Some(InteractiveNode {
                     role: "Button".to_owned(),
-                    name: "OK".to_owned(),
+                    name: self.button.to_owned(),
                     bounds: RectPx {
                         x: 956,
                         y: 536,
@@ -514,92 +551,1988 @@ mod tests {
             }
         }
 
-        let mapper = CoordinateMapper::new(vec![DisplayInfo {
-            id: 0,
-            origin_x: 0,
-            origin_y: 0,
-            logical_width: 1920,
-            logical_height: 1080,
-            scale_factor: 1.0,
-            is_primary: true,
-        }]);
+        fn mapper() -> CoordinateMapper {
+            CoordinateMapper::new(vec![DisplayInfo {
+                id: 0,
+                origin_x: 0,
+                origin_y: 0,
+                logical_width: 1920,
+                logical_height: 1080,
+                scale_factor: 1.0,
+                is_primary: true,
+            }])
+        }
 
-        // 1) Multi-step move -> click (snapped) -> text -> next turn -> done
-        let injector = Arc::new(RecordingInjector::default());
-        let runner = Arc::new(ScriptedTurnRunner::new(vec![
-            vec![
-                CommandBody::Move {
-                    point: Point::new(500.0, 500.0),
+        fn ready(batch_seq: u64, command: CommandBody) -> ServerEvent {
+            ready_at(batch_seq, 1, command)
+        }
+
+        fn ready_at(batch_seq: u64, at: u64, command: CommandBody) -> ServerEvent {
+            ServerEvent::ComputerCommands {
+                batch_seq,
+                updates: vec![skydive_proto::CommandUpdate {
+                    op: skydive_proto::CommandUpdateOp::Ready,
+                    id: format!("cmd-{batch_seq}"),
+                    input_video_capture_ntp_ms: at,
+                    frame_generation: 1,
+                    command: Some(command),
+                }],
+            }
+        }
+
+        fn boundary(frame_id: u64) -> ServerEvent {
+            ServerEvent::TelemetryFrame {
+                frame_id,
+                capture_to_first_action_ms: 0,
+                ttft_ms: 0,
+                cached_input_tokens: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+                stage_timings: None,
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn hold_wait_release_is_sustained_and_never_injected_in_preview_modes() {
+            for mode in [
+                ExecutionMode::Act,
+                ExecutionMode::Guide,
+                ExecutionMode::DryRun,
+            ] {
+                let injector = Arc::new(RecordingInjector::default());
+                let (mut client, server) = in_memory_pair(8);
+                let mut executor = ClientExecutor::new(
+                    ExecutorConfig::default(),
+                    mapper(),
+                    injector.clone(),
+                    None,
+                    None,
+                );
+                let runner = ScriptedTurnRunner::new(vec![
+                    vec![
+                        CommandBody::Hold { target: "S".into() },
+                        CommandBody::Sleep { ms: 1_000 },
+                        CommandBody::Release,
+                    ],
+                    vec![CommandBody::Done {
+                        summary: "Finished".into(),
+                    }],
+                ]);
+                let actor = tokio::spawn(
+                    SessionActor::new(SessionConfig::sidecar("hold"), server, Arc::new(runner))
+                        .run(),
+                );
+                let check = async {
+                    if mode == ExecutionMode::Act {
+                        injector.down.notified().await;
+                        tokio::time::sleep(Duration::from_millis(950)).await;
+                        assert_eq!(injector.held.lock().unwrap().as_deref(), Some("S"));
+                    }
+                };
+                let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+                    tokio::join!(executor.run_goal(&mut client, "Move", mode, 4), check)
+                })
+                .await
+                .unwrap();
+                assert_eq!(result.status, ExecutorStatus::Completed);
+                drop(client);
+                actor.await.unwrap().unwrap();
+                let events = injector.events.lock().unwrap();
+                if mode == ExecutionMode::Act {
+                    assert_eq!(*events, ["down(S)", "up(S)"]);
+                } else {
+                    assert!(events.is_empty());
+                }
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn missing_release_cannot_outlive_the_batch_stream_or_goal() {
+            for stop in [
+                "boundary",
+                "human",
+                "deadline",
+                "dropped",
+                "cancelled",
+                "chord",
+                "display",
+            ] {
+                let injector = Arc::new(RecordingInjector::default());
+                let mut executor = ClientExecutor::new(
+                    ExecutorConfig::default(),
+                    mapper(),
+                    injector.clone(),
+                    None,
+                    None,
+                );
+                let interrupted = executor.human_interrupt_flag();
+                let fence = executor.frame_fence();
+                let (mut client, mut server) = in_memory_pair(8);
+                let mut goal =
+                    Box::pin(executor.run_goal(&mut client, "Hold", ExecutionMode::Act, 5));
+                let producer = async {
+                    let _ = server.recv_event().await;
+                    server
+                        .send_event(ready(
+                            1,
+                            CommandBody::Hold {
+                                target: "Shift".into(),
+                            },
+                        ))
+                        .await
+                        .unwrap();
+                    injector.down.notified().await;
+                    match stop {
+                        "human" => {
+                            server
+                                .send_event(ready(1, CommandBody::Sleep { ms: 4_000 }))
+                                .await
+                                .unwrap();
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            interrupted.store(true, Ordering::Release);
+                        }
+                        "display" => {
+                            fence.bump_generation();
+                        }
+                        "cancelled" => server.retire_through(1),
+                        "boundary" | "chord" => {
+                            if stop == "chord" {
+                                server
+                                    .send_event(ready(
+                                        1,
+                                        CommandBody::Press {
+                                            key: "Delete".into(),
+                                        },
+                                    ))
+                                    .await
+                                    .unwrap();
+                            }
+                            server.send_event(boundary(1)).await.unwrap();
+                            let Some(ClientEvent::ComputerCommandResults { results, .. }) =
+                                server.recv_event().await
+                            else {
+                                panic!("missing command results");
+                            };
+                            assert_eq!(results.last().unwrap().ok, stop == "boundary");
+                        }
+                        "deadline" => std::future::pending::<()>().await,
+                        "dropped" => return,
+                        _ => unreachable!(),
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    assert!(injector.held.lock().unwrap().is_none(), "{stop}");
+                };
+                let result = tokio::time::timeout(Duration::from_secs(6), async {
+                    tokio::select! {
+                        r = &mut goal => Some(r.status),
+                        () = producer => None,
+                    }
+                })
+                .await
+                .expect("held key outlived its release deadline");
+                drop(goal);
+                let expected = match stop {
+                    "deadline" | "display" => Some(ExecutorStatus::Failed),
+                    "human" => Some(ExecutorStatus::PausedByUser),
+                    _ => None,
+                };
+                assert_eq!(result, expected, "{stop}");
+                assert_eq!(
+                    *injector.events.lock().unwrap(),
+                    ["down(Shift)", "up(Shift)"],
+                    "{stop}"
+                );
+            }
+        }
+
+        async fn drag_trial(
+            injector: &Arc<RecordingInjector>,
+            mode: ExecutionMode,
+            interrupt: bool,
+        ) -> skydive_platform::ExecutorOutcome {
+            let mut commands = vec![CommandBody::Drag {
+                from: Point::new(0.0, 0.0),
+                to: Point::new(1000.0, 1000.0),
+            }];
+            if interrupt || injector.fail_motion {
+                commands.push(CommandBody::Press {
+                    key: "Enter".into(),
+                });
+            }
+            let runner = ScriptedTurnRunner::new(vec![
+                commands,
+                vec![CommandBody::Done {
+                    summary: "Observed".into(),
+                }],
+            ]);
+            let (mut client, server) = in_memory_pair(16);
+            let actor = SessionActor::new(
+                SessionConfig::sidecar("drag").with_instant_router(false),
+                server,
+                Arc::new(runner),
+            );
+            let task = tokio::spawn(actor.run());
+            let controls = client.control_sender();
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig::default(),
+                mapper(),
+                injector.clone(),
+                None,
+                Some(Arc::new(StaticCapture)),
+            )
+            .with_isolated_desktop();
+            let result = tokio::time::timeout(Duration::from_secs(3), async {
+                let goal = executor.run_goal(&mut client, "Draw a diagonal", mode, 4);
+                let stop = async {
+                    if interrupt {
+                        injector.moved.notified().await;
+                        controls.send(ClientEvent::SessionStop).await.unwrap();
+                    }
+                };
+                tokio::join!(goal, stop).0
+            })
+            .await
+            .unwrap();
+            drop(client);
+            task.await.unwrap().unwrap();
+            result
+        }
+
+        #[tokio::test]
+        async fn drag_holds_over_intermediate_points_and_releases_at_the_mapped_destination() {
+            let injector = Arc::new(RecordingInjector::default());
+            let result = drag_trial(&injector, ExecutionMode::Act, false).await;
+            assert_eq!(result.status, ExecutorStatus::Completed);
+            let events = injector.drag.lock().unwrap();
+            assert_eq!(events.first(), Some(&(DragPhase::Down, (0.0, 0.0))));
+            assert!(events.len() > 3);
+            let motion = &events[1..events.len() - 1];
+            assert!(motion.iter().all(|(phase, _)| *phase == DragPhase::Move));
+            assert!(motion.windows(2).all(|pair| {
+                let [(_, (x1, y1)), (_, (x2, y2))] = pair else {
+                    unreachable!()
+                };
+                x1 < x2 && y1 < y2
+            }));
+            assert_eq!(motion.last(), Some(&(DragPhase::Move, (1919.0, 1079.0))));
+            assert_eq!(events.last(), Some(&(DragPhase::Up, (1919.0, 1079.0))));
+            assert!(injector.events.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn stopping_a_drag_releases_in_place_and_skips_later_input() {
+            let injector = Arc::new(RecordingInjector::default());
+            let result = drag_trial(&injector, ExecutionMode::Act, true).await;
+            assert_eq!(result.status, ExecutorStatus::PausedByUser);
+            let events = injector.drag.lock().unwrap();
+            let last_move = events[events.len() - 2];
+            assert_eq!(last_move.0, DragPhase::Move);
+            assert!(last_move.1.0 < 1919.0);
+            assert_eq!(events.last(), Some(&(DragPhase::Up, last_move.1)));
+            assert!(injector.events.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn failed_drag_motion_releases_without_clicking_or_typing() {
+            let injector = Arc::new(RecordingInjector {
+                fail_motion: true,
+                ..Default::default()
+            });
+            let result = drag_trial(&injector, ExecutionMode::Act, false).await;
+            assert!(
+                result
+                    .trace
+                    .iter()
+                    .any(|s| s.contains("drag motion failed"))
+            );
+            assert_eq!(
+                *injector.drag.lock().unwrap(),
+                [(DragPhase::Down, (0.0, 0.0)), (DragPhase::Up, (0.0, 0.0)),]
+            );
+            assert!(injector.events.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn preview_modes_never_press_a_drag_button() {
+            for mode in [ExecutionMode::DryRun, ExecutionMode::Guide] {
+                let injector = Arc::new(RecordingInjector::default());
+                let outcome = drag_trial(&injector, mode, false).await;
+                assert_eq!(outcome.status, ExecutorStatus::Completed);
+                assert!(injector.drag.lock().unwrap().is_empty());
+                assert!(injector.events.lock().unwrap().is_empty());
+            }
+        }
+
+        struct CancelDuringHitTest {
+            peer: Arc<ServerTransport>,
+            hit: Notify,
+        }
+
+        impl AccessibilityProvider for CancelDuringHitTest {
+            fn element_at_point(
+                &self,
+                _: f32,
+                _: f32,
+            ) -> Result<Option<InteractiveNode>, PlatformError> {
+                self.peer.retire_through(1);
+                self.hit.notify_one();
+                Ok(None)
+            }
+
+            fn inspect_frontmost(&self) -> Result<AccessibilitySnapshot, PlatformError> {
+                Ok(AccessibilitySnapshot::default())
+            }
+        }
+
+        #[tokio::test]
+        async fn cancelled_batch_cannot_prompt_finish_or_inject_into_a_replacement() {
+            use skydive_proto::{CommandUpdate, CommandUpdateOp, SafetyOutcome, SafetyTier};
+
+            let (mut client, server) = in_memory_pair(8);
+            let server = Arc::new(server);
+            let lookup = Arc::new(CancelDuringHitTest {
+                peer: server.clone(),
+                hit: Notify::new(),
+            });
+            let injector = Arc::new(RecordingInjector::default());
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig::default(),
+                mapper(),
+                injector.clone(),
+                Some(lookup.clone()),
+                None,
+            );
+            let update = |batch_seq, command: Option<CommandBody>| ServerEvent::ComputerCommands {
+                batch_seq,
+                updates: vec![CommandUpdate {
+                    op: if command.is_some() {
+                        CommandUpdateOp::Ready
+                    } else {
+                        CommandUpdateOp::Cancelled
+                    },
+                    id: format!("batch-{batch_seq}"),
+                    input_video_capture_ntp_ms: 0,
+                    frame_generation: 1,
+                    command,
+                }],
+            };
+            let enqueue = async {
+                server
+                    .send_event(update(
+                        1,
+                        Some(CommandBody::Click {
+                            button: MouseButton::Left,
+                            point: Some(Point::new(500.0, 500.0)),
+                        }),
+                    ))
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(2), lookup.hit.notified())
+                    .await
+                    .unwrap();
+                for event in [
+                    ServerEvent::ComputerSafetyFinished {
+                        check_id: "old".into(),
+                        tier: SafetyTier::Tier1,
+                        outcome: SafetyOutcome::ConfirmRequired,
+                        explanation: "Old approval".into(),
+                    },
+                    update(
+                        1,
+                        Some(CommandBody::Done {
+                            summary: "Stale".into(),
+                        }),
+                    ),
+                    update(1, None),
+                    update(
+                        1,
+                        Some(CommandBody::Press {
+                            key: "Enter".into(),
+                        }),
+                    ),
+                    update(2, Some(CommandBody::Press { key: "Tab".into() })),
+                    update(
+                        2,
+                        Some(CommandBody::Done {
+                            summary: "Current".into(),
+                        }),
+                    ),
+                ] {
+                    server.send_event(event).await.unwrap();
+                }
+            };
+            let (outcome, ()) = tokio::join!(
+                biased;
+                executor.run_goal(&mut client, "Navigate", ExecutionMode::Act, 5),
+                enqueue,
+            );
+            assert_eq!(outcome.status, ExecutorStatus::Completed);
+            assert_eq!(outcome.summary, "Current");
+            assert_eq!(outcome.steps_executed, 1);
+            assert_eq!(*injector.events.lock().unwrap(), ["press(Tab)"]);
+        }
+
+        struct CachedCapture(Notify);
+        impl ScreenCaptureProvider for CachedCapture {
+            fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+                self.0.notify_one();
+                Ok(CapturedRgbaFrame {
+                    display_id,
+                    width: 32,
+                    height: 32,
+                    rgba: vec![60; 32 * 32 * 4],
+                    capture_ntp_ms: 1,
+                })
+            }
+            fn capture_fresh(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+                let mut frame = self.capture_display(display_id)?;
+                frame.capture_ntp_ms = skydive_platform::current_unix_ms();
+                Ok(frame)
+            }
+        }
+
+        #[tokio::test]
+        async fn quiet_wait_respects_the_sleep_budget_and_omits_identical_history() {
+            let runner = ScriptedTurnRunner::new(vec![
+                vec![CommandBody::Sleep { ms: 60 }],
+                vec![CommandBody::Press { key: "Tab".into() }],
+                vec![CommandBody::Done {
+                    summary: "Observed".into(),
+                }],
+            ]);
+            let (mut client, server) = in_memory_pair(16);
+            let actor = SessionActor::new(
+                SessionConfig::sidecar("wait").with_instant_router(false),
+                server,
+                Arc::new(runner),
+            )
+            .with_turn_policy(skydive_server::TurnPolicy::Standard);
+            let task = tokio::spawn(async move {
+                let mut stats = skydive_server::SessionMetrics::default();
+                actor.run_with_metrics(&mut stats).await.unwrap();
+                stats
+            });
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig {
+                    max_settle_wait_ms: 4_000,
+                    ..ExecutorConfig::default()
                 },
-                CommandBody::Click {
+                mapper(),
+                Arc::new(RecordingInjector::default()),
+                None,
+                Some(Arc::new(StaticCapture)),
+            )
+            .with_isolated_desktop();
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                executor.run_goal(&mut client, "Wait, then advance", ExecutionMode::Act, 4),
+            )
+            .await
+            .expect("a standalone sleep must not wait for a click timeout");
+            assert_eq!(result.status, ExecutorStatus::Completed);
+            drop(client);
+            let stats = task.await.unwrap();
+            assert_eq!((stats.requests, stats.images), (3, 3));
+        }
+
+        #[tokio::test]
+        async fn waiting_turn_preserves_motion_seen_only_while_the_model_is_busy() {
+            use std::sync::atomic::AtomicU8;
+
+            struct Scene {
+                shade: AtomicU8,
+                samples: tokio::sync::mpsc::UnboundedSender<(u8, u64)>,
+            }
+            impl ScreenCaptureProvider for Scene {
+                fn capture_display(
+                    &self,
+                    display_id: u16,
+                ) -> Result<CapturedRgbaFrame, PlatformError> {
+                    let mut frame = StaticCapture.capture_display(display_id)?;
+                    let shade = self.shade.load(Ordering::Acquire);
+                    frame.rgba.fill(shade);
+                    self.samples.send((shade, frame.capture_ntp_ms)).unwrap();
+                    Ok(frame)
+                }
+            }
+            let (samples, mut captured) = tokio::sync::mpsc::unbounded_channel();
+            let scene = Arc::new(Scene {
+                shade: AtomicU8::new(0),
+                samples,
+            });
+            let (mut client, mut server) = in_memory_pair(8);
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig {
+                    sample_during_inference: true,
+                    ..ExecutorConfig::default()
+                },
+                mapper(),
+                Arc::new(RecordingInjector::default()),
+                None,
+                Some(scene.clone()),
+            )
+            .with_isolated_desktop();
+            let producer = async {
+                let _ = server.recv_event().await;
+                let mut seen = Vec::new();
+                for batch in 1..=3 {
+                    if batch == 2 {
+                        // The two intermediate states are gone before the next DSL line.
+                        for shade in [60, 140, 220] {
+                            scene.shade.store(shade, Ordering::Release);
+                            while let Some((value, ts)) = captured.recv().await {
+                                if value == shade {
+                                    seen.push(ts);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    server
+                        .send_event(ready(batch, CommandBody::Sleep { ms: 60 }))
+                        .await
+                        .unwrap();
+                    server.send_event(boundary(batch)).await.unwrap();
+                    assert!(matches!(server.recv_event().await,
+                        Some(ClientEvent::ComputerCommandResults { batch_seq, .. }) if batch_seq == batch));
+                    let observation = server.try_take_observation().unwrap();
+                    if batch == 2 {
+                        assert_eq!(
+                            observation
+                                .context
+                                .iter()
+                                .map(|s| s.frame.capture_ntp_ms)
+                                .collect::<Vec<_>>(),
+                            seen[..2]
+                        );
+                        let samples = &observation.context;
+                        assert!(samples.iter().all(|sample| !sample.speech_onset));
+                        assert!(observation.current.capture_ntp_ms > seen[2]);
+                    } else {
+                        assert!(observation.context.is_empty());
+                    }
+                }
+                server
+                    .send_event(ready(
+                        4,
+                        CommandBody::Done {
+                            summary: "Seen".into(),
+                        },
+                    ))
+                    .await
+                    .unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (result, ()) = tokio::join!(
+                    executor.run_goal(
+                        &mut client,
+                        "Observe the moving screen",
+                        ExecutionMode::Act,
+                        5
+                    ),
+                    producer
+                );
+                assert_eq!(result.status, ExecutorStatus::Completed);
+            })
+            .await
+            .expect("no sampling during a blocked model request");
+        }
+
+        #[tokio::test]
+        async fn observation_starts_before_turn_end_and_rejects_blind_repeat() {
+            use skydive_proto::NackReason;
+            let source = Arc::new(CachedCapture(Notify::new()));
+            let injector = Arc::new(RecordingInjector::default());
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig {
+                    initial_settle_wait_ms: 1,
+                    settle_poll_interval_ms: 1,
+                    max_settle_wait_ms: 30,
+                    ..ExecutorConfig::default()
+                },
+                mapper(),
+                injector.clone(),
+                None,
+                Some(source.clone()),
+            );
+            let (mut client, mut server) = in_memory_pair(8);
+            let commands = |batch_seq| {
+                ready(
+                    batch_seq,
+                    CommandBody::Press {
+                        key: "Space".into(),
+                    },
+                )
+            };
+            let producer = async {
+                let _ = server.recv_event().await;
+                source.0.notified().await;
+                let _ = server.try_take_screen_frame();
+                server.send_event(commands(1)).await.unwrap();
+                // Do not finish generating until the executor starts observing.
+                source.0.notified().await;
+                assert_eq!(*injector.events.lock().unwrap(), ["press(Space)"]);
+                server.send_event(boundary(1)).await.unwrap();
+                assert!(matches!(
+                    server.recv_event().await,
+                    Some(ClientEvent::ComputerCommandResults { batch_seq: 1, .. })
+                ));
+                assert!(server.try_take_screen_frame().unwrap().capture_ntp_ms > 1);
+                server.send_event(commands(2)).await.unwrap();
+                assert!(matches!(
+                    server.recv_event().await,
+                    Some(ClientEvent::ComputerInputNack {
+                        reason: NackReason::StaleFrame,
+                        ..
+                    })
+                ));
+                server
+                    .send_event(ServerEvent::SessionClosed {
+                        code: "stop".into(),
+                        reason: "user".into(),
+                        message: "End".into(),
+                    })
+                    .await
+                    .unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let (outcome, ()) = tokio::join!(
+                    executor.run_goal(&mut client, "Activate once", ExecutionMode::Act, 5),
+                    producer,
+                );
+                assert_eq!(outcome.status, ExecutorStatus::PausedByUser);
+            })
+            .await
+            .unwrap();
+            assert_eq!(*injector.events.lock().unwrap(), ["press(Space)"]);
+        }
+
+        struct MovingPatch {
+            x: AtomicUsize,
+            samples: tokio::sync::mpsc::UnboundedSender<usize>,
+        }
+        impl ScreenCaptureProvider for MovingPatch {
+            fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+                let center = self.x.load(Ordering::Acquire);
+                let mut rgba = vec![0; 161 * 97 * 4];
+                for y in 42..=54 {
+                    for x in center - 6..=center + 6 {
+                        let i = (y * 161 + x) * 4;
+                        rgba[i..i + 4].copy_from_slice(&[240, 50, 110, 255]);
+                    }
+                }
+                self.samples.send(center).unwrap();
+                Ok(CapturedRgbaFrame {
+                    display_id,
+                    width: 161,
+                    height: 97,
+                    rgba,
+                    capture_ntp_ms: skydive_platform::current_unix_ms(),
+                })
+            }
+        }
+
+        #[tokio::test]
+        async fn drag_feedback_reaches_only_the_next_visual_observation() {
+            for (enabled, compound) in [(true, false), (true, true), (false, true)] {
+                let (samples, _reads) = tokio::sync::mpsc::unbounded_channel();
+                let scene = Arc::new(MovingPatch {
+                    x: AtomicUsize::new(40),
+                    samples,
+                });
+                let mut executor = ClientExecutor::new(
+                    ExecutorConfig {
+                        visual_control: enabled,
+                        max_settle_wait_ms: 150,
+                        ..Default::default()
+                    },
+                    mapper(),
+                    Arc::new(RecordingInjector::default()),
+                    None,
+                    Some(scene.clone()),
+                )
+                .with_isolated_desktop()
+                .with_event_observer(Arc::new(move |event| {
+                    if matches!(
+                        event,
+                        skydive_platform::ExecutorEvent::Applied(CommandBody::Drag { .. })
+                    ) {
+                        scene.x.store(52, Ordering::Release);
+                    }
+                }));
+                let (mut client, server) = in_memory_pair(16);
+                let mut gesture = vec![CommandBody::Drag {
+                    from: Point::new(250.0, 500.0),
+                    to: Point::new(550.0, 500.0),
+                }];
+                if compound {
+                    gesture.extend([
+                        CommandBody::Hold { target: "W".into() },
+                        CommandBody::Sleep { ms: 50 },
+                        CommandBody::Release,
+                    ]);
+                }
+                let runner = ScriptedTurnRunner::new(vec![
+                    gesture,
+                    vec![CommandBody::Sleep { ms: 50 }],
+                    vec![CommandBody::Done {
+                        summary: "Observed".into(),
+                    }],
+                ]);
+                let actor = SessionActor::new(
+                    SessionConfig::sidecar("drag").with_instant_router(false),
+                    server,
+                    Arc::new(runner),
+                );
+                let worker = tokio::spawn(async move {
+                    let mut metrics = skydive_server::SessionMetrics::default();
+                    actor.run_with_metrics(&mut metrics).await.unwrap();
+                    metrics
+                });
+                let outcome = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    executor.run_goal(&mut client, "Position the handle", ExecutionMode::Act, 5),
+                )
+                .await
+                .unwrap();
+                drop(client);
+                let metrics = worker.await.unwrap();
+                assert_eq!(outcome.status, ExecutorStatus::Completed);
+                assert_eq!(metrics.requests, 3);
+                assert_eq!(metrics.drag_measurements, usize::from(enabled));
+                assert_eq!(metrics.manipulation_checks, usize::from(enabled));
+                assert_eq!(metrics.fast_watches, 0);
+            }
+        }
+
+        #[tokio::test]
+        async fn an_unchecked_peer_cannot_chain_a_drag_behind_a_tap() {
+            let injector = Arc::new(RecordingInjector::default());
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig {
+                    visual_control: true,
+                    ..Default::default()
+                },
+                mapper(),
+                injector.clone(),
+                None,
+                Some(Arc::new(StaticCapture)),
+            )
+            .with_isolated_desktop();
+            let (mut client, mut server) = in_memory_pair(8);
+            let peer = async {
+                let _ = server.recv_event().await;
+                let at = server.try_take_screen_frame().unwrap().capture_ntp_ms;
+                for line in ["press Space", "drag 200,500 260,500"] {
+                    let mut event = ready(1, skydive_proto::parse_dsl_line(line).unwrap().unwrap());
+                    if let ServerEvent::ComputerCommands { updates, .. } = &mut event {
+                        updates[0].input_video_capture_ntp_ms = at;
+                    }
+                    server.send_event(event).await.unwrap();
+                }
+                server.send_event(boundary(1)).await.unwrap();
+                assert!(matches!(
+                    server.recv_event().await,
+                    Some(ClientEvent::ComputerInputNack {
+                        batch_seq: 1,
+                        reason: skydive_proto::NackReason::StaleFrame,
+                        ..
+                    })
+                ));
+                server
+                    .send_event(ServerEvent::SessionClosed {
+                        code: "stop".into(),
+                        reason: "user".into(),
+                        message: "End".into(),
+                    })
+                    .await
+                    .unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(
+                    executor.run_goal(&mut client, "Move", ExecutionMode::Act, 5),
+                    peer
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(*injector.events.lock().unwrap(), ["press(Space)"]);
+            assert!(injector.drag.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_separate_drag_rechecks_the_whole_path_after_the_first_release() {
+            for (marker, expected_drags) in [(55, 2), (112, 1)] {
+                let (samples, _reads) = tokio::sync::mpsc::unbounded_channel();
+                let scene = Arc::new(MovingPatch {
+                    x: AtomicUsize::new(40),
+                    samples,
+                });
+                let injector = Arc::new(RecordingInjector::default());
+                let mut executor = ClientExecutor::new(
+                    ExecutorConfig {
+                        visual_control: true,
+                        max_settle_wait_ms: 100,
+                        ..Default::default()
+                    },
+                    mapper(),
+                    injector.clone(),
+                    None,
+                    Some(scene.clone()),
+                )
+                .with_isolated_desktop()
+                .with_event_observer(Arc::new(move |event| {
+                    if matches!(
+                        event,
+                        skydive_platform::ExecutorEvent::Applied(CommandBody::Drag { .. })
+                    ) {
+                        // Only the middle of the proposed second path can change.
+                        scene.x.store(marker, Ordering::Release);
+                    }
+                }));
+                let commands = vec![
+                    CommandBody::Drag {
+                        from: Point::new(100.0, 150.0),
+                        to: Point::new(300.0, 150.0),
+                    },
+                    CommandBody::Sleep { ms: 30 },
+                    CommandBody::Drag {
+                        from: Point::new(500.0, 500.0),
+                        to: Point::new(900.0, 500.0),
+                    },
+                ];
+                let done = vec![CommandBody::Done {
+                    summary: "Inspected".into(),
+                }];
+                let runner = ScriptedTurnRunner::new(vec![commands, done.clone(), done]);
+                let (mut client, server) = in_memory_pair(16);
+                let actor = tokio::spawn(
+                    SessionActor::new(
+                        SessionConfig::sidecar("paths").with_instant_router(false),
+                        server,
+                        Arc::new(runner),
+                    )
+                    .run(),
+                );
+                let outcome = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    executor.run_goal(
+                        &mut client,
+                        "Draw two separate strokes",
+                        ExecutionMode::Act,
+                        6,
+                    ),
+                )
+                .await
+                .unwrap();
+                drop(client);
+                actor.await.unwrap().unwrap();
+                assert_eq!(outcome.status, ExecutorStatus::Completed);
+                let events = injector.drag.lock().unwrap();
+                for phase in [DragPhase::Down, DragPhase::Up] {
+                    assert_eq!(
+                        events.iter().filter(|e| e.0 == phase).count(),
+                        expected_drags
+                    );
+                }
+            }
+        }
+
+        async fn acquire_moving_patch(
+            scene: &MovingPatch,
+            reads: &mut tokio::sync::mpsc::UnboundedReceiver<usize>,
+            injector: &RecordingInjector,
+            server: &mut ServerTransport,
+            decision_delay: Duration,
+        ) -> skydive_proto::TrackedTarget {
+            assert!(matches!(
+                server.recv_event().await,
+                Some(ClientEvent::InputTextAppend {
+                    visual_control: true,
+                    ..
+                })
+            ));
+            let start = server.try_take_screen_frame().unwrap();
+            for x in [50, 60, 70, 80] {
+                scene.x.store(x, Ordering::Release);
+                while tokio::time::timeout(Duration::from_millis(500), reads.recv())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "motion buffer did not see {x}, elapsed {} ms",
+                            skydive_platform::current_unix_ms()
+                                .saturating_sub(start.capture_ntp_ms)
+                        )
+                    })
+                    .unwrap()
+                    != x
+                {}
+            }
+            tokio::time::sleep(decision_delay).await;
+            assert!(
+                injector.events.lock().unwrap().is_empty(),
+                "preparation cannot move the pointer"
+            );
+            let track = ready_at(
+                1,
+                start.capture_ntp_ms,
+                CommandBody::Track {
+                    point: Point::new(250.0, 500.0),
+                },
+            );
+            server.send_event(track).await.unwrap();
+            tokio::select! {
+                () = injector.moved.notified() => {},
+                event = server.recv_event() => panic!("unexpected track response {event:?}"),
+            }
+            assert_eq!(*injector.events.lock().unwrap(), ["move(960,540)"]);
+            server.send_event(boundary(1)).await.unwrap();
+            let Some(ClientEvent::ComputerCommandResults { results, .. }) =
+                tokio::time::timeout(Duration::from_millis(700), server.recv_event())
+                    .await
+                    .expect("missing first boundary")
+            else {
+                panic!("expected track result")
+            };
+            let target = results[0].tracked_target.unwrap();
+            assert_eq!(target.point, Point::new(500.0, 500.0));
+            assert_eq!(
+                target.capture_ntp_ms,
+                server.try_take_screen_frame().unwrap().capture_ntp_ms
+            );
+            target
+        }
+
+        struct ReorderableList {
+            button: MovingPatch,
+            reordered: std::sync::atomic::AtomicBool,
+        }
+
+        impl ScreenCaptureProvider for ReorderableList {
+            fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+                let mut frame = self.button.capture_display(display_id)?;
+                let mut mark = |x: usize, y: usize, color: [u8; 4]| {
+                    for row in y - 6..=y + 6 {
+                        for col in x - 6..=x + 6 {
+                            let i = (row * frame.width as usize + col) * 4;
+                            frame.rgba[i..i + 4].copy_from_slice(&color);
+                        }
+                    }
+                };
+                // Sort the items without changing either button at the right.
+                let (selected, other) = if self.reordered.load(Ordering::Acquire) {
+                    (80, 48)
+                } else {
+                    (48, 80)
+                };
+                mark(14, selected, [230, 140, 30, 255]);
+                mark(14, other, [50, 110, 255, 255]);
+                mark(80, 80, [240, 50, 110, 255]);
+                Ok(frame)
+            }
+        }
+
+        #[tokio::test]
+        async fn identical_controls_require_a_new_decision_when_their_items_change() {
+            let (samples, mut reads) = tokio::sync::mpsc::unbounded_channel();
+            let list = Arc::new(ReorderableList {
+                button: MovingPatch {
+                    x: AtomicUsize::new(40),
+                    samples,
+                },
+                reordered: false.into(),
+            });
+            let injector = Arc::new(RecordingInjector::default());
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig {
+                    visual_control: true,
+                    max_settle_wait_ms: 60,
+                    ..Default::default()
+                },
+                mapper(),
+                injector.clone(),
+                None,
+                Some(list.clone()),
+            )
+            .with_isolated_desktop();
+            let (mut client, mut server) = in_memory_pair(8);
+            let producer = async {
+                let target = acquire_moving_patch(
+                    &list.button,
+                    &mut reads,
+                    &injector,
+                    &mut server,
+                    Duration::from_millis(5),
+                )
+                .await;
+                let click = |point| CommandBody::Click {
                     button: MouseButton::Left,
-                    point: Some(Point::new(500.0, 500.0)),
-                },
-                CommandBody::Text {
-                    content: "你好 🚀".to_owned(),
-                },
-            ],
-            vec![CommandBody::Done {
-                summary: "All steps completed".to_owned(),
-            }],
-        ]));
-        let (mut client, server) = in_memory_pair(32);
-        let actor_handle =
-            tokio::spawn(SessionActor::new(SessionConfig::sidecar("exec-1"), server, runner).run());
-        let _ = client.recv_event().await; // SessionCreated
+                    point: Some(point),
+                };
+                list.reordered.store(true, Ordering::Release);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                server
+                    .send_event(ready_at(2, target.capture_ntp_ms, click(target.point)))
+                    .await
+                    .unwrap();
+                server.send_event(boundary(2)).await.unwrap();
+                assert!(matches!(
+                    server.recv_event().await,
+                    Some(ClientEvent::ComputerInputNack {
+                        reason: skydive_proto::NackReason::StaleFrame,
+                        ..
+                    })
+                ));
+                assert_eq!(*injector.events.lock().unwrap(), ["move(960,540)"]);
+                server
+                    .send_event(ServerEvent::ComputerInspectStarted {
+                        id: "fresh".into(),
+                        scope: skydive_proto::InspectScope::FrontmostWindow,
+                    })
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    server.recv_event().await,
+                    Some(ClientEvent::ComputerInspectResult { .. })
+                ));
+                let new_frame = server.try_take_screen_frame().unwrap();
+                assert!(new_frame.capture_ntp_ms > target.capture_ntp_ms);
+                server
+                    .send_event(ready_at(
+                        3,
+                        new_frame.capture_ntp_ms,
+                        click(Point::new(500.0, 833.0)),
+                    ))
+                    .await
+                    .unwrap();
+                server
+                    .send_event(ready(
+                        3,
+                        CommandBody::Done {
+                            summary: "End".into(),
+                        },
+                    ))
+                    .await
+                    .unwrap();
+            };
+            let (outcome, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+                tokio::join!(
+                    executor.run_goal(&mut client, "Open the selected item", ExecutionMode::Act, 6),
+                    producer
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(outcome.status, ExecutorStatus::Completed);
+            let expected =
+                mapper().to_global_logical(0, Point::new(500.0, 833.0), CoordMode::Normalized1000);
+            assert_eq!(
+                *injector.events.lock().unwrap(),
+                ["move(960,540)".to_owned(), format!("click({expected:?})")]
+            );
+        }
 
-        let mut executor = ClientExecutor::new(
-            ExecutorConfig {
-                initial_settle_wait_ms: 1,
-                settle_poll_interval_ms: 1,
-                max_settle_wait_ms: 50,
-                expected_app: Some("Excel".to_owned()),
-                ..ExecutorConfig::default()
-            },
-            mapper.clone(),
-            Arc::clone(&injector) as Arc<dyn InputInjector>,
-            Some(Arc::new(MockA11y {
-                app: "Excel".to_owned(),
-            })),
-            Some(Arc::new(StaticCapture)),
-        );
-        let outcome = executor
-            .run_goal(&mut client, "Fill Q4", ExecutionMode::Act, 10)
-            .await;
-        assert_eq!(outcome.status, ExecutorStatus::Completed);
-        assert_eq!(outcome.steps_executed, 3);
-        assert!(outcome.final_frame_webp.is_some());
-        assert!(*injector.released.lock().unwrap() >= 1);
-        let _ = client.send_event(ClientEvent::SessionStop).await;
-        let _ = actor_handle.await;
+        #[tokio::test]
+        async fn lost_tracking_keeps_motion_previews_without_following_a_replacement() {
+            check_lost_track(false).await;
+        }
 
-        // 2) Human physical yield aborts batch and calls release_all
-        let injector2 = Arc::new(RecordingInjector::default());
-        let runner2 = Arc::new(ScriptedTurnRunner::new(vec![vec![CommandBody::Move {
-            point: Point::new(100.0, 100.0),
-        }]]));
-        let (mut client2, server2) = in_memory_pair(16);
-        let actor_handle2 = tokio::spawn(
-            SessionActor::new(SessionConfig::sidecar("exec-2"), server2, runner2).run(),
-        );
-        let _ = client2.recv_event().await;
-        let mut executor2 = ClientExecutor::new(
-            ExecutorConfig::default(),
-            mapper,
-            Arc::clone(&injector2) as Arc<dyn InputInjector>,
-            None,
-            None,
-        );
-        executor2
-            .human_interrupt_flag()
-            .store(true, Ordering::Release);
-        let yield_outcome = executor2
-            .run_goal(&mut client2, "Move", ExecutionMode::Act, 5)
-            .await;
-        assert_eq!(yield_outcome.status, ExecutorStatus::PausedByUser);
-        assert!(*injector2.released.lock().unwrap() >= 1);
-        let _ = client2.send_event(ClientEvent::SessionStop).await;
-        let _ = actor_handle2.await;
+        #[tokio::test]
+        async fn lost_tracking_still_blocks_activation_after_a_safety_check() {
+            check_lost_track(true).await;
+        }
+
+        async fn check_lost_track(after_safety_check: bool) {
+            let (samples, mut reads) = tokio::sync::mpsc::unbounded_channel();
+            let scene = Arc::new(MovingPatch {
+                x: AtomicUsize::new(40),
+                samples,
+            });
+            let injector = Arc::new(RecordingInjector::default());
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig {
+                    visual_control: true,
+                    ..Default::default()
+                },
+                mapper(),
+                injector.clone(),
+                None,
+                Some(scene.clone()),
+            )
+            .with_isolated_desktop();
+            let (mut client, mut server) = in_memory_pair(8);
+            let producer = async {
+                acquire_moving_patch(
+                    &scene,
+                    &mut reads,
+                    &injector,
+                    &mut server,
+                    Duration::from_millis(5),
+                )
+                .await;
+                // The selected object disappears. A different one moves well
+                // outside its search radius while the primary is still busy.
+                for x in [140, 139, 138, 137, 136, 135, 134] {
+                    scene.x.store(x, Ordering::Release);
+                    while reads.recv().await.unwrap() != x {}
+                }
+                let command = if after_safety_check {
+                    server
+                        .send_event(ServerEvent::ComputerSafetyFinished {
+                            check_id: "activate".into(),
+                            tier: skydive_proto::SafetyTier::Tier1,
+                            outcome: skydive_proto::SafetyOutcome::Allowed,
+                            explanation: "Allowed by policy".into(),
+                        })
+                        .await
+                        .unwrap();
+                    CommandBody::Press {
+                        key: "Space".into(),
+                    }
+                } else {
+                    CommandBody::Sleep { ms: 100 }
+                };
+                server.send_event(ready(2, command)).await.unwrap();
+                server.send_event(boundary(2)).await.unwrap();
+                match server.recv_event().await {
+                    Some(ClientEvent::ComputerInputNack {
+                        reason: skydive_proto::NackReason::StaleFrame,
+                        ..
+                    }) if after_safety_check => {}
+                    Some(ClientEvent::ComputerCommandResults { results, .. })
+                        if !after_safety_check =>
+                    {
+                        assert!(results.last().unwrap().tracked_target.is_none());
+                        let fresh = server.try_take_observation().unwrap();
+                        assert!(!fresh.context.is_empty());
+                    }
+                    event => panic!("unexpected response after tracking loss: {event:?}"),
+                }
+                server
+                    .send_event(ServerEvent::SessionClosed {
+                        code: "stop".into(),
+                        reason: "user".into(),
+                        message: "End".into(),
+                    })
+                    .await
+                    .unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(4), async {
+                tokio::join!(
+                    executor.run_goal(
+                        &mut client,
+                        "Follow the selected object",
+                        ExecutionMode::Act,
+                        5
+                    ),
+                    producer
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(*injector.events.lock().unwrap(), ["move(960,540)"]);
+        }
+
+        #[tokio::test]
+        async fn tracking_catches_up_before_moving_and_follows_while_the_model_is_busy() {
+            let (samples, mut reads) = tokio::sync::mpsc::unbounded_channel();
+            let scene = Arc::new(MovingPatch {
+                x: AtomicUsize::new(40),
+                samples,
+            });
+            let injector = Arc::new(RecordingInjector::default());
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig {
+                    visual_control: true,
+                    ..Default::default()
+                },
+                mapper(),
+                injector.clone(),
+                None,
+                Some(scene.clone()),
+            )
+            .with_isolated_desktop();
+            let (mut client, mut server) = in_memory_pair(8);
+            let producer = async {
+                let target = acquire_moving_patch(
+                    &scene,
+                    &mut reads,
+                    &injector,
+                    &mut server,
+                    Duration::from_millis(5),
+                )
+                .await;
+                // No second model command is sent until the object has moved twice more.
+                for x in [90, 100] {
+                    scene.x.store(x, Ordering::Release);
+                    tokio::time::timeout(Duration::from_millis(600), injector.moved.notified())
+                        .await
+                        .unwrap_or_else(|_| {
+                            panic!(
+                                "missed target at {x}: {:?}",
+                                injector.events.lock().unwrap()
+                            )
+                        });
+                }
+                server
+                    .send_event(ready(
+                        2,
+                        CommandBody::Click {
+                            button: MouseButton::Left,
+                            point: Some(target.point),
+                        },
+                    ))
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    tokio::time::timeout(Duration::from_millis(700), server.recv_event())
+                        .await
+                        .expect("missing stale decision rejection"),
+                    Some(ClientEvent::ComputerInputNack {
+                        reason: skydive_proto::NackReason::StaleFrame,
+                        ..
+                    })
+                ));
+                server
+                    .send_event(ServerEvent::SessionClosed {
+                        code: "stop".into(),
+                        reason: "user".into(),
+                        message: "End".into(),
+                    })
+                    .await
+                    .unwrap();
+            };
+            let (outcome, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(
+                    executor.run_goal(&mut client, "Follow the marker", ExecutionMode::Act, 5),
+                    producer
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(outcome.status, ExecutorStatus::PausedByUser);
+            assert_eq!(
+                *injector.events.lock().unwrap(),
+                ["move(960,540)", "move(1079,540)", "move(1199,540)"]
+            );
+        }
+
+        #[tokio::test]
+        async fn retiring_a_track_after_history_eviction_fences_pointer_updates() {
+            let (samples, mut reads) = tokio::sync::mpsc::unbounded_channel();
+            let scene = Arc::new(MovingPatch {
+                x: AtomicUsize::new(40),
+                samples,
+            });
+            let injector = Arc::new(RecordingInjector::default());
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig {
+                    visual_control: true,
+                    ..Default::default()
+                },
+                mapper(),
+                injector.clone(),
+                None,
+                Some(scene.clone()),
+            )
+            .with_isolated_desktop();
+            let (mut client, mut server) = in_memory_pair(8);
+            let producer = async {
+                // Every sample of the initial movement is outside the three-second
+                // replay horizon when the model finally names the original marker.
+                acquire_moving_patch(
+                    &scene,
+                    &mut reads,
+                    &injector,
+                    &mut server,
+                    Duration::from_millis(3_400),
+                )
+                .await;
+                server.retire_through(1);
+                scene.x.store(90, Ordering::Release);
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(160), injector.moved.notified())
+                        .await
+                        .is_err()
+                );
+                server
+                    .send_event(ServerEvent::SessionClosed {
+                        code: "stop".into(),
+                        reason: "user".into(),
+                        message: "End".into(),
+                    })
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(6), async {
+                tokio::join!(
+                    executor.run_goal(&mut client, "Follow", ExecutionMode::Act, 5),
+                    producer
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.status, ExecutorStatus::PausedByUser);
+            assert_eq!(*injector.events.lock().unwrap(), ["move(960,540)"]);
+        }
+
+        struct Indicator {
+            injector: Arc<RecordingInjector>,
+            reads: AtomicUsize,
+            sustained: bool,
+            second_transition: bool,
+        }
+        impl ScreenCaptureProvider for Indicator {
+            fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+                let mut frame = StaticCapture.capture_display(display_id)?;
+                // An unrelated, already illuminated part of the region is never a trigger.
+                for x in 28..=35 {
+                    let i = (28 * 64 + x) * 4;
+                    frame.rgba[i..i + 3].copy_from_slice(&[10, 220, 40]);
+                }
+                Ok(frame)
+            }
+            fn capture_fresh(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+                let mut frame = self.capture_display(display_id)?;
+                let events = self.injector.events.lock().unwrap();
+                if events.iter().any(|s| s == "up(A)") {
+                    let n = self.reads.fetch_add(1, Ordering::AcqRel);
+                    if n == 1 || self.sustained && n >= 3 {
+                        for x in 28..=35 {
+                            let i = (32 * 64 + x) * 4;
+                            frame.rgba[i..i + 3].copy_from_slice(&[10, 220, 40]);
+                        }
+                    }
+                    // A cue that predates the tap must not authorize the follow-up.
+                    if !self.second_transition || events.iter().any(|s| s == "press(Space)") {
+                        for x in 28..=35 {
+                            let i = (34 * 64 + x) * 4;
+                            frame.rgba[i..i + 3].copy_from_slice(&[230, 190, 10]);
+                        }
+                    }
+                }
+                Ok(frame)
+            }
+        }
+        #[tokio::test]
+        async fn cue_tap_waits_for_stable_evidence_after_a_gesture_and_discards_the_tail() {
+            for (sustained, second_transition) in [(true, true), (true, false), (false, false)] {
+                let injector = Arc::new(RecordingInjector::default());
+                let scene = Arc::new(Indicator {
+                    injector: injector.clone(),
+                    reads: AtomicUsize::new(0),
+                    sustained,
+                    second_transition,
+                });
+                let at_tap = Arc::new(AtomicUsize::new(0));
+                let marker = at_tap.clone();
+                let mut executor = ClientExecutor::new(
+                    ExecutorConfig {
+                        visual_control: true,
+                        max_settle_wait_ms: 120,
+                        ..Default::default()
+                    },
+                    mapper(),
+                    injector.clone(),
+                    None,
+                    Some(scene.clone()),
+                )
+                .with_isolated_desktop()
+                .with_event_observer(Arc::new(move |e| {
+                    if matches!(
+                        e,
+                        skydive_platform::ExecutorEvent::Applied(CommandBody::KeyOnCue {
+                            hold_ms: None,
+                            ..
+                        })
+                    ) {
+                        marker.store(scene.reads.load(Ordering::Acquire), Ordering::Release);
+                    }
+                }));
+                let steps = [
+                    "drag 100,100 150,120",
+                    "hold A",
+                    "sleep 80",
+                    "release",
+                    "press Space when green 420,420 580,580 400",
+                    "hold B 100 when yellow 420,420 580,580 300",
+                    "press Tab",
+                ]
+                .map(|s| skydive_proto::parse_dsl_line(s).unwrap().unwrap());
+                let runner = ScriptedTurnRunner::new(vec![
+                    steps.to_vec(),
+                    vec![CommandBody::Done {
+                        summary: "Observed".into(),
+                    }],
+                ]);
+                let (mut client, server) = in_memory_pair(16);
+                let actor = tokio::spawn(
+                    SessionActor::new(SessionConfig::sidecar("cue"), server, Arc::new(runner))
+                        .run(),
+                );
+                let result = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    executor.run_goal(&mut client, "Coordinate movement", ExecutionMode::Act, 5),
+                )
+                .await
+                .unwrap();
+                drop(client);
+                actor.await.unwrap().unwrap();
+                assert_eq!(
+                    injector.drag.lock().unwrap().last().unwrap().0,
+                    DragPhase::Up
+                );
+                let events = injector.events.lock().unwrap();
+                if second_transition {
+                    assert_eq!(
+                        *events,
+                        ["down(A)", "up(A)", "press(Space)", "down(B)", "up(B)"]
+                    );
+                    assert!(at_tap.load(Ordering::Acquire) >= 5);
+                } else if sustained {
+                    assert_eq!(*events, ["down(A)", "up(A)", "press(Space)"]);
+                } else {
+                    assert_eq!(*events, ["down(A)", "up(A)"]);
+                }
+                if !second_transition {
+                    assert!(
+                        result
+                            .trace
+                            .iter()
+                            .any(|t| t.contains("visual cue not confirmed"))
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn unchanged_cue_retry_returns_early_without_pressing() {
+            let injector = Arc::new(RecordingInjector::default());
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig {
+                    visual_control: true,
+                    max_settle_wait_ms: 140,
+                    ..Default::default()
+                },
+                mapper(),
+                injector.clone(),
+                None,
+                Some(Arc::new(StaticCapture)),
+            )
+            .with_isolated_desktop();
+            let runner = ScriptedTurnRunner::new(vec![
+                vec![
+                    skydive_proto::parse_dsl_line("press Space when green 420,420 580,580 200")
+                        .unwrap()
+                        .unwrap(),
+                ],
+                vec![
+                    skydive_proto::parse_dsl_line("press Space when green 430,420 590,580 5000")
+                        .unwrap()
+                        .unwrap(),
+                ],
+                vec![CommandBody::Done {
+                    summary: "Observed".into(),
+                }],
+            ]);
+            let (mut client, server) = in_memory_pair(16);
+            let actor = tokio::spawn(
+                SessionActor::new(
+                    SessionConfig::sidecar("retry-cue"),
+                    server,
+                    Arc::new(runner),
+                )
+                .run(),
+            );
+            let result = tokio::time::timeout(
+                Duration::from_secs(3),
+                executor.run_goal(&mut client, "Wait for the indicator", ExecutionMode::Act, 5),
+            )
+            .await
+            .unwrap();
+            drop(client);
+            actor.await.unwrap().unwrap();
+            assert!(injector.events.lock().unwrap().is_empty());
+            assert!(
+                result
+                    .trace
+                    .iter()
+                    .any(|t| t.contains("Peak consecutive green pixels: 0"))
+            );
+            assert!(
+                result
+                    .trace
+                    .iter()
+                    .any(|t| t.contains("cue region is unchanged"))
+            );
+        }
+
+        #[tokio::test]
+        async fn stopping_a_conditional_hold_releases_it_without_waiting_for_its_duration() {
+            let injector = Arc::new(RecordingInjector::default());
+            let source = Arc::new(Indicator {
+                injector: injector.clone(),
+                reads: AtomicUsize::new(0),
+                sustained: true,
+                second_transition: false,
+            });
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig {
+                    visual_control: true,
+                    ..Default::default()
+                },
+                mapper(),
+                injector.clone(),
+                None,
+                Some(source),
+            )
+            .with_isolated_desktop();
+            let steps = [
+                "hold A",
+                "release",
+                "hold B 2800 when green 420,420 580,580 1000",
+            ]
+            .map(|s| skydive_proto::parse_dsl_line(s).unwrap().unwrap());
+            let runner = ScriptedTurnRunner::new(vec![steps.to_vec()]);
+            let (mut client, server) = in_memory_pair(16);
+            let controls = client.control_sender();
+            let actor = tokio::spawn(
+                SessionActor::new(SessionConfig::sidecar("stop-cue"), server, Arc::new(runner))
+                    .run(),
+            );
+            let stop = async {
+                loop {
+                    injector.down.notified().await;
+                    if injector.held.lock().unwrap().as_deref() == Some("B") {
+                        break;
+                    }
+                }
+                controls.send(ClientEvent::SessionStop).await.unwrap();
+                Instant::now()
+            };
+            let (result, stopped) = tokio::time::timeout(Duration::from_secs(4), async {
+                tokio::join!(
+                    executor.run_goal(&mut client, "Watch", ExecutionMode::Act, 5),
+                    stop
+                )
+            })
+            .await
+            .unwrap();
+            assert!(stopped.elapsed() < Duration::from_millis(300));
+            assert_eq!(result.status, ExecutorStatus::PausedByUser);
+            assert_eq!(
+                *injector.events.lock().unwrap(),
+                ["down(A)", "up(A)", "down(B)", "up(B)"]
+            );
+            actor.await.unwrap().unwrap();
+        }
+
+        #[tokio::test]
+        async fn moving_target_requires_a_new_decision_before_click_at_native_cursor() {
+            struct MovingTarget;
+            impl ScreenCaptureProvider for MovingTarget {
+                fn capture_display(
+                    &self,
+                    display_id: u16,
+                ) -> Result<CapturedRgbaFrame, PlatformError> {
+                    StaticCapture.capture_display(display_id)
+                }
+                fn capture_fresh(
+                    &self,
+                    display_id: u16,
+                ) -> Result<CapturedRgbaFrame, PlatformError> {
+                    let mut frame = self.capture_display(display_id)?;
+                    let center = (32 * 64 + 32) * 4;
+                    frame.rgba[center..center + 4].fill(250);
+                    Ok(frame)
+                }
+            }
+            let runner = ScriptedTurnRunner::new(vec![
+                vec![CommandBody::Click {
+                    button: MouseButton::Left,
+                    point: None,
+                }],
+                vec![CommandBody::Press { key: "Tab".into() }],
+                vec![CommandBody::Done {
+                    summary: "Replanned".into(),
+                }],
+            ]);
+            let injector = Arc::new(RecordingInjector {
+                pointer: Some((959.5, 539.5)),
+                ..RecordingInjector::default()
+            });
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig::default(),
+                mapper(),
+                injector.clone(),
+                None,
+                Some(Arc::new(MovingTarget)),
+            );
+            let (mut client, server) = in_memory_pair(8);
+            let actor = SessionActor::new(
+                SessionConfig::sidecar("moved").with_instant_router(false),
+                server,
+                Arc::new(runner),
+            );
+            let task = tokio::spawn(actor.run());
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(2),
+                executor.run_goal(&mut client, "Select", ExecutionMode::Act, 5),
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome.status, ExecutorStatus::Completed);
+            assert_eq!(*injector.events.lock().unwrap(), ["press(Tab)"]);
+            drop(client);
+            let _ = task.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn unconfirmed_click_cannot_repeat_with_a_different_coordinate_spelling() {
+            let click = |point| CommandBody::Click {
+                button: MouseButton::Left,
+                point,
+            };
+            let runner = ScriptedTurnRunner::new(vec![
+                vec![click(Some(Point::new(500.0, 500.0)))],
+                vec![click(None)],
+                vec![CommandBody::Done {
+                    summary: "Checked".into(),
+                }],
+            ]);
+            let (mut client, server) = in_memory_pair(8);
+            let actor = SessionActor::new(
+                SessionConfig::sidecar("toggle").with_instant_router(false),
+                server,
+                Arc::new(runner),
+            );
+            let task = tokio::spawn(actor.run());
+            let injector = Arc::new(RecordingInjector::default());
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig {
+                    max_settle_wait_ms: 20,
+                    ..ExecutorConfig::default()
+                },
+                mapper(),
+                injector.clone(),
+                None,
+                Some(Arc::new(StaticCapture)),
+            )
+            .with_isolated_desktop();
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(2),
+                executor.run_goal(&mut client, "Toggle once", ExecutionMode::Act, 5),
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome.status, ExecutorStatus::Completed);
+            assert_eq!(injector.events.lock().unwrap().len(), 1);
+            assert!(
+                outcome
+                    .trace
+                    .iter()
+                    .any(|line| line.contains("not yet confirmed"))
+            );
+            drop(client);
+            task.await.unwrap().unwrap();
+        }
+
+        #[tokio::test]
+        async fn remote_steer_interrupts_a_paced_click_and_skips_queued_input() {
+            let runner = Arc::new(ScriptedTurnRunner::new(vec![
+                vec![
+                    CommandBody::Click {
+                        button: MouseButton::Left,
+                        point: Some(Point::new(500.0, 500.0)),
+                    },
+                    CommandBody::Text {
+                        content: "obsolete".into(),
+                    },
+                ],
+                vec![CommandBody::Press { key: "Tab".into() }],
+                vec![CommandBody::Done {
+                    summary: "Steered".into(),
+                }],
+            ]));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}/v1/skylink", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                axum::serve(listener, skydive_server::build_router(runner))
+                    .await
+                    .unwrap();
+            });
+            let mut client = skydive_transport::connect_remote_skylink(&url)
+                .await
+                .unwrap();
+            let _ = client.recv_event().await;
+            let controls = client.control_sender();
+            let injector = Arc::new(RecordingInjector::default());
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig {
+                    click_pacing_ms: 60_000,
+                    ..ExecutorConfig::default()
+                },
+                mapper(),
+                injector.clone(),
+                Some(Arc::new(MockA11y {
+                    app: "Editor".into(),
+                    button: "Sign Out",
+                })),
+                None,
+            )
+            .with_click_pacing_observer(Arc::new(move |_, _, _| {
+                controls
+                    .try_send(ClientEvent::InputTextAppend {
+                        client_event_id: "correction".into(),
+                        submission_id: "corrected".into(),
+                        text: "Press Tab instead".into(),
+                        mode: ExecutionMode::Act,
+                        steer: true,
+                        partial: false,
+                        visual_control: false,
+                        target_os: None,
+                        desktop_state: None,
+                    })
+                    .unwrap();
+            }));
+
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(3),
+                executor.run_goal(&mut client, "Click the button", ExecutionMode::Act, 5),
+            )
+            .await
+            .expect("steer must not wait for click pacing to finish");
+            assert_eq!(outcome.status, ExecutorStatus::Completed);
+            assert_eq!(outcome.summary, "Steered");
+            assert_eq!(outcome.steps_executed, 1);
+            assert_eq!(*injector.events.lock().unwrap(), ["press(Tab)"]);
+            assert_eq!(*injector.released.lock().unwrap(), 2);
+            server.abort();
+        }
+
+        struct FocusAfterClick {
+            injector: Arc<RecordingInjector>,
+            after: Option<&'static str>,
+            writes: AtomicUsize,
+        }
+        impl AccessibilityProvider for FocusAfterClick {
+            fn frontmost_app_name(&self) -> Option<String> {
+                if self.injector.events.lock().unwrap().is_empty() {
+                    Some("Editor".into())
+                } else {
+                    self.after.map(str::to_owned)
+                }
+            }
+            fn element_at_point(
+                &self,
+                _: f32,
+                _: f32,
+            ) -> Result<Option<InteractiveNode>, PlatformError> {
+                Ok(None)
+            }
+            fn inspect_frontmost(&self) -> Result<AccessibilitySnapshot, PlatformError> {
+                Ok(AccessibilitySnapshot {
+                    frontmost_app: self.frontmost_app_name().unwrap_or_default(),
+                    window_bounds: RectPx {
+                        x: 0,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                    },
+                    interactive_nodes: vec![InteractiveNode {
+                        role: "Edit".into(),
+                        name: "Title".into(),
+                        bounds: RectPx {
+                            x: 100,
+                            y: 120,
+                            width: 240,
+                            height: 36,
+                        },
+                        enabled: true,
+                        is_password: false,
+                    }],
+                    focused_element: None,
+                })
+            }
+            fn try_background_set_value(&self, _: &str) -> Result<bool, PlatformError> {
+                self.writes.fetch_add(1, Ordering::Relaxed);
+                Ok(true)
+            }
+        }
+
+        #[tokio::test]
+        async fn pointer_focus_change_retires_keyboard_tail_until_reobservation() {
+            for (first, after) in [
+                (
+                    vec!["click left 500,500", "text \"draft\"", "press Return"],
+                    Some("Dialog"),
+                ),
+                (vec!["click left 500,500", "sleep 10", "press Return"], None),
+                (vec!["text #1 \"draft\"", "press Return"], Some("Other")),
+            ] {
+                let injector = Arc::new(RecordingInjector::default());
+                let provider = Arc::new(FocusAfterClick {
+                    injector: injector.clone(),
+                    after,
+                    writes: AtomicUsize::new(0),
+                });
+                let refreshes = Arc::new(AtomicUsize::new(0));
+                let inspections = refreshes.clone();
+                let recorded = Arc::new(AtomicUsize::new(0));
+                let captions = recorded.clone();
+                let mut executor = ClientExecutor::new(
+                    ExecutorConfig::default(),
+                    mapper(),
+                    injector.clone(),
+                    Some(provider.clone()),
+                    Some(Arc::new(StaticCapture)),
+                )
+                .with_isolated_desktop()
+                .with_command_observer(Arc::new(move |cmd| {
+                    if matches!(
+                        cmd,
+                        CommandBody::Text { .. } | CommandBody::TextElement { .. }
+                    ) {
+                        captions.fetch_add(1, Ordering::Relaxed);
+                    }
+                }))
+                .with_event_observer(Arc::new(move |event| {
+                    if matches!(
+                        event,
+                        skydive_platform::ExecutorEvent::Received(
+                            ServerEvent::ComputerInspectStarted { .. }
+                        )
+                    ) {
+                        inspections.fetch_add(1, Ordering::Relaxed);
+                    }
+                }));
+                let runner = ScriptedTurnRunner::new(vec![
+                    first
+                        .iter()
+                        .map(|line| skydive_proto::parse_dsl_line(line).unwrap().unwrap())
+                        .collect(),
+                    vec![CommandBody::Press { key: "Tab".into() }],
+                    vec![CommandBody::Done {
+                        summary: "Reobserved".into(),
+                    }],
+                ]);
+                let (mut client, server) = in_memory_pair(32);
+                let actor = SessionActor::new(
+                    SessionConfig::sidecar("focus-change").with_instant_router(false),
+                    server,
+                    Arc::new(runner),
+                );
+                let task = tokio::spawn(actor.run());
+                let outcome = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    executor.run_goal(&mut client, "Edit the title", ExecutionMode::Act, 6),
+                )
+                .await
+                .unwrap();
+                drop(client);
+                task.await.unwrap().unwrap();
+                assert_eq!(outcome.status, ExecutorStatus::Completed);
+                let events = injector.events.lock().unwrap();
+                assert!(events[0].starts_with("click("));
+                assert_eq!(events[1..], ["press(Tab)"], "{first:?}");
+                assert_eq!(refreshes.load(Ordering::Relaxed), 1);
+                assert_eq!(provider.writes.load(Ordering::Relaxed), 0);
+                assert_eq!(recorded.load(Ordering::Relaxed), 0);
+                assert!(!outcome.trace.iter().any(|line| line.contains("draft")));
+            }
+        }
+
+        #[tokio::test]
+        async fn stage5_client_executor_multi_step_nack_and_human_yield() {
+            let mapper = mapper();
+
+            // 1) Multi-step move -> click (snapped) -> text -> next turn -> done
+            let injector = Arc::new(RecordingInjector::default());
+            let runner = Arc::new(ScriptedTurnRunner::new(vec![
+                vec![
+                    CommandBody::Move {
+                        point: Point::new(500.0, 500.0),
+                    },
+                    CommandBody::Click {
+                        button: MouseButton::Left,
+                        point: Some(Point::new(500.0, 500.0)),
+                    },
+                    CommandBody::Text {
+                        content: "你好 🚀".to_owned(),
+                    },
+                ],
+                vec![CommandBody::Done {
+                    summary: "All steps completed".to_owned(),
+                }],
+            ]));
+            let (mut client, server) = in_memory_pair(32);
+            let actor_handle = tokio::spawn(
+                SessionActor::new(SessionConfig::sidecar("exec-1"), server, runner).run(),
+            );
+            let _ = client.recv_event().await; // SessionCreated
+
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig {
+                    initial_settle_wait_ms: 1,
+                    settle_poll_interval_ms: 1,
+                    max_settle_wait_ms: 50,
+                    expected_app: Some("Excel".to_owned()),
+                    ..ExecutorConfig::default()
+                },
+                mapper.clone(),
+                Arc::clone(&injector) as Arc<dyn InputInjector>,
+                Some(Arc::new(MockA11y {
+                    app: "Excel".to_owned(),
+                    button: "OK",
+                })),
+                Some(Arc::new(StaticCapture)),
+            );
+            let outcome = executor
+                .run_goal(&mut client, "Fill Q4", ExecutionMode::Act, 10)
+                .await;
+            assert_eq!(outcome.status, ExecutorStatus::Completed);
+            assert_eq!(outcome.steps_executed, 3);
+            assert!(
+                injector
+                    .events
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .is_some_and(|event| event.starts_with("text("))
+            );
+            assert!(outcome.final_frame_webp.is_some());
+            assert!(*injector.released.lock().unwrap() >= 1);
+            let _ = client.send_event(ClientEvent::SessionStop).await;
+            let _ = actor_handle.await;
+
+            // 2) Human physical yield aborts batch and calls release_all
+            let injector2 = Arc::new(RecordingInjector::default());
+            let runner2 = Arc::new(ScriptedTurnRunner::new(vec![vec![CommandBody::Move {
+                point: Point::new(100.0, 100.0),
+            }]]));
+            let (mut client2, server2) = in_memory_pair(16);
+            let actor_handle2 = tokio::spawn(
+                SessionActor::new(SessionConfig::sidecar("exec-2"), server2, runner2).run(),
+            );
+            let _ = client2.recv_event().await;
+            let mut executor2 = ClientExecutor::new(
+                ExecutorConfig::default(),
+                mapper,
+                Arc::clone(&injector2) as Arc<dyn InputInjector>,
+                None,
+                None,
+            );
+            executor2
+                .human_interrupt_flag()
+                .store(true, Ordering::Release);
+            let yield_outcome = executor2
+                .run_goal(&mut client2, "Move", ExecutionMode::Act, 5)
+                .await;
+            assert_eq!(yield_outcome.status, ExecutorStatus::PausedByUser);
+            assert!(*injector2.released.lock().unwrap() >= 1);
+            let _ = client2.send_event(ClientEvent::SessionStop).await;
+            let _ = actor_handle2.await;
+        }
     }
 
     #[tokio::test]

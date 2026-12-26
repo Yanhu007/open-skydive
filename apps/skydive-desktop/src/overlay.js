@@ -282,12 +282,14 @@
     return Promise.resolve();
   };
 
+  let taskId = null;
   function resolveGuardian(approved, scope) {
     if (!state.activeCheckId) return;
     const checkId = state.activeCheckId;
     state.activeCheckId = null;
     guardianCard.classList.add("hidden");
-    invoke("approve_safety_check", { check_id: checkId, approved, scope });
+    invoke("approve_safety_check", { taskId, checkId, approved, scope })
+      .catch((error) => console.error("Approval was not delivered", error));
   }
 
   document.getElementById("guardian-approve-once").addEventListener("click", () => resolveGuardian(true, "once"));
@@ -322,7 +324,9 @@
     },
     showGuardianCard(checkId, explanation, x, y) {
       state.activeCheckId = checkId;
-      guardianReason.textContent = explanation;
+      // The OS overlay stays click-through. Live decisions belong to the HUD.
+      guardianCard.querySelector(".guardian-actions").style.display = taskId ? "none" : "";
+      guardianReason.textContent = taskId ? `${explanation} Review in the HUD.` : explanation;
       guardianCard.style.left = `${Math.min(window.innerWidth - 360, Math.max(16, toPxX(x ?? 500)))}px`;
       guardianCard.style.top = `${Math.min(window.innerHeight - 140, Math.max(64, toPxY(y ?? 300)))}px`;
       guardianCard.classList.remove("hidden");
@@ -348,7 +352,14 @@
     window.__TAURI__.event.listen("skydive-ui-event", (event) => {
       const ev = event.payload;
       if (!ev || !ev.kind) return;
-      if (ev.kind === "move_cursor" && ev.point) {
+      if (ev.kind === "task_started") {
+        taskId = ev.task_id;
+      } else if (ev.kind === "task_finished" && ev.task_id === taskId) {
+        taskId = null;
+        state.activeCheckId = null;
+        state.clickPacing = null;
+        guardianCard.classList.add("hidden");
+      } else if (ev.kind === "move_cursor" && ev.point) {
         window.__SKYDIVE_OVERLAY__.moveCursor(ev.point.x, ev.point.y, ev.speed);
       } else if (ev.kind === "overlay_annotation" && ev.command) {
         window.__SKYDIVE_OVERLAY__.pushAnnotation(ev.command);
@@ -356,6 +367,9 @@
         window.__SKYDIVE_OVERLAY__.clear();
       } else if (ev.kind === "guardian_prompt") {
         window.__SKYDIVE_OVERLAY__.showGuardianCard(ev.check_id, ev.explanation);
+      } else if (ev.kind === "guardian_dismissed") {
+        state.activeCheckId = null;
+        guardianCard.classList.add("hidden");
       } else if (ev.kind === "click_pacing" && ev.point) {
         window.__SKYDIVE_OVERLAY__.showClickPacing(ev.point.x, ev.point.y, ev.label, ev.duration_ms);
       } else if (ev.kind === "update_anchored_annotations" && Array.isArray(ev.annotations)) {

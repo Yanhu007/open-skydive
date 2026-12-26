@@ -6,17 +6,20 @@ pub mod error;
 pub mod latest_slot;
 pub mod shm;
 pub mod stream_mux;
+mod task_control;
 #[cfg(feature = "webrtc-compat")]
 pub mod webrtc_compat;
 pub mod ws_client;
 
 pub use channel::{
-    ClientTransport, DEFAULT_CONTROL_CAPACITY, ServerTransport, SharedFrameRing, in_memory_pair,
+    ClientTransport, DEFAULT_CONTROL_CAPACITY, ScreenObservation, ServerTransport, SharedFrameRing,
+    in_memory_pair,
 };
 pub use error::TransportError;
 pub use latest_slot::LatestFrameSlot;
 pub use shm::OsSharedFrameRing;
 pub use stream_mux::StreamMux;
+pub use task_control::{TaskControls, TaskLease};
 #[cfg(feature = "webrtc-compat")]
 pub use webrtc_compat::{WebRtcCompatAdapter, WebRtcCompatConfig, WebRtcPacket};
 pub use ws_client::connect_remote_skylink;
@@ -30,6 +33,23 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn steering_backpressure_cannot_drop_the_hard_stop() {
+        let controls = TaskControls::default();
+        let lease = controls.claim("a".into(), ExecutionMode::Act).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        lease.connect(tx);
+        controls.steer("a", "Use the other tab".into()).unwrap();
+        assert!(controls.steer("a", "More".into()).is_err());
+        assert!(controls.interrupt(true).unwrap());
+        assert!(controls.active_id().is_none());
+        assert!(matches!(
+            rx.recv().await,
+            Some(ClientEvent::InputTextAppend { .. })
+        ));
+        assert_eq!(rx.recv().await, Some(ClientEvent::SessionStop));
+    }
 
     #[tokio::test]
     async fn newest_frame_slot_drops_stale_frames_while_control_events_stay_ordered() {
@@ -52,7 +72,9 @@ mod tests {
                 mode: ExecutionMode::Act,
                 steer: true,
                 partial: false,
+                visual_control: false,
                 target_os: None,
+                desktop_state: None,
             })
             .await
             .unwrap();
@@ -76,6 +98,46 @@ mod tests {
             client.recv_event().await,
             Some(ServerEvent::SessionCreated { .. })
         ));
+    }
+
+    #[test]
+    fn temporal_evidence_replaces_as_a_unit_and_drops_unrelated_frames() {
+        use skydive_proto::ContextFrame;
+        let (client, server) = in_memory_pair(4);
+        let sample = |ts| ContextFrame {
+            frame: make_frame(ts),
+            speech_onset: ts == 1,
+        };
+        let mut other_display = sample(2);
+        other_display.frame.display_id = 3;
+        let mut old_generation = sample(3);
+        old_generation.frame.frame_generation = 100;
+        let mut context = vec![
+            sample(9),
+            sample(7),
+            sample(1),
+            sample(7),
+            sample(15),
+            other_display,
+            old_generation,
+        ];
+        for item in &mut context {
+            item.frame.width = 128;
+            item.frame.height = 80;
+        }
+        client.push_observation(make_frame(11), context);
+        let obs = server.try_take_observation().unwrap();
+        assert!(obs.context[0].speech_onset);
+        assert_eq!(
+            obs.context
+                .iter()
+                .map(|c| c.frame.capture_ntp_ms)
+                .collect::<Vec<_>>(),
+            [1, 7, 9]
+        );
+        client.push_observation(make_frame(11), obs.context);
+        client.push_screen_frame(make_frame(12));
+        assert!(server.try_take_observation().unwrap().context.is_empty());
     }
 
     #[test]

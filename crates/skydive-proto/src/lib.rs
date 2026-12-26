@@ -13,16 +13,20 @@ pub use ax_compactor::{
     is_electron_or_chromium_app,
 };
 
-pub use dsl::{CommandBody, DslLineStream, DslParseError, format_dsl_line, parse_dsl_line};
+pub use dsl::{
+    CommandBody, CueColor, DslLineStream, DslParseError, VisualBatch, VisualCue, VisualGesture,
+    format_dsl_line, parse_dsl_line,
+};
 pub use events::{
     ApprovalScope, ClientEvent, CommandExecutionResult, CommandTiming, CommandUpdate,
-    CommandUpdateOp, InspectScope, InteractiveNode, MAX_MEMORY_ATTACHMENT_BYTES,
-    MemoryHistoryEntry, NackReason, RectPx, SafetyOutcome, SafetyTier, ServerEvent,
-    SessionCapabilities, StageTimings,
+    CommandUpdateOp, DragFeedback, InspectScope, InteractiveNode, MAX_MEMORY_ATTACHMENT_BYTES,
+    MemoryHistoryEntry, NackReason, PassiveWaitTiming, PassiveWaitTrigger, RectPx, SafetyOutcome,
+    SafetyTier, ServerEvent, SessionCapabilities, StageTimings, TRACK_REST_MS, TrackedTarget,
 };
 pub use frame::{
-    AudioOpusPayload, CursorCropPayload, ENVELOPE_HEADER_LEN, Envelope, FrameCodecError,
-    FrameFlags, FrameType, MAX_CONTROL_JSON_LEN, MAX_PAYLOAD_LEN, SKYLINK_MAGIC, SKYLINK_VERSION,
+    AudioOpusPayload, ContextFrame, CursorCropPayload, ENVELOPE_HEADER_LEN, Envelope,
+    FrameCodecError, FrameFlags, FrameType, MAX_CONTEXT_FRAMES, MAX_CONTROL_JSON_LEN,
+    MAX_PAYLOAD_LEN, MAX_TRACK_AGE_MS, MOTION_HORIZON_MS, SKYLINK_MAGIC, SKYLINK_VERSION,
     ScreenFramePayload, SharedMemoryDescriptorPayload,
 };
 pub use host_rpc::{

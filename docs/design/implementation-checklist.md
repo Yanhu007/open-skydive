@@ -56,7 +56,8 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
   - [x] Consume `ServerEvent::ComputerCommands` (`begin` / `delta` / `ready` / `cancelled`).
   - [x] Map normalized `[0, 1000]` / `LogicalPx` coordinates through `CoordinateMapper`.
   - [x] Apply `< 1 ms` AX/UIA magnetic click snapping (`element_at_point` + `magnetic_snap_logical`) prior to `click`.
-  - [x] Execute all pointer/keyboard/control commands (`move`, `click`, `drag`, `scroll`, `text`, `press`, `hotkey`, `hold`, `release`, `sleep`).
+  - [x] Execute `move`, `click`, cancellable `drag`, `scroll`, `text`, `press`, `hotkey`, `release` and `sleep`.
+  - [x] Support [batch-scoped `hold` and `release`](protocol-and-host-integration.md#11-pointer-keyboard-native-os-fast-path--control-grammar) with tagged key-down, bounded waits, interruption cleanup and rejection of split keyboard chords.
   - [x] Respond to `CommandBody::Inspect` with `ClientEvent::ComputerInspectResult` + `2x` cursor crop.
   - [x] Flush a final verification frame and terminate cleanly upon `CommandBody::Done`.
 - [x] **5.2 Guarded Speculative Micro-Batches & Fast `nack`**
@@ -118,6 +119,7 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
   - [x] Implement near-target interactive `GuardianCard` (`Approve Once` / `Session` / `Cancel`) and per-annotation `dismissAnnotation(id)` support.
 - [x] **8.3 Standalone Device Code Login UX**
   - [x] Present GitHub Device Code `user_code` and one-click `verification_uri` launch banner in HUD (`DeviceCodePrompt`).
+  - [x] Reuse an explicitly approved [standalone login](../../README.md#standalone-copilot-sign-in) through macOS Keychain or Windows Credential Manager. Refresh API leases in memory, refuse endpoint overrides without explicit credentials and support local logout.
 
 ### Stage 9 — `skydive-lab` Acceptance Benchmarks, macOS Native Backend & Community Eval Suites (`79c6550` .. `4992e12`)
 > Pass all six objective acceptance criteria, deliver real-device macOS native support, and establish Windows / macOS / Linux (`OSWorld-Verified`) baselines.
@@ -151,7 +153,7 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
   - [x] Automatic `LastPresentTime`/black-frame/`DXGI_ERROR_ACCESS_LOST` fallback to `Win32DesktopCapture` (GDI).
 - [x] **9.5.3 Native Fast-Path DSL Primitives & Low-Latency Observation Pipeline** (`crates/skydive-proto/src/dsl.rs`, `skydive-platform/src/executor.rs`, `capture.rs`, `skydive-server/src/session.rs`)
   - [x] Expanded DSL from 21 to **25 commands** adding `open_app`, `focus_app` (Z-order promotion), `open_uri` (native `ShellExecuteW` without keystroke leakage + auto-attached UIA snapshot), and `verify_uia` (fast `< 5 ms` single-turn verification macro).
-  - [x] Implemented zero-WebP RGBA settlement diff (`diff_rgba_frame`), `1280px` default frame width, single-image normal turns (`prev_keyframe` attached on escalated/`nack` turns), Turn 0 `[Desktop state]` visible-window injection, and below-the-fold UIA `Text` node collection.
+  - [x] Implemented zero-WebP RGBA settlement diff (`diff_rgba_frame`), `1280px` default frame width, optional single-image routine turns, Turn 0 `[Desktop state]` visible-window injection, and below-the-fold UIA `Text` node collection.
   - [x] Hardened loop reliability: `goal_completed` deadlock fix on `nack`/command errors, stale server-event drain before new goals, empty-turn retry with effort escalation, same-turn `inspect` deduplication, auto-centering cursor before `scroll`, and post-injection cursor rebound filtering in `WH_MOUSE_LL`.
 - [x] **9.5.4 Live Overlay Daemon UDP Bridge & MCP Host Streaming** (`apps/skydive-desktop/src-tauri/src/main.rs`, `crates/skydive-mcp/src/main.rs`, `sidecar_backend.rs`)
   - [x] Added `skydive-desktop --overlay-daemon` UDP bridge (`127.0.0.1:19425`, auto-spawned by `skydive-mcp`, opt-out via `SKYDIVE_NO_OVERLAY=1`, auto-hides after 15 s idle).
@@ -210,11 +212,48 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
   - [x] Add busy-screen animated-region throttling in `SettlementDetector` (`novel_dirty_tiles`, `should_suppress_busy_upload` suppressing redundant frames inside persistent animated regions with unchanged AX/UIA tree) and Target-First virtual cursor preview (`crates/skydive-platform/src/settlement.rs`, `executor.rs`).
   - [x] Add `skydive-cli doctor [--write-readiness <path>]`, secret-free `ReadinessReport` (`readiness.json`), Per-App Notes (`AppNotesStore`, `skydive-cli notes`), first-class visual `ExecutionMode::DryRun` preview mode, and macOS local self-signed identity script (`scripts/macos-local-identity.sh`) preserving TCC grants across rebuilds (`crates/skydive-platform/src/app_notes.rs`, `crates/skydive-mcp/src/bin/skydive-cli.rs`, `crates/skydive-proto/src/types.rs`).
   - [x] Add `skydive-lab bench-speed` offline 6-clock deterministic latency regression suite (`endpoint`, `feedback`, `pointer`, `action`, `answer`, `done` + `frames_to_model` under quiet & busy-screen fixtures) (`crates/skydive-lab/src/bench_speed.rs`, `main.rs`).
-- [x] **11.6 Streaming Voice Input ("Act While You Speak") & Realtime Full-Duplex Extensions**
+- [ ] **11.6 Streaming Voice Input ("Act While You Speak") & Realtime Full-Duplex Extensions**
   - [x] Add optional `partial: bool` to `ClientEvent::InputTextAppend`, `ClientEvent::VoiceBargeIn`, and `StageTimings.speech_end_to_first_action_ms` (`crates/skydive-proto/src/events.rs`, `crates/skydive-server/src/session.rs`).
-  - [x] Integrate local privacy-first STT (`whisper.cpp` raw-TCP loopback-only blocking redirects/proxies + ONNX Runtime Parakeet/Canary/Whisper local model discovery) and `NoiseEscapingVad` feeding incremental clauses & barge-in into `SessionActor` (`crates/skydive-platform/src/voice.rs`).
-  - [x] Bind `Cmd/Ctrl + D` instant voice/text toggle (`GlobalHotkeySpec::voice_toggle()` + HUD mic toggle), `0x05 AudioOpusFrame`, and 48 kHz clean-room synthesized UI sound cues (`crates/skydive-platform/src/hotkey.rs`, `voice.rs`, `apps/skydive-desktop`).
-  - [x] Add optional realtime multimodal full-duplex lane (`FullDuplexController` with variable FPS + dirty-region crops + barge-in interruption + `speech_end -> first_action` negative-latency metric), feature-gated `webrtc-compat` (`crates/skydive-transport/src/webrtc_compat.rs`), parallel `BackgroundSandboxPool`, and Guide Mode `WalkthroughExporter` (`crates/skydive-server/src/duplex.rs`).
+  - [x] Provide local `whisper.cpp` loopback STT, ONNX model discovery and `NoiseEscapingVad` primitives (`crates/skydive-platform/src/voice.rs`).
+  - [x] Bind `Cmd/Ctrl + D` when local STT is configured and provide the HUD mic toggle. The `0x05 AudioOpusFrame` codec is reserved; `supports_voice` does not advertise raw audio ingestion.
+  - [x] Add `FullDuplexController` timing and crop helpers, feature-gated `webrtc-compat` packet mapping, `BackgroundSandboxPool` and `WalkthroughExporter` (`crates/skydive-server/src/duplex.rs`).
+  - [x] **P0.1** Preempt in-flight turns, fence retired batches in the executor, invalidate outstanding approvals and discard interrupted Copilot connections. See [SkyLink cancellation semantics](protocol-and-host-integration.md#23-interrupting-a-turn).
+  - [x] **P0.2** Connect HUD controls and Guardian decisions to the actual executor. Announce active MCP task IDs over stdio and HTTP SSE; reject overlapping tasks and stale controls.
+  - [x] **P1.1** Connect opt-in native microphone capture, periodic VAD hypotheses and bounded loopback STT. Retire the current batch at onset; accept only a current final transcript.
+  - [x] **P1.2** Overlap post-input observation with generation, pair scoped motion/onset previews with the current frame, recheck changed targets and suppress unconfirmed repeated activations.
+  - [x] Select time-spaced thumbnails and label earlier inputs relative to the current screen without retaining images in the conversation prefix. Extra sampling between decisions is opt-in (`SKYDIVE_MOTION_SAMPLING=1` on the client).
+  - [x] Support opt-in [visual controls](protocol-and-host-integration.md#visual-controls): replay the decision gap before following a target, fence stale activations, and gate a key and one dependent hold on separate observed transitions.
+  - [x] Return frame-matched drag displacement, shorten unchanged repeat cue waits and require new visual evidence on recovery. [Fixed-input checks](../research/miniskydive-realtime-comparison.md#position-feedback-and-repeat-waits) separate these effects from live success.
+  - [x] Add an optional [one-step watch](protocol-and-host-integration.md#one-step-watch) after a passive wait, with a bounded handoff to the primary for all activations and verification.
+  - [x] Isolate the watch socket, limit missed deadlines per goal and [compare the two routing policies on the same build](../research/miniskydive-realtime-comparison.md#live-one-step-watch-experiments). The observer did not deliver a usable command in either cohort.
+  - [x] Carry forward all five open outcomes in the [visual reliability plan](implementation-roadmap.md#visual-reliability-plan) using the [decision-age audit](../research/miniskydive-realtime-comparison.md#decision-age-audit).
+  - [x] **P0-A implementation** Prepare local candidate paths before the tracking point arrives. Confirm the original patch and current pixels after history eviction.
+  - [x] **P0-B implementation** Bound routine moving-screen decisions by the visual evidence lifetime, allow one fresh replacement and stop if that replacement also expires.
+  - [x] **P0-C first pass** Trim over-age keyframes on eligible waits and prewarm a missing primary socket during an optional watch.
+  - [x] **P0 measurement** Compare late first movements, official outcomes, repeated waits and inspections, local capture and paired reaction times in the [three-way live retest](../research/miniskydive-realtime-comparison.md#three-way-p0-retest).
+  - [x] **P0-A/B handoff** Recheck a previously settled fixed position without extending pointer movement. On loss, preserve motion previews and reject dependent input even if a safety event discards the sample window.
+  - [x] Adopt [general desktop optimization goals](implementation-roadmap.md#general-desktop-optimization-goals). Use Arena as external evidence only, not the optimization objective.
+  - [x] Reject expired tracked activations and changed item context; do not transfer the pointer to a stationary lookalike. Check valid clicks and explicit recovery on an [independent list fixture](../research/miniskydive-realtime-comparison.md#same-control-different-item).
+  - [x] Measure first correct input and verified completion on successful replays by scenario, profile and path. Retain failures in work per success. [Reject polling changes that buy speed with extra calls](../research/miniskydive-realtime-comparison.md#timing-proposals-rejected-on-cost).
+  - [x] Add [paired desktop verdicts](evaluation-and-benchmarks.md#automatic-desktop-verdict) for frozen inputs, both user clocks, per-success work, recorded WAA and native review. [Recheck the three archived comparisons](../research/miniskydive-realtime-comparison.md#automatic-verdict-on-frozen-inputs) without promoting synthetic results.
+  - [x] Separate waits ending on visual settlement from forced deadline pulls in local telemetry and matched replay. [Exercise intermediate screens](../research/miniskydive-realtime-comparison.md#intermediate-screen-study) with independent rendered layouts, a no-accessibility control and results arriving after the wait budget.
+  - [x] Run the [live readiness and macOS audit](../research/miniskydive-realtime-comparison.md#live-readiness-and-macos-audit), stop native WAA on physical takeover, and reproduce cross-app text dispatch in isolation. Withhold dependent keyboard input until a new observation when pointer selection changes apps.
+  - [x] [Trace post-result waits](../research/miniskydive-realtime-comparison.md#when-the-result-is-already-on-screen) against the request image rather than the final capture. Continue an edit verification on one acknowledged fresh read without reissuing the edit or synthesizing completion.
+  - [x] [Freeze the current screen and compare five evidence variants](../research/miniskydive-realtime-comparison.md#which-evidence-helps-a-completion-decision). Reject the apparent gain confined to the pad layout. Distinguish dispatched from applied inputs in isolated replay.
+  - [ ] Resolve missing-feedback retries without preventing a deliberate second activation. Test both intents on the same controls and preserve valid adjacent targets.
+  - [ ] Recheck focus changes and intended app handoffs natively after the guard. Separate model-selected waits without any challenge from repeated verification on held-out tasks.
+  - [ ] **P0 acceptance** Preserve identity through dispatch, keep valid controls actionable and demonstrate recovery after a stale decision. A first on-target sample is not a correct answer.
+  - [x] **P1-A execution** Guard dependent gestures at both ends, retain bounded drag measurements through combined holds, require new pixels and challenge immediate completion after manipulation.
+  - [x] **P1-A correction** Preserve a disjoint second stroke only after checking the whole path on a fresh post-release screen. Keep the [blanket-boundary regression](../research/miniskydive-realtime-comparison.md#gesture-checkpoint-retest) separate from the corrected build.
+  - [x] Compare the [corrected build against `main`](../research/miniskydive-realtime-comparison.md#final-matched-text-comparison) in a new window, including both unapproved baseline stops and a paired sensitivity check.
+  - [x] **P1-A feedback** Refine small handle movements independently of the destination, detect repeated per-axis shortfalls and request fresh verification before premature activation. Separate the [fixed controls](../research/miniskydive-realtime-comparison.md#fixed-action-controls) from the [33-trial live comparison](../research/miniskydive-realtime-comparison.md#live-handoff-comparison).
+  - [ ] **P0-B/C recovery** Identify why moving-surface drags return to observation without input and reproduce the A2 pass-rate loss without weakening the target check.
+  - [ ] **P1-A acceptance** Verify alignment through final placement, including loss and reacquisition, against the application's own outcome.
+  - [ ] **P1-B** Demonstrate nonblocking observation with primary-only input authority and a measurable correct-completion benefit.
+  - [ ] Demonstrate [matched generalization, latency and cost](evaluation-and-benchmarks.md#general-desktop-comparisons) before changing defaults. The [paired experiment](../research/miniskydive-realtime-comparison.md#visual-control-experiment) improved correct answers per minute, not verified completion speed.
+  - [x] **P2** Implement six matched profiles, timed reference and recorded PCM tracks, and separate cold, warm and zero-model results. [Offline measurements](../research/miniskydive-realtime-comparison.md#matched-replay-in-open-skydive) do not justify changing the production defaults.
+  - [x] Compare [live text instructions on Skydive-Arena](../research/miniskydive-realtime-comparison.md#text-instruction-trials-on-skydive-arena) against `main`, separating official success from time to a results screen.
+  - [ ] **Release evidence**: Repeat with a live model and actual local speech recognition, then verify microphone, capture exclusion, focus, human takeover and recorded GUI tasks on macOS and Windows. See [acceptance criteria](implementation-roadmap.md#realtime-control-plan).
 
 ### Stage 12 — CI/CD, Security Audit, Signed Installers & Ecosystem Distribution
 - [ ] **12.1 Cross-Platform GitHub Actions CI**

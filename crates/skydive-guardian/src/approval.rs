@@ -65,6 +65,7 @@ impl GuardianEngine {
             && !matches!(
                 command,
                 CommandBody::Move { .. }
+                    | CommandBody::Release
                     | CommandBody::Sleep { .. }
                     | CommandBody::VerifyUia { .. }
                     | CommandBody::Inspect
@@ -148,9 +149,14 @@ impl GuardianEngine {
         Some(pending)
     }
 
+    /// Discards uncommitted commands without revoking previously granted session permissions.
+    pub fn cancel_pending(&mut self) {
+        self.pending.clear();
+    }
+
     /// Cancels all pending approvals and clears session grants (e.g. on stop or host revocation).
     pub fn revoke_all(&mut self) {
-        self.pending.clear();
+        self.cancel_pending();
         self.session_grants.clear();
         self.approved_apps.clear();
     }

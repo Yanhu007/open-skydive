@@ -12,8 +12,8 @@ use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
 use skydive_copilot::DEFAULT_COPILOT_MODEL;
 use skydive_proto::{
-    ClientEvent, CursorCropPayload, Envelope, FrameFlags, FrameType, ScreenFramePayload,
-    ServerMode, SessionCapabilities,
+    ClientEvent, ContextFrame, CursorCropPayload, Envelope, FrameFlags, FrameType,
+    MAX_CONTEXT_FRAMES, ScreenFramePayload, ServerMode, SessionCapabilities,
 };
 use skydive_transport::{DEFAULT_CONTROL_CAPACITY, in_memory_pair};
 
@@ -69,6 +69,7 @@ async fn handle_skylink_socket(socket: WebSocket, state: AppState) {
     });
 
     let (mut ws_sink, mut ws_stream) = socket.split();
+    let mut context = Vec::new();
 
     loop {
         tokio::select! {
@@ -90,17 +91,29 @@ async fn handle_skylink_socket(socket: WebSocket, state: AppState) {
                         };
                         match env.frame_type {
                             FrameType::ControlJson => {
+                                context.clear();
                                 if let Ok(ev) = serde_json::from_slice::<ClientEvent>(&env.payload)
                                     && client_tx_rx.send_event(ev).await.is_err()
                                 {
                                     break;
                                 }
                             }
+                            FrameType::ContextFrameWebP => {
+                                if context.len() < MAX_CONTEXT_FRAMES
+                                    && let Ok(frame) = ScreenFramePayload::decode_with_flags(env.payload, env.flags)
+                                {
+                                    context.push(ContextFrame {
+                                        frame,
+                                        speech_onset: env.flags.contains(FrameFlags::SPEECH_ONSET),
+                                    });
+                                }
+                            }
                             FrameType::ScreenFrameWebP => {
+                                let previews = std::mem::take(&mut context);
                                 if let Ok(frame) =
                                     ScreenFramePayload::decode_with_flags(env.payload, env.flags)
                                 {
-                                    client_tx_rx.push_screen_frame(frame);
+                                    client_tx_rx.push_observation(frame, previews);
                                 }
                             }
                             FrameType::CursorCropWebP => {

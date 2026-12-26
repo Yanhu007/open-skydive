@@ -6,7 +6,9 @@ pub mod app_notes;
 pub mod capture;
 pub mod capture_ring;
 pub mod coordinates;
+mod drag;
 pub mod executor;
+mod held_key;
 pub mod hotkey;
 pub mod ink_tracking;
 pub mod input_guards;
@@ -19,13 +21,16 @@ pub mod macos_capture;
 #[cfg(target_os = "macos")]
 pub mod macos_hook;
 pub mod magic_tag;
+mod observation;
 pub mod permissions_guide;
 pub mod recorder;
 pub mod remote_executor;
 pub mod secure_mask;
 pub mod settlement;
+pub mod speech;
 pub mod trace_log;
 pub mod traits;
+mod visual_control;
 pub mod voice;
 #[cfg(target_os = "windows")]
 pub mod windows;
@@ -53,8 +58,8 @@ pub use coordinates::{
     magnetic_snap_logical,
 };
 pub use executor::{
-    ClickPacingObserver, ClientExecutor, CommandObserver, ExecutorConfig, ExecutorOutcome,
-    ExecutorStatus,
+    ClickPacingObserver, ClientExecutor, CommandObserver, EventObserver, ExecutorConfig,
+    ExecutorEvent, ExecutorOutcome, ExecutorStatus,
 };
 pub use hotkey::{GlobalHotkeyGuard, GlobalHotkeySpec};
 pub use ink_tracking::{AnchoredAnnotation, InkTracker, transform_command_for_window};
@@ -65,6 +70,7 @@ pub use input_guards::{
 pub use magic_tag::{
     BASE_MAGIC_TAG, DOUBLE_ESC_WINDOW, RawInputEvent, SyntheticEventTag, YieldAction, YieldDetector,
 };
+pub use observation::speech_onset_preview;
 pub use permissions_guide::{
     PermissionGuideCallout, PermissionStep, SystemSettingsPage, build_permission_guide,
     detect_system_settings_page,
@@ -88,8 +94,8 @@ pub use trace_log::{
     DEFAULT_TRACE_DIR, SessionTraceLogger, TraceRecord, redact_secrets, sanitize_command_for_log,
 };
 pub use traits::{
-    AccessibilityProvider, AccessibilitySnapshot, DisplayTopologyProvider, InputInjector,
-    PlatformError, ScreenCaptureProvider,
+    AccessibilityProvider, AccessibilitySnapshot, DisplayTopologyProvider, DragPhase,
+    InputInjector, PlatformError, ScreenCaptureProvider,
 };
 pub use voice::{
     AUDIO_SAMPLE_RATE_48K, LocalSttClient, LoopbackTarget, NoiseEscapingVad, OnnxSttModel,
@@ -886,7 +892,10 @@ mod tests {
                 Ok(None)
             }
             fn inspect_frontmost(&self) -> Result<AccessibilitySnapshot, PlatformError> {
-                Ok(AccessibilitySnapshot::default())
+                Ok(AccessibilitySnapshot {
+                    frontmost_app: "Editor".into(),
+                    ..AccessibilitySnapshot::default()
+                })
             }
             fn try_background_invoke(&self, _x: f32, _y: f32) -> Result<bool, PlatformError> {
                 *self.invokes.lock().unwrap() += 1;
@@ -1006,7 +1015,10 @@ mod tests {
             .await
             .unwrap();
 
-        let outcome = exec_task.await.unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(3), exec_task)
+            .await
+            .expect("a stable semantic target should not need a recovery turn")
+            .unwrap();
         assert_eq!(outcome.status, ExecutorStatus::Completed);
         assert_eq!(*invokes.lock().unwrap(), 1);
         assert_eq!(*values.lock().unwrap(), vec!["BackgroundValue".to_owned()]);

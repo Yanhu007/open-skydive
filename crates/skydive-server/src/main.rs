@@ -18,6 +18,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             endpoint: std::env::var("SKYDIVE_COPILOT_ENDPOINT").ok(),
         }));
         let client = CopilotResponsesClient::new(provider)?;
+        let _keepalive = client.spawn_ws_keepalive();
         Arc::new(CopilotTurnRunner::new(client))
     } else {
         Arc::new(ScriptedTurnRunner::default())

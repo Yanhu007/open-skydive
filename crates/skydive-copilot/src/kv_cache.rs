@@ -1,15 +1,19 @@
-//! Append-only KV-cache-friendly conversation prefix engine and 3-image tail temporal vision bundler.
+//! Append-only KV-cache-friendly conversation prefix and bounded temporal observation tail.
 //!
 //! Enforces CLAUDE.md Invariant #5:
 //! - Never mutates or re-serializes prior turn items in `input[]`.
 //! - Never leaves stale full-resolution screenshots in historical turns.
 //! - Images live ONLY in the active tail observation item.
 
+use std::fmt::Write as _;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use serde_json::{Value, json};
-use skydive_proto::{ExecutionMode, ReasoningEffort};
+use skydive_proto::{
+    ContextFrame, DragFeedback, ExecutionMode, ReasoningEffort, TrackedTarget, VisualGesture,
+};
 
 /// Default periodic compaction cadence (`K = 48` turns) to avoid KV-cache thrashing on 50-step tasks.
 pub const DEFAULT_COMPACTION_INTERVAL: usize = 48;
@@ -89,9 +93,35 @@ pub fn system_prompt_for_os(target_os: Option<&str>) -> &'static str {
     }
 }
 
-/// Three-image temporal vision bundle attached ONLY to the active tail observation turn.
-#[derive(Debug, Clone)]
+/// A transient interpretation of consecutive observations, never an input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisualWarning {
+    TrackLost,
+    LimitedHorizontal,
+    LimitedVertical,
+    LimitedBoth,
+}
+
+/// Temporal vision bundle attached ONLY to the active tail observation turn.
+#[derive(Debug, Clone, Default)]
 pub struct TemporalVisionBundle {
+    /// The current executor elected to run bounded visual controls.
+    pub visual_control: bool,
+    /// Acknowledged input to check against this image, not a claim of success.
+    pub gesture: VisualGesture,
+    pub tracked_target: Option<TrackedTarget>,
+    pub drag_feedback: Option<DragFeedback>,
+    pub visual_warning: Option<VisualWarning>,
+    /// Transport hint only: open a watch socket during this primary turn.
+    pub prewarm_watch: bool,
+    /// A single non-activating watch step delegated by the primary model.
+    pub fast_watch: bool,
+    /// Sensor time of the image used for grounding (zero for untimed inputs).
+    pub capture_ntp_ms: u64,
+    /// Sensor time of the preceding keyframe when it is included.
+    pub prev_capture_ntp_ms: Option<u64>,
+    /// Earlier, scoped previews; never use these for current pointer coordinates.
+    pub context_frames: Vec<ContextFrame>,
     /// Low-detail keyframe immediately preceding the last action batch.
     pub prev_keyframe_webp: Option<Bytes>,
     /// High-detail current full desktop WebP frame.
@@ -154,6 +184,26 @@ impl ConversationPrefix {
     /// Returns the current adaptive reasoning effort tier.
     pub const fn reasoning_effort(&self) -> ReasoningEffort {
         self.effort
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// Route only this request. Never change the stored model, effort or history.
+    #[must_use]
+    pub fn for_fast_watch(&self, model: &str) -> Self {
+        let mut request = self.clone();
+        model.clone_into(&mut request.model);
+        request.prefer_fast_action();
+        request
+    }
+
+    /// Apply to a per-request clone only; never reduce deliberate recovery effort.
+    pub const fn prefer_fast_action(&mut self) {
+        if matches!(self.effort, ReasoningEffort::Low) {
+            self.effort = ReasoningEffort::Minimal;
+        }
     }
 
     /// Escalates reasoning effort on `nack`, `inspect`, or parse failure (`Low -> Medium`).
@@ -243,37 +293,88 @@ impl ConversationPrefix {
         true
     }
 
-    /// Builds a `POST /responses` JSON request body with the immutable prefix + active 3-image tail.
+    /// Builds a `POST /responses` JSON request body with the immutable prefix + active tail.
     ///
     /// Returns `(payload_json, has_vision_images)`.
     pub fn build_responses_payload(&self, tail: &TemporalVisionBundle) -> (Value, bool) {
         let mut input = self.prefix_items.clone();
 
-        let mut tail_content = Vec::with_capacity(4);
+        let mut tail_content = Vec::with_capacity(6 + 2 * tail.context_frames.len());
         if let Some(prev) = &tail.prev_keyframe_webp
             && !prev.is_empty()
         {
+            tail_content.push(history_label(
+                "Previous screen",
+                tail.prev_capture_ntp_ms,
+                tail.capture_ntp_ms,
+            ));
             tail_content.push(image_part(prev, "low"));
         }
+        for sample in &tail.context_frames {
+            let kind = if sample.speech_onset {
+                "Speech onset"
+            } else {
+                "Motion"
+            };
+            tail_content.push(history_label(
+                kind,
+                Some(sample.frame.capture_ntp_ms),
+                tail.capture_ntp_ms,
+            ));
+            tail_content.push(image_part(&sample.frame.webp_bytes, "low"));
+        }
         if !tail.curr_screen_webp.is_empty() {
+            if !tail_content.is_empty() {
+                tail_content.push(json!({
+                    "type": "input_text",
+                    "text": "Current screen (0 ms). Use earlier images to follow changes in time, but ground all actions on this screen."
+                }));
+            }
             tail_content.push(image_part(&tail.curr_screen_webp, "high"));
         }
         if let Some(crop) = &tail.cursor_crop_2x_webp
             && !crop.is_empty()
         {
+            tail_content.push(json!({"type":"input_text", "text":"Cursor crop of the current screen, not a later frame."}));
             tail_content.push(image_part(crop, "high"));
         }
         let has_vision = !tail_content.is_empty();
-        let prompt_text = match &tail.inspect_summary {
+        let mut prompt_text = match &tail.inspect_summary {
             Some(ax) => format!("Current desktop observation (with AX/UIA inspect):\n{ax}"),
             None => "Current desktop observation. Emit next atomic DSL lines.".to_owned(),
         };
+        if tail.fast_watch {
+            prompt_text.push_str(
+                "\nYou have ONE watch step only. To follow a requested moving object emit `track x,y` at the center of the object visible now, not a temporary cue. If nothing actionable has changed emit `sleep 150`. If ready for input, uncertain, finished or needing a decision, emit `inspect` to return to the primary model. No clicks, keys, drag, completion or prose.",
+            );
+        } else if tail.visual_control && !tail.curr_screen_webp.is_empty() {
+            prompt_text.push_str(
+                "\nLive visual controls (normalized 0..1000):\n\
+                 - When asked to follow a moving object, emit `track x,y` ALONE at its center as soon as identified. Track the object carrying a temporary cue, not the cue. Local tracking moves only the pointer, following the same patch while you think for up to 8 seconds. `sleep 150` keeps tracking. Do not restart a valid track. When activation is allowed, use an explicit coordinate on the current screen. An intermediate result is not the end of a multi-step task.\n\
+                 - For timed interactions, position first (lead the moving target), then operate. Use `press KEY when COLOR x1,y1 x2,y2 timeout_ms` for a requested visual signal rather than guessing with a delay. Only a NEW color match taps. Use a tight box on the indicator (each side 1..200), red/yellow/green/cyan/blue/magenta and 1..5000 ms. You may precede it with a drag or hold/sleep/release. For immediate follow-up on a second visible transition, add `hold KEY duration_ms when COLOR x1,y1 x2,y2 timeout_ms` (1..3000 ms, auto-release). Otherwise stop and verify the effect before the next operation. For ordinary tasks use standard commands.",
+            );
+            append_visual_feedback(&mut prompt_text, tail);
+        } else if tail
+            .context_frames
+            .iter()
+            .any(|sample| !sample.speech_onset)
+        {
+            prompt_text.push_str(
+                "\nFor a tracking task, follow the same target across frames, not its original position. If the goal requests pointer tracking, move to the current target instead of waiting. An intermediate result is not the end of a multi-step task.",
+            );
+        }
+        if !tail.fast_watch {
+            prompt_text.push_str(
+                "\nEnd your response after inspect. If waiting for a change, emit one sleep and stop. For a sustained key, emit hold, sleep, release in one response. Use hotkey for chords. New pixels arrive only on the next turn.",
+            );
+        }
         tail_content.push(json!({ "type": "input_text", "text": prompt_text }));
 
-        input.push(json!({
-            "role": "user",
-            "content": tail_content,
-        }));
+        // Move the image-bearing arrays into the payload. Passing them through
+        // json! would serialize the full base64 strings again at each level.
+        let mut observation = json!({"role": "user"});
+        observation["content"] = Value::Array(tail_content);
+        input.push(observation);
 
         let effort_str = match self.effort {
             // `gpt-6.1-terra` uses `"none"` for its lowest-TTFT reasoning effort tier.
@@ -282,23 +383,97 @@ impl ConversationPrefix {
             ReasoningEffort::Medium => "medium",
         };
 
-        let payload = json!({
+        let mut payload = json!({
             "model": self.model,
             "stream": true,
             "prompt_cache_key": "open-skydive-v1",
             "reasoning": { "effort": effort_str },
-            "input": input,
         });
+        payload["input"] = Value::Array(input);
 
         (payload, has_vision)
     }
 }
 
+fn append_visual_feedback(prompt: &mut String, tail: &TemporalVisionBundle) {
+    if let Some(target) = tail.tracked_target {
+        let _ = write!(
+            prompt,
+            "\nActive track on the CURRENT screen: {:.0},{:.0}; recent velocity {:.0},{:.0} units/s. This is a visual estimate, not permission to activate.",
+            target.point.x, target.point.y, target.velocity.x, target.velocity.y
+        );
+        if let Some(ms) = target.stationary_ms {
+            let _ = write!(
+                prompt,
+                " The patch has been stationary for {ms} ms after motion. Verify the surrounding item and current UI before acting. A matching control alone does not identify the item. If uncertain, inspect again."
+            );
+        }
+    } else if tail.visual_warning == Some(VisualWarning::TrackLost) {
+        prompt.push_str("\nTrack lost. Do not act on the last pointer or the initial location. Reidentify the object using current pixels and the motion previews; if uncertain, wait for new evidence.");
+    } else {
+        prompt.push_str("\nNo active track. Disregard earlier tracking positions.");
+    }
+    match tail.gesture {
+        VisualGesture::Idle => {}
+        VisualGesture::Dragged | VisualGesture::Holding | VisualGesture::Positioned => {
+            prompt.push_str(
+                "\nCheck the last gesture on the CURRENT screen. Verify alignment before engaging. For object transfer, confirm lift and continued attachment during travel, then center the object inside its destination before release. If lost, reacquire it. Use one positioning gesture per observation.",
+            );
+        }
+        VisualGesture::Activated => {
+            prompt.push_str(
+                "\nThe key was delivered, not necessarily effective. Verify the resulting state now; do not toggle blindly. For object transfer, check the grasp before lifting and the settled placement after release. A drop outside the destination requires reacquisition, not completion.",
+            );
+        }
+    }
+    let Some(drag) = tail.drag_feedback else {
+        return;
+    };
+    let target = drag.destination.unwrap_or(drag.to);
+    let _ = write!(
+        prompt,
+        "\nLast drag: pointer delta {:+.0},{:+.0}; source patch moved {:+.0},{:+.0} to {:.0},{:.0}. Remaining offset to {}: {:+.0},{:+.0}. Check the handle and moving target on the current screen. If still misaligned, adjust position before waiting. Pixel motion does not prove success.",
+        drag.to.x - drag.from.x,
+        drag.to.y - drag.from.y,
+        drag.observed.x - drag.from.x,
+        drag.observed.y - drag.from.y,
+        drag.observed.x,
+        drag.observed.y,
+        if drag.destination.is_some() {
+            "re-observed destination patch"
+        } else {
+            "requested endpoint"
+        },
+        target.x - drag.observed.x,
+        target.y - drag.observed.y,
+    );
+    let axis = match tail.visual_warning {
+        Some(VisualWarning::LimitedHorizontal) => "horizontal",
+        Some(VisualWarning::LimitedVertical) => "vertical",
+        Some(VisualWarning::LimitedBoth) => "horizontal and vertical",
+        _ => return,
+    };
+    let _ = write!(
+        prompt,
+        " Two consecutive drags toward the same visible destination left a large {axis} gap. For positioning, check the actual marker, not the pointer. Try another supported control or a bounded correction before releasing. For drawing, verify the stroke itself instead."
+    );
+}
+
+fn history_label(kind: &str, captured: Option<u64>, current: u64) -> Value {
+    let time = captured
+        .filter(|&t| t != 0 && t < current)
+        .map_or_else(String::new, |t| {
+            format!(" ({} ms before current)", current - t)
+        });
+    json!({"type":"input_text", "text":format!("{kind} preview{time}. Historical only.")})
+}
+
 fn image_part(webp_bytes: &[u8], detail: &str) -> Value {
-    let b64 = BASE64_STANDARD.encode(webp_bytes);
-    json!({
-        "type": "input_image",
-        "image_url": format!("data:image/webp;base64,{b64}"),
-        "detail": detail,
-    })
+    const PREFIX: &str = "data:image/webp;base64,";
+    let mut url = String::with_capacity(PREFIX.len() + 4 * webp_bytes.len().div_ceil(3));
+    url.push_str(PREFIX);
+    BASE64_STANDARD.encode_string(webp_bytes, &mut url);
+    let mut part = json!({"type": "input_image", "detail": detail});
+    part["image_url"] = Value::String(url);
+    part
 }

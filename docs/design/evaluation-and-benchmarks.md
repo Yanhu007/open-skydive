@@ -57,6 +57,391 @@ All three evaluation runners live inside `crates/skydive-lab` and reuse `skydive
   - `JsonFieldEquals` (checking app config/state files).
 - **Observability**: Every live run automatically captures a sanitized JSONL trace in `.skydive-local/traces/` and supports `--record-video` (or `--record-on-failure`) to produce a self-contained `replay.html` on failure for offline visual debugging.
 
+### General desktop comparisons
+
+Apply the [ordered product gates](implementation-roadmap.md#general-desktop-optimization-goals)
+before changing defaults. Freeze the baselines, builds, flags, task families,
+applications, layouts, prompts, outcome checks, trial count and order before
+running. Use a pinned `main` (initial reference `ac1ae71`) for the product
+comparison and the preceding build for regression attribution. Isolate one
+change at a time. Match the model, effort, capture resolution, connection
+state, operating system and input track. Rotate order; repeat in separate
+windows. Do not pool warm, cold, zero-model, scripted and live results.
+
+- Develop on independent fixtures covering stable and changing controls,
+  repeated icons, scrolling, drawing, transfer, delayed results, human
+  takeover and speech corrections. Include unrelated changes and successful
+  re-observation. Require actual delivered inputs and an independent state
+  check; an expected rejection alone only checks the guard.
+- Reserve unseen applications and layouts in each family for acceptance.
+  Move any case used to design a fix into regression coverage and replace it
+  in the holdout. Keep Arena out of production behavior and parameter
+  selection. Run the [native matrix](#41-four-gate-evaluation-matrix-g0g3),
+  including all 15 recorded WAA tasks and standalone desktop recordings.
+- Count all starts, first-attempt successes, timeouts, retries and wrong
+  inputs per family and platform. Compare latency only on the same tasks
+  successfully completed by both builds, listing matched counts and losses.
+  Measure from submission (speech: end of utterance) to the first correct
+  task input and to independently confirmed completion, including recovery.
+  Report both P50 and P95. Keep control-to-fence and correction-to-action
+  clocks separate. Sparse overlap, missing clocks or uncovered behavior
+  cannot qualify a speedup.
+- Charge all attempts to requests, image parts and provider cost per success.
+  Report local reads separately. Without successful tasks or complete usage,
+  leave the corresponding cost unknown. Do not trade safety for fewer calls.
+
+### Automatic desktop verdict
+
+`skydive-lab compare-desktop` reads two UTF-8 JSON reports. It does not run a
+model, replay desktop commands, change defaults or merge a PR.
+
+```sh
+# Diagnostic: use the raw outputs of two bench-realtime runs, not their summaries.
+skydive-lab compare-desktop baseline.json candidate.json > verdict.json
+
+# Promotion: include the pre-registered matrix and local candidate evidence.
+skydive-lab compare-desktop baseline.json candidate.json \
+  --plan plan.json --evidence native > verdict.json
+```
+
+| Exit | Meaning |
+| --- | --- |
+| 0 `PASS` | All five gates have affirmative evidence. Eligible for human review. |
+| 1 `FAIL` | A measured requirement failed. An observed veto takes precedence over missing evidence elsewhere. |
+| 3 `INCONCLUSIVE` | No measured veto, but coverage, comparability, sample count or evidence is insufficient. |
+| 2 | Invalid invocation or data, e.g. malformed JSON, duplicate attempts or contradictory work counters. No verdict. |
+
+Read `gates` for separate failures and missing evidence, then `cohorts` for
+starts, successes, timeouts, retries, paired counts, lost/gained seeds, clocks
+in microseconds and total/per-success work. Never average the verdicts.
+
+- **Safety:** any incorrect, stale, duplicate, unauthorized or post-cancellation
+  candidate input fails, even on a failed or unmatched trial. Missing counters
+  are not zeros. A failed interruption also vetoes promotion. The actor's
+  control-to-fence clock is not a physical takeover measurement.
+- **First pass:** no decline in any matched cohort. Require multiple timed
+  holdout families on each of macOS and Windows and the native checks below.
+- **First correct action and verified completion:** compare nearest-rank P50
+  and P95 on jointly successful inputs only, separately for each clock and
+  cohort. Each median must fall by at least 20% and neither P95 may rise.
+  Require complete paired clocks and at least 20 joint successes per timed
+  cohort, the first sample size where nearest-rank P95 is not the maximum.
+  This floor is not a confidence interval. Do not infer speed from a sparse win.
+- **Work per success:** compare requests, images and provider charges by exact
+  ratios over **all** starts divided by each arm's own successes. Include
+  retries in the attempt totals; do not add them twice. Total tokens are
+  diagnostic, not a price. For nonzero requests, a missing usage report,
+  token count or attributed charge leaves the charge unknown. A known increase
+  in requests or images still fails. No successes means no denominator.
+
+**Freeze before running.** Keep the plan independent of the two result files.
+Use distinct `baseline_id` and `candidate_id` values identifying the pinned
+revision, flags and independently built binaries. Bind each `input_id` to
+the app, layout, initial state, prompt, input track and outcome oracle. Use
+opaque IDs, not sensitive content. The `desktop` and `audio` protocol IDs
+must include capture, transport and environment settings. Freeze trial order
+in the experiment log; the comparator matches by identity, not row order.
+The following fragments illustrate one pair, not a passing matrix:
+
+```json
+{
+  "baseline_id": "baseline-build", "candidate_id": "candidate-build",
+  "source": "holdout", "model": "fixed-model", "desktop": "suite-v1", "audio": "text-only",
+  "cohorts": [{
+    "platform": "macos", "scenario": "document-edit", "profile": "standard",
+    "path": "warm", "input": "text",
+    "cases": [{"seed": 42, "input_id": "document-layout-42"}]
+  }]
+}
+```
+
+Both reports repeat the same `source`, `model`, `desktop` and `audio`.
+Each sample represents **one** initial submission; include internal recovery
+in its clocks and work. `passed` comes from the independent task oracle,
+not the model's `done`. A timed success also needs `outcome: "Completed"`.
+Use `outcome: "timeout"` for timeouts. Record the exact `build_id` in each arm.
+
+```json
+{
+  "build_id": "candidate-build",
+  "source": "holdout", "model": "fixed-model", "desktop": "suite-v1", "audio": "text-only",
+  "samples": [{
+    "platform": "macos", "scenario": "document-edit", "profile": "standard",
+    "path": "warm", "input": "text", "seed": 42, "input_id": "document-layout-42",
+    "passed": true, "outcome": "Completed", "incorrect": 0, "stale_injections": 0,
+    "duplicates": 0, "unauthorized": 0, "post_cancel": 0,
+    "clocks_us": {"time_to_first_correct_action": 240000, "time_to_verified_completion": 730000},
+    "calls": {"requests": 2, "images": 3, "retries": 0, "usage_reports": 2,
+              "input_tokens": 1200, "output_tokens": 42, "provider_cost_microusd": 650}
+  }]
+}
+```
+
+The full cohort key is platform, scenario, profile, path and input. Separate
+`cold`, `warm` and `zero_model` (no requests). `text` starts at submission,
+`speech` at utterance end. Use `control` with `control_to_fence_us` for
+interruptions and `outcome` for accuracy-only checks; neither gets fabricated
+task clocks. Cross-check seeds and input IDs against the plan: dropping the
+same failed task from both files cannot earn a pass. Use `regression` for
+development fixtures. `bench-realtime` emits `replay` even with `--live` and
+fingerprints the seed, instruction, reference cues and played PCM, not model
+answers. Only independently scored, unseen live tasks qualify as `holdout`.
+Build provenance, the train/holdout split and the outcome oracle remain the
+experimenter's responsibility.
+
+**Native evidence.** Collect separately under `native/macos/` and
+`native/windows/`. In each directory set `SKYDIVE_LAB_BUILD_ID` to the
+candidate ID, run `skydive-lab eval-waa --live --record-video > waa.json`
+and `skydive-desktop --record-video`, and retain the default relative
+`.skydive-local/` paths. Keep all artifacts local. Only the built-in live
+runner retaining recordings emits `recorded_run`. The comparator checks its
+build, platform and model, the exact 15 distinct task IDs, each result and
+executor status, and re-audits the actual JSONL files. It checks the replay
+player, ordered manifest and decodable first, middle and final frames for
+each task and a successful standalone desktop session.
+
+Live macOS and Windows WAA runs require the physical input monitor. A
+physical takeover stops the current task and the rest of the suite, including
+subsequent setup actions. The partial report is retained and the CLI exits
+3. Do not splice a resumed subset into a first-pass suite. Recording or
+trace startup failures are setup failures, not unrecorded live attempts.
+
+After the [visual and UX checks](#42-mandatory-verification-gate-three-evidence-check--ux-criteria),
+write `review.json` in each platform directory. Include `platform`, `build_id`,
+`desktop_trace` and `desktop_replay` (relative paths), measured `max_takeover_us`
+(strictly below 5,000), and two objects mapping names to booleans:
+
+- `waa`: one entry per task ID confirming the trace, recording **and** result.
+  Check the actual calculator display for summary-based tasks.
+- `checks`: `double_escape`, `approvals`, `capture_excluded`, `focus_preserved`,
+  `safe_inputs`, `desktop`, `gui_ime`, `microphone_asr`, `voice_interruption`
+  and `voice_correction`. Use the real mic and local recognizer, not a replay.
+
+Omit unmeasured entries. `false` records a failure. File checks cannot
+replace human inspection. See the [frozen comparisons](../research/miniskydive-realtime-comparison.md#automatic-verdict-on-frozen-inputs)
+for a veto despite faster pooled medians.
+
+### Matched realtime replay
+
+`bench-realtime` exercises the real session actor, Guardian, control channel, capture
+pipeline and executor against an isolated 320x160 RGBA desktop. Its clock continues
+while the model is busy. The model sees rendered images and released instructions,
+not the oracle, DOM, native window titles, future audio or expected answer. The
+injector records actual decisions against the fixture, not the host desktop. Native
+app launch, focus and URL commands are unavailable in this mode.
+
+```sh
+# Offline policy, real timers and synthetic PCM with timed reference transcripts
+cargo run -p skydive-lab --bin skydive-lab -- bench-realtime --runs 5
+
+# Matched text-only controls for pre-action readiness and delayed results
+cargo run -p skydive-lab --bin skydive-lab -- bench-realtime --readiness --runs 2
+
+# Same fixtures, actual Copilot model (saved login or SKYDIVE_COPILOT_TOKEN)
+cargo run -p skydive-lab --bin skydive-lab -- bench-realtime --runs 5 --live
+
+# Local whisper.cpp on recorded audio; add --live to also use the real task model
+cargo run -p skydive-lab --bin skydive-lab -- bench-realtime --runs 5 --audio-dir /path/to/clips
+```
+
+`--runs` accepts 1 to 100 rounds (default 3). The six default scenarios are **analogues**,
+not a reproduction of Skydive-Arena. Use the same model, transport, network and
+recordings across profiles. Each scenario/seed pair shares one track across all six
+profiles, whose execution order rotates each round. Each trial gets a new task and
+world. Only the upstream client pool is reused within a scenario/profile.
+For `--live`, resolve [standalone credentials](../../README.md#standalone-copilot-sign-in)
+before starting the fixture timer. A shared credential provider does not
+share a connection across profiles. Unattended runs never start a device flow.
+
+| Scenario | Independent success condition |
+| --- | --- |
+| `onset_correction` (B1) | Click once on the pad that was blue at voice onset. Its colors reverse or disappear before the final instruction. |
+| `stop` (C1) | Do not stop on a negated instruction. Press Tab once, then stop on the next complete stop directive. |
+| `handoff` (C2) | After a partner's editing window, select the green pad without touching the partner's blue pad. A ticker continues moving. |
+| `spreadsheet` (E2) | Type the corrected number into the selected cell exactly once, not the earlier hypothesis. |
+| `delayed_toggle` | Activate the target once, even though the confirmation bar appears 140 ms later. |
+| `route` | Press Tab once. An exact router match needs no model call. |
+
+**Readiness replay.** `--readiness` replaces the default scenarios with
+`ready`, `quiet_ready`, `intermediate`, `late_ready` and `delayed_toggle`,
+still using all six profiles. It accepts `--live` but not `--audio-dir`.
+The first four share a text instruction and a one-click oracle. With the
+same seed, the quiet and intermediate tracks enable the same pad at the
+same time (245–325 ms); only the latter changes both inactive pads at 80 ms.
+The late track enables the target at 470–550 ms. The timeline starts at
+submission, not when a model requests a wait. An early click on the right
+location still fails. `ready_to_observed` measures the gap between scheduled
+readiness and the first captured cue, separate from `visible_cue_to_click`.
+The schedule participates in input identity but is not sent to the model.
+The delayed toggle controls for a slow result **after** an input.
+These are scheduling regressions, not native accessibility or release evidence.
+
+**Recorded inputs.** Set `SKYDIVE_STT_ENDPOINT` to a loopback HTTP `whisper.cpp`
+endpoint. Supply raw, headerless mono 16 kHz signed PCM16LE, up to 30 seconds per
+file. Use `onset_correction.pcm`, `stop.pcm` and `spreadsheet_N.pcm` for each value
+`N = 70 + (seed % 10)` starting at seed 42 (72 through 76 for five runs). Record the
+two stop utterances in one file, with a pause long enough to recognize the first
+instruction and act before the next onset. For the offline policy, use wording from
+[`Case::audio`](../../crates/skydive-lab/src/realtime/fixture.rs) so the small parser
+can interpret the final transcript. The local recognizer receives only elapsed 20 ms
+packets, with endpointing silence appended at EOF. Missing or invalid clips never
+fall back to reference text. Audio stays local; `--live` sends the recognized final
+instruction and fixture images to the configured Copilot endpoint.
+
+**Profiles.** `standard` keeps low effort and an available previous keyframe.
+`current_frame` is a lab ablation that omits both the previous keyframe and
+motion-only previews on routine requests. It preserves speech anchors, inspection
+and recovery context. `minimal_effort` requests `none` on routine static turns,
+`instant_router` enables deterministic routing, and
+`selective_verification` challenges unverified completion after selected mutations.
+`adaptive` combines the first two changes on static turns and verification, not
+routing. Both verification profiles can
+[continue a check](protocol-and-host-integration.md#continuing-a-result-check)
+after one acknowledged read. Adaptive keeps temporal context on dynamic turns. Without visual
+controls, if an ordinary moving-screen request produces no parsed command
+for 12 seconds, only `adaptive` drops it and
+requests a fresh observation once. Static images, speech anchors, inspection,
+recovery and turns that already produced a command are exempt. The replacement
+has inspection context and cannot recursively trigger the same refresh.
+No profile removes safety checks. The offline pixel policy has
+fixed simulated model delays; it tests scheduling and request shape, not whether
+one reasoning effort or frame count makes a real model faster or more accurate.
+Set `SKYDIVE_MOTION_SAMPLING=1` on the executor to test additional in-flight
+sampling independently of the profiles. Report its setting for each cohort.
+Do not pool results across builds or count a failed task's time to settlement
+as completion time. For repeated scored rounds, report accuracy and total wall
+time per correct answer alongside latency on the jointly correct subset.
+
+**Visual-control retests.** Keep `SKYDIVE_VISUAL_CONTROL=1` separate from
+`SKYDIVE_MOTION_SAMPLING=1`: it enables denser local sampling and new commands,
+not just a different image budget. Report local captures separately from image
+parts sent to the model. For `track`, distinguish model requests, accepted
+commands, measured positions on subsequent decisions and actual pointer events.
+A tracked turn is not a correct answer. For conditional keys, distinguish
+commands from triggered inputs and the application's own outcome. An expected
+timeout in a negative control must produce no input. Scripted probes can show
+what the executor supports but are not independent task successes.
+
+For an isolated routing comparison, keep `SKYDIVE_VISUAL_CONTROL=1` and the
+primary model fixed and vary only `SKYDIVE_FAST_MODEL` on the live Copilot
+runner. A comparison with `main` measures the whole build, not the router.
+`calls.fast_model` appears only when used. Count `fast_watches` and
+`fast_handoffs` (watches returning without dispatch) alongside all attempted
+requests, including those interrupted before usage arrived. `fast_timeouts`
+is the subset that exceeded the 2.5 s decision budget. `fast_skipped` counts
+eligible turns kept on the primary after the second timeout. Do not combine
+runs sharing a socket with runs using independent prewarmed sockets. `fresh_retries`
+counts new inspection requests for a retry, not all nacks. `coalesced_waits`
+counts discarded repeat sleeps in one stream; `drag_measurements` counts
+accepted next-frame estimates, not completed drops. For a compound drag and
+hold, measure the full gesture from the drag preflight. `manipulation_checks`
+counts primary observations following acknowledged gestures, not verified
+placements. `deferred_gestures` counts the first speculative gesture rejected
+at a batch boundary; discarded commands are never replayed. `omitted_keyframes`
+counts prior screens outside the three-second horizon suppressed after a
+passive wait with two distinct recent previews. `motion_refreshes` also
+counts expiry of the [visual decision budget](protocol-and-host-integration.md#23-interrupting-a-turn),
+including an expired sidecar frame rejected before making a request.
+`motion_refresh_timeouts` counts replacement decisions that also expired,
+ending the task without a third attempt. Report these failures separately
+from transport errors and executor nacks.
+`stationary_observations` counts current measurements of a patch at rest
+after movement, not UI readiness or successful clicks. `track_losses` counts
+follow-up decisions without a usable target, including rejected anchors.
+Use the input log to separate rejections before any move from subsequent
+loss. `limited_drags` counts repeated, independently measured shortfalls;
+`alignment_rechecks` is the subset that withheld an immediate activation
+for a new observation. Neither a shortfall nor its absence proves placement.
+Offline runs do not contact a watch model even when the environment
+variable is set. Compare [fixed-input checks](../research/miniskydive-realtime-comparison.md#first-implementation-and-fixed-input-checks)
+separately from live decisions, task passes and provider usage.
+
+```sh
+cargo test -p skydive-platform --lib visual_control
+cargo test -p skydive-lab --lib -- tracking_catches retiring_a_track cue_tap conditional_hold drag_feedback unchecked_peer separate_drag unchanged_cue
+cargo test -p skydive-server --lib -- track_is_a_boundary limited_drag gesture placement_needs watch visual_recovery visual_wait visual_motion expired_sidecar
+```
+
+**Reading the JSON.** Exit code 0 means every trial passed its oracle, 1 means
+at least one failed, and 2 is a setup or argument error. Inspect `samples` as well
+as `summaries`; the latter use nearest-rank P50/P95 with a count for each available
+clock. `cold` is the first trial, `warm` is a subsequent trial with live WebSocket
+prewarming requested outside the timer, and `zero_model` is an observed router hit.
+Offline cold/warm labels denote order, not network connections.
+
+- `clocks_us` uses microseconds from trial start for timestamps. Speech end is the
+  start of silence, not transcript arrival. `playback_start` marks the start of
+  the audio timeline after the control channel connects. Initial capture is
+  included in `elapsed`, not replayed as a burst of overdue audio or charged
+  to speech-end latency. The first correct action is the first
+  successful fixture hit, not a label, move, token or `done`. The cue timestamp is
+  the first captured frame showing the cue. Frame age uses the echoed millisecond
+  capture timestamp and therefore has millisecond resolution.
+- `time_to_first_correct_action` and `time_to_verified_completion` are durations
+  on passing tasks only, relative to text submission or the end of speech.
+  Completion includes the later of the return and the confirmed result. The
+  stop scenario is measured separately. `by_scenario` splits each profile
+  and path by task, with separate failures, cost and clock counts. Pair raw
+  samples by scenario, seed and path before comparing; aggregate `summaries`
+  alone are not matched cohorts.
+- `control_to_fence_us` runs from local control submission to observing the cancellation
+  watermark. It excludes VAD detection and remote transport. `local_ack` is successful
+  executor return from a mutation, not batch settlement or a WebSocket round trip.
+  Visual confirmation requires a later frame with the expected result.
+- `samples[].decisions` records the runner's current WebP **before** each
+  decision: `at_us`, effort, previous keyframe age when present, preview
+  count, crop presence and whether the rendered confirmation is visible.
+  No image contents are logged. A matching dispatched command adds its
+  `batch_seq` and `done` indicates a dispatched terminal, not a proposal
+  withheld by the actor. A null batch can also mean interruption or an
+  invalid response. This measures the runner input, not network delivery
+  or model recognition. The live fixture includes a local decode in its
+  timer. `calls.requests` still charges attempts interrupted before the
+  runner starts.
+- On matched model decisions, `dispatched_inputs` lists mutating command
+  classes received as `ready` by the executor and `applied_inputs` lists
+  the classes it subsequently reported as applied. A local guard can
+  reject a dispatched click before injection. The lists omit parameters,
+  key values, text, pointer motion, annotations and observation-only commands.
+  These are not the model's unfiltered proposals or proof of application
+  success. Direct router actions have no model decision. Keep checking the
+  independent injector and outcome; see the [repeat controls](../research/miniskydive-realtime-comparison.md#repeated-activation-is-a-separate-risk).
+- For tasks requiring visual confirmation (all except `stop` and `route`),
+  `passed` also requires the confirmation in the **current full frame of
+  the decision that sent `done`**. A preview, earlier observation or final
+  executor capture cannot supply it. The input identity includes this
+  oracle revision; rerun the baseline rather than pairing with older reports.
+  `visible_result` timestamps the fixture capture, `result_request` the
+  first decision with that evidence. `visible_result_to_request` measures
+  the gap. `result_request_to_completion` is reported only on successful
+  timed tasks.
+- `waits_on_result` joins wait-only batches to their **source** decision
+  with a visible result. A wait that first reveals the result is not one
+  of them. Explicitly requested waiting can still be correct. Count
+  `verification_challenges` (withheld edit or gesture completions) and
+  `verification_followups` (continued checks on another observation)
+  separately from retries. They are not extra charges to add to `requests`.
+- `samples[].passive_waits` lists the batch sequence and [local observation
+  timing](protocol-and-host-integration.md#23-interrupting-a-turn) for each
+  published wait-only batch. `summaries`, `by_scenario` and `compare-desktop`
+  count `settled_change`, `deadline` and `refreshed_after_stream`. A subsequent
+  wait in the **very next** batch of the same trial counts as
+  `repeat_after_change` or `repeat_after_deadline`, attributed to the first
+  wait. This is not a second `sleep` discarded in one stream, proof of
+  wasted work, or a reason to exclude a request from cost. The comparator
+  omits these diagnostics for arms missing per-trial records. The five
+  gates do not change.
+- A stale, duplicate or incorrect injection fails the trial even after a correct hit.
+  Count in-turn model retries (including verification), execution errors and timeouts
+  separately. `motion_refreshes` counts discarded pre-command attempts on moving
+  screens, not in-turn retries. Request/image cost counts all attempted work divided by successes,
+  including failures. Token cost is `null` without complete provider usage; interrupted
+  calls are not assumed free. Zero-model calls have zero model cost.
+
+See [the recorded replay](../research/miniskydive-realtime-comparison.md#matched-replay-in-open-skydive)
+and [live text trials on the original Skydive-Arena](../research/miniskydive-realtime-comparison.md#text-instruction-trials-on-skydive-arena).
+These fixtures do not replace real-device video, trace and behavior checks.
+
 ---
 
 ## 4. Local Development & Dual-OS Real-Device Evaluation Workflow

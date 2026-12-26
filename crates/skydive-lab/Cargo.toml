@@ -11,6 +11,7 @@ axum.workspace = true
 bytes.workspace = true
 image.workspace = true
 reqwest.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 skydive-copilot.workspace = true
@@ -20,6 +21,9 @@ skydive-proto.workspace = true
 skydive-server.workspace = true
 skydive-transport.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

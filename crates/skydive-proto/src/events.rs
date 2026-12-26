@@ -17,7 +17,7 @@ pub struct SessionCapabilities {
     pub supports_annotations: bool,
     /// Whether `SharedMemoryDescriptor` local frame transport is available.
     pub supports_shm_frames: bool,
-    /// Whether streaming voice input (`partial: true` clauses, `0x05 AudioOpusFrame`, barge-in) is enabled.
+    /// Whether this peer can consume audio directly. Local STT sends control events, not Opus.
     #[serde(default)]
     pub supports_voice: bool,
 }
@@ -29,7 +29,7 @@ impl Default for SessionCapabilities {
             supports_steer: true,
             supports_annotations: true,
             supports_shm_frames: false,
-            supports_voice: true,
+            supports_voice: false,
         }
     }
 }
@@ -44,7 +44,7 @@ pub enum CommandUpdateOp {
     Delta,
     /// Command is complete, Tier-1 validated, and ready for immediate execution.
     Ready,
-    /// Previously queued command was cancelled (e.g. by mid-flight `steer`).
+    /// Retire the enclosing batch and all older batches, including queued `ready` updates.
     Cancelled,
 }
 
@@ -53,9 +53,9 @@ pub enum CommandUpdateOp {
 pub struct CommandUpdate {
     /// Streaming operation kind.
     pub op: CommandUpdateOp,
-    /// Unique command identifier within the session.
+    /// Unique command identifier, or an informational batch label for `cancelled`.
     pub id: String,
-    /// Capture timestamp of the screen frame that motivated this command.
+    /// Capture timestamp, or the speech onset for a voice cancellation (`0` if absent).
     pub input_video_capture_ntp_ms: u64,
     /// Display/topology frame generation echoed from the motivating screen frame (`0` = unversioned).
     #[serde(default)]
@@ -102,6 +102,23 @@ pub enum InspectScope {
     Point,
 }
 
+/// Why a passive observation finished. Neither trigger implies task readiness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PassiveWaitTrigger {
+    SettledChange,
+    Deadline,
+}
+
+/// Local observation timing, before any remaining model stream or frame publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassiveWaitTiming {
+    pub budget_ms: u32,
+    pub observed_ms: u32,
+    pub trigger: PassiveWaitTrigger,
+    pub refreshed_after_stream: bool,
+}
+
 /// 12-stage end-to-end latency breakdown (`AVASTiming`-style) anchored to `capture_ntp_ms`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct StageTimings {
@@ -134,6 +151,13 @@ pub struct StageTimings {
     /// before the user finished speaking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speech_end_to_first_action_ms: Option<i64>,
+    /// Time to an early observation boundary without a provider completion.
+    /// Zero usage and TTFT on this frame mean unavailable, not a free request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_cutoff_ms: Option<u32>,
+    /// Filled locally for a completed wait-only turn, not by the upstream runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passive_wait: Option<PassiveWaitTiming>,
 }
 
 /// Maximum raw attachment size allowed in `history_blobs` / `memory.attachment.chunk` (8 MiB).
@@ -230,7 +254,7 @@ pub enum ServerEvent {
     /// Per-turn latency and KV-cache token telemetry.
     #[serde(rename = "telemetry.frame")]
     TelemetryFrame {
-        /// Frame identifier.
+        /// The batch sequence for this turn's observation, not the display generation.
         frame_id: u64,
         /// End-to-end `capture -> first action` latency in milliseconds.
         capture_to_first_action_ms: u64,
@@ -286,6 +310,20 @@ pub enum ServerEvent {
     },
 }
 
+impl ServerEvent {
+    /// Highest retired batch in a cancellation notification. IDs inside it are informational.
+    pub fn cancelled_batch(&self) -> Option<u64> {
+        match self {
+            Self::ComputerCommands { batch_seq, updates }
+                if updates.iter().any(|u| u.op == CommandUpdateOp::Cancelled) =>
+            {
+                Some(*batch_seq)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Execution timing metrics for a single dispatched command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CommandTiming {
@@ -293,6 +331,38 @@ pub struct CommandTiming {
     pub queued_ms: u32,
     /// Time spent executing the OS input/annotation call (ms).
     pub exec_ms: u32,
+}
+
+/// A measured position on one specific observation, never a predicted click target.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TrackedTarget {
+    pub capture_ntp_ms: u64,
+    pub frame_generation: u64,
+    pub display_id: u16,
+    pub point: Point,
+    /// Normalized display units per second.
+    pub velocity: Point,
+    /// Continuous, pixel-confirmed rest after motion, not evidence of UI readiness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stationary_ms: Option<u32>,
+}
+
+/// Minimum uninterrupted rest before a moving patch can become a fixed observation.
+pub const TRACK_REST_MS: u64 = 200;
+
+/// Image-space feedback on a completed drag. The endpoint is the requested
+/// pointer destination, not proof that an object arrived there.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DragFeedback {
+    pub capture_ntp_ms: u64,
+    pub frame_generation: u64,
+    pub display_id: u16,
+    pub from: Point,
+    pub to: Point,
+    pub observed: Point,
+    /// A separate match for the patch at the original destination, if distinctive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<Point>,
 }
 
 /// Per-command execution outcome reported back to `skydive-server`.
@@ -305,6 +375,11 @@ pub struct CommandExecutionResult {
     /// Adjusted coordinate if `< 1 ms` AX/UIA magnetic snap moved the click point.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapped_point: Option<Point>,
+    /// Present on the final result only while a live track is still valid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracked_target: Option<TrackedTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drag_feedback: Option<DragFeedback>,
     /// Error description if `ok == false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -380,13 +455,19 @@ pub enum ClientEvent {
         submission_id: String,
         /// User or host natural-language instruction.
         text: String,
+        /// Observation metadata is never part of the instruction matched by the instant router.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        desktop_state: Option<String>,
         /// Act vs. visual guide mode.
         mode: ExecutionMode,
-        /// If `true`, preempts unexecuted queued commands in `< 10 ms`.
+        /// If `true`, refine the current goal and preempt unexecuted commands from its old batch.
         steer: bool,
-        /// If `true`, this is an incremental mid-utterance voice clause ("Act While You Speak").
+        /// Interim speech is preview-only. A final input is required to commit a goal.
         #[serde(default)]
         partial: bool,
+        /// The submitting executor explicitly supports scoped pointer tracking and cue-gated input.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        visual_control: bool,
         /// Optional target OS identifier (`"windows"`, `"linux"`, `"macos"`) for cross-OS remote sessions.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_os: Option<String>,
@@ -507,7 +588,9 @@ mod tests {
             mode: ExecutionMode::Act,
             steer: true,
             partial: false,
+            visual_control: false,
             target_os: Some("windows".to_owned()),
+            desktop_state: None,
         };
         let cli_json = serde_json::to_string(&cli).unwrap();
         assert!(cli_json.contains("\"type\":\"input.text.append\""));

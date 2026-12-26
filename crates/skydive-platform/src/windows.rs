@@ -6,31 +6,33 @@
 use std::mem::size_of;
 
 use skydive_proto::MouseButton;
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VK_ADD, VK_BACK, VK_CONTROL,
-    VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4,
-    VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_F12, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU,
-    VK_MULTIPLY, VK_NEXT, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR,
-    VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VK_ADD,
+    VK_BACK, VK_CONTROL, VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1,
+    VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_F12, VK_HOME,
+    VK_LEFT, VK_LWIN, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD,
+    VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB,
+    VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, HWND_TOPMOST,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW,
+    HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
     SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     WDA_EXCLUDEFROMCAPTURE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT,
 };
 
+use crate::held_key::KeyLatch;
 use crate::magic_tag::SyntheticEventTag;
-use crate::traits::{InputInjector, PlatformError};
+use crate::traits::{DragPhase, InputInjector, PlatformError};
 
 /// Enables `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` for the current process.
 pub fn enable_per_monitor_dpi_v2() -> bool {
@@ -204,12 +206,16 @@ const fn ascii_digit_or_math_vk(code_unit: u16) -> Option<u16> {
 #[derive(Debug, Clone)]
 pub struct Win32InputInjector {
     tag: SyntheticEventTag,
+    held_key: KeyLatch,
 }
 
 impl Win32InputInjector {
     /// Creates a new Win32 input injector using `tag`.
-    pub const fn new(tag: SyntheticEventTag) -> Self {
-        Self { tag }
+    pub fn new(tag: SyntheticEventTag) -> Self {
+        Self {
+            tag,
+            held_key: KeyLatch::default(),
+        }
     }
 
     fn dispatch(inputs: &[INPUT]) -> Result<(), PlatformError> {
@@ -237,17 +243,34 @@ impl InputInjector for Win32InputInjector {
         self.tag
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    #[allow(clippy::cast_precision_loss)]
+    fn cursor_position(&self) -> Result<Option<(f32, f32)>, PlatformError> {
+        let mut point = POINT { x: 0, y: 0 };
+        // SAFETY: GetCursorPos writes one POINT to this stack allocation.
+        if unsafe { GetCursorPos(&raw mut point) } == 0 {
+            return Err(PlatformError::InputInjection(
+                std::io::Error::last_os_error().to_string(),
+            ));
+        }
+        Ok(Some((point.x as f32, point.y as f32)))
+    }
+
     fn move_cursor(&self, x: f32, y: f32) -> Result<(), PlatformError> {
-        let (abs_x, abs_y) = logical_to_win32_virtual_desktop(x, y);
-        let input = make_mouse_input(
-            abs_x,
-            abs_y,
-            0,
-            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-            self.tag.as_usize(),
-        );
-        Self::dispatch(&[input])
+        Self::dispatch(&[absolute_move(x, y, self.tag)])
+    }
+
+    fn drag_event(&self, phase: DragPhase, (x, y): (f32, f32)) -> Result<(), PlatformError> {
+        let extra = self.tag.as_usize();
+        match phase {
+            DragPhase::Down => Self::dispatch(&[
+                absolute_move(x, y, self.tag),
+                make_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTDOWN, extra),
+            ]),
+            DragPhase::Move => self.move_cursor(x, y),
+            DragPhase::Up => {
+                Self::dispatch(&[make_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP, extra)])
+            }
+        }
     }
 
     fn click(&self, button: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError> {
@@ -318,6 +341,18 @@ impl InputInjector for Win32InputInjector {
         )))
     }
 
+    fn hold_key(&self, key: &str) -> Result<(), PlatformError> {
+        let vk = map_key_name_to_vk(key)
+            .ok_or_else(|| PlatformError::InputInjection(format!("unmapped key `{key}`")))?;
+        self.held_key.press(vk, || {
+            // SAFETY: The high bit reports a currently pressed virtual key.
+            if unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
+                return Err(PlatformError::InputInjection("key already down".into()));
+            }
+            Self::dispatch(&[make_vk_input(vk, false, self.tag.as_usize())])
+        })
+    }
+
     fn hotkey(&self, keys: &[String]) -> Result<(), PlatformError> {
         let mut vks = Vec::with_capacity(keys.len());
         for k in keys {
@@ -338,6 +373,12 @@ impl InputInjector for Win32InputInjector {
 
     fn release_all(&self) -> Result<(), PlatformError> {
         let extra = self.tag.as_usize();
+        if self
+            .held_key
+            .release(|vk| Self::dispatch(&[make_vk_input(vk, true, extra)]))?
+        {
+            return Ok(());
+        }
         let inputs = [
             make_vk_input(VK_SHIFT, true, extra),
             make_vk_input(VK_CONTROL, true, extra),
@@ -368,6 +409,17 @@ fn logical_to_win32_virtual_desktop(x: f32, y: f32) -> (i32, i32) {
         .clamp(0.0, 65_535.0)
         .round() as i32;
     (abs_x, abs_y)
+}
+
+fn absolute_move(x: f32, y: f32, tag: SyntheticEventTag) -> INPUT {
+    let (abs_x, abs_y) = logical_to_win32_virtual_desktop(x, y);
+    make_mouse_input(
+        abs_x,
+        abs_y,
+        0,
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        tag.as_usize(),
+    )
 }
 
 fn make_mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: u32, extra: usize) -> INPUT {

@@ -16,6 +16,10 @@ pub enum PlatformError {
     /// Screen capture failed or permission was denied (e.g. macOS TCC).
     #[error("screen capture failed: {0}")]
     Capture(String),
+    #[error("desktop target changed or its previous activation is not yet confirmed")]
+    StaleTarget,
+    #[error("foreground application changed or became unavailable after pointer selection")]
+    WindowChanged,
     /// Accessibility / `UIAutomation` query failed.
     #[error("accessibility query failed: {0}")]
     Accessibility(String),
@@ -40,6 +44,15 @@ pub struct AccessibilitySnapshot {
     pub interactive_nodes: Vec<InteractiveNode>,
 }
 
+/// One left-button transition of a drag, in global logical coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DragPhase {
+    Down,
+    Move,
+    Up,
+}
+
 /// Abstraction over OS synthetic pointer and keyboard injection.
 ///
 /// Implementations MUST stamp every injected event with [`SyntheticEventTag`].
@@ -50,8 +63,19 @@ pub trait InputInjector: Send + Sync {
     /// Moves the cursor to global logical coordinates `(x, y)`.
     fn move_cursor(&self, x: f32, y: f32) -> Result<(), PlatformError>;
 
+    /// Native pointer location for validating `click` without coordinates. A
+    /// virtual injector may instead use the executor's last dispatched move.
+    fn cursor_position(&self) -> Result<Option<(f32, f32)>, PlatformError> {
+        Ok(None)
+    }
+
     /// Performs a mouse click at the current or specified global logical coordinate.
     fn click(&self, button: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError>;
+
+    /// Post a single transition. `Move` must preserve the press, not simulate a hover.
+    fn drag_event(&self, _phase: DragPhase, _at: (f32, f32)) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported("left-button drag"))
+    }
 
     /// Scrolls vertically (`dy`) and horizontally (`dx`).
     fn scroll(&self, dy: i32, dx: i32) -> Result<(), PlatformError>;
@@ -61,6 +85,12 @@ pub trait InputInjector: Send + Sync {
 
     /// Taps a single normalized key (e.g. `Return`, `Tab`, `Escape`).
     fn press_key(&self, key: &str) -> Result<(), PlatformError>;
+
+    /// Send a single tagged key-down and retain ownership until `release_all`.
+    /// Unsupported backends must not simulate a tap or acknowledge a no-op.
+    fn hold_key(&self, _key: &str) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported("sustained keyboard input"))
+    }
 
     /// Dispatches a keyboard shortcut chord (e.g. `["ctrl", "shift", "p"]`).
     fn hotkey(&self, keys: &[String]) -> Result<(), PlatformError>;
@@ -126,4 +156,9 @@ pub trait DisplayTopologyProvider: Send + Sync {
 pub trait ScreenCaptureProvider: Send + Sync {
     /// Captures a single RGBA8 frame for `display_id` (`0` = primary display).
     fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError>;
+
+    /// Request a new sensor sample, bypassing any streaming cache on timeout.
+    fn capture_fresh(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+        self.capture_display(display_id)
+    }
 }

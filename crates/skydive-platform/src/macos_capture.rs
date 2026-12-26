@@ -314,10 +314,9 @@ impl ScreenCaptureProvider for MacOsDesktopCapture {
         }
 
         let ids = active_display_ids()?;
-        let cg_id = *ids
-            .get(usize::from(display_id))
-            .or_else(|| ids.first())
-            .ok_or_else(|| PlatformError::Capture("no active macOS displays found".to_owned()))?;
+        let cg_id = *ids.get(usize::from(display_id)).ok_or_else(|| {
+            PlatformError::Capture(format!("display {display_id} is no longer active"))
+        })?;
 
         // SAFETY: `cg_id` is a valid active display ID.
         let bounds = unsafe { CGDisplayBounds(cg_id) };
@@ -327,10 +326,11 @@ impl ScreenCaptureProvider for MacOsDesktopCapture {
             // SAFETY: `cg_id` is a valid display ID.
             unsafe { CGDisplayCreateImage(cg_id) }
         } else {
-            capture_excluding_windows(bounds, &excluded).unwrap_or_else(|| {
-                // SAFETY: Fallback to direct display capture; own windows also carry `NSWindowSharingNone`.
-                unsafe { CGDisplayCreateImage(cg_id) }
-            })
+            capture_excluding_windows(bounds, &excluded).ok_or_else(|| {
+                PlatformError::WindowExclusion(
+                    "could not capture without the HUD and overlay".into(),
+                )
+            })?
         };
 
         if image.is_null() {

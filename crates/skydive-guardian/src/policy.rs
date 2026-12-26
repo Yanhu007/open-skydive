@@ -189,8 +189,16 @@ impl Tier1Policy {
                 self.evaluate_text(content, ctx)
             }
             CommandBody::Hotkey { keys } => evaluate_hotkey(keys),
+            CommandBody::Hold { target } | CommandBody::KeyOnCue { key: target, .. } => {
+                let decision = self.evaluate_text(target, ctx);
+                if decision.outcome != SafetyOutcome::Allowed {
+                    return decision;
+                }
+                self.evaluate_target_control(command, ctx)
+            }
             CommandBody::Click { .. }
             | CommandBody::ClickElement { .. }
+            | CommandBody::Drag { .. }
             | CommandBody::Press { .. } => self.evaluate_target_control(command, ctx),
             _ => GuardianDecision::allowed(),
         }
@@ -237,7 +245,7 @@ impl Tier1Policy {
     ) -> GuardianDecision {
         let is_return_press = matches!(
             command,
-            CommandBody::Press { key }
+            CommandBody::Press { key } | CommandBody::Hold { target: key } | CommandBody::KeyOnCue { key, .. }
                 if key.eq_ignore_ascii_case("return") || key.eq_ignore_ascii_case("enter")
         );
         let candidate = if is_return_press {
@@ -306,6 +314,7 @@ const fn is_non_mutating_command(command: &CommandBody) -> bool {
     matches!(
         command,
         CommandBody::Move { .. }
+            | CommandBody::Release
             | CommandBody::Sleep { .. }
             | CommandBody::VerifyUia { .. }
             | CommandBody::Inspect

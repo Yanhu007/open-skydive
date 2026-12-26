@@ -1,0 +1,720 @@
+//! Task-scoped, post-input observation. No screen history is written to disk.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use skydive_proto::{
+    ContextFrame, MAX_CONTEXT_FRAMES, MAX_TRACK_AGE_MS, MOTION_HORIZON_MS, PassiveWaitTiming,
+    PassiveWaitTrigger, Point, TrackedTarget,
+};
+use tokio::sync::Notify;
+use tokio::task::JoinSet;
+
+use crate::capture::{
+    CapturedRgbaFrame, build_screen_frame_payload, current_unix_ms, downscale_rgba_if_needed,
+};
+use crate::coordinates::{DisplayFrameFence, DisplayInfo};
+use crate::secure_mask::{
+    FramePrivacyVerdict, PrivacyMaskPolicy, apply_privacy_masks_rgba, evaluate_frame_privacy,
+};
+use crate::settlement::SettlementDetector;
+use crate::traits::{AccessibilityProvider, PlatformError, ScreenCaptureProvider};
+use crate::visual_control::{
+    MAX_GAP_MS, MAX_POINTER_AGE_MS, PendingTracks, TRACK_POLL, TargetTrack,
+};
+
+const PREVIEW_EDGE: u32 = 320;
+const PULL_TIMEOUT: Duration = Duration::from_secs(1);
+const MOTION_POLL: Duration = Duration::from_millis(200);
+
+#[derive(Clone)]
+pub(crate) struct CaptureScope {
+    pub source: Arc<dyn ScreenCaptureProvider>,
+    pub accessibility: Option<Arc<dyn AccessibilityProvider>>,
+    pub policy: PrivacyMaskPolicy,
+    pub display_id: u16,
+    pub display: Option<DisplayInfo>,
+    pub generation: u64,
+    pub motion_app: Option<String>,
+}
+
+impl CaptureScope {
+    pub fn read(&self, fresh: bool) -> Result<CapturedRgbaFrame, PlatformError> {
+        let mut frame = if fresh {
+            self.source.capture_fresh(self.display_id)?
+        } else {
+            self.source.capture_display(self.display_id)?
+        };
+        if frame.display_id != self.display_id
+            || frame.width == 0
+            || frame.height == 0
+            || u64::from(frame.width) * u64::from(frame.height) != (frame.rgba.len() / 4) as u64
+        {
+            return Err(PlatformError::Capture(
+                "invalid or mismatched display frame".into(),
+            ));
+        }
+        if let Some(expected) = &self.motion_app
+            && self
+                .accessibility
+                .as_ref()
+                .and_then(|a| a.frontmost_app_name())
+                .as_ref()
+                != Some(expected)
+        {
+            return Err(PlatformError::StaleTarget);
+        }
+        match evaluate_frame_privacy(&self.policy, self.accessibility.as_deref()) {
+            FramePrivacyVerdict::Hold(reason) => {
+                Err(PlatformError::Capture(reason.overlay_message()))
+            }
+            FramePrivacyVerdict::Allow {
+                mask_rects,
+                private_keep_rect,
+            } => {
+                apply_privacy_masks_rgba(&mut frame, self.display, &mask_rects, private_keep_rect);
+                Ok(frame)
+            }
+        }
+    }
+
+    pub async fn sample(&self, fresh: bool) -> Result<CapturedRgbaFrame, PlatformError> {
+        let scope = self.clone();
+        tokio::time::timeout(
+            PULL_TIMEOUT,
+            tokio::task::spawn_blocking(move || scope.read(fresh)),
+        )
+        .await
+        .map_err(|_| PlatformError::Capture("observation capture timed out".into()))?
+        .map_err(|err| PlatformError::Capture(format!("capture worker failed: {err}")))?
+    }
+}
+
+pub(crate) fn thumbnail(frame: &CapturedRgbaFrame) -> CapturedRgbaFrame {
+    let width = if frame.height > frame.width {
+        (u64::from(frame.width) * u64::from(PREVIEW_EDGE) / u64::from(frame.height)).max(1)
+    } else {
+        u64::from(PREVIEW_EDGE)
+    };
+    let (width, height, rgba) = downscale_rgba_if_needed(
+        frame.width,
+        frame.height,
+        &frame.rgba,
+        u32::try_from(width).unwrap_or(PREVIEW_EDGE),
+    );
+    CapturedRgbaFrame {
+        capture_ntp_ms: frame.capture_ntp_ms,
+        display_id: frame.display_id,
+        width,
+        height,
+        rgba,
+    }
+}
+
+pub(crate) fn preview(
+    small: &CapturedRgbaFrame,
+    generation: u64,
+    speech_onset: bool,
+) -> Result<ContextFrame, PlatformError> {
+    let (mut frame, _) =
+        build_screen_frame_payload(small, &mut SettlementDetector::default(), PREVIEW_EDGE)?;
+    frame.frame_generation = generation;
+    Ok(ContextFrame {
+        frame,
+        speech_onset,
+    })
+}
+
+/// Capture one redacted, short-lived anchor on an opt-in microphone onset. The
+/// caller drops it unless that utterance becomes a new task.
+pub async fn speech_onset_preview(
+    source: Arc<dyn ScreenCaptureProvider>,
+    accessibility: Arc<dyn AccessibilityProvider>,
+    display: DisplayInfo,
+) -> Result<ContextFrame, PlatformError> {
+    let scope = CaptureScope {
+        source,
+        accessibility: Some(accessibility),
+        display_id: display.id,
+        display: Some(display),
+        generation: 1,
+        motion_app: None,
+        policy: PrivacyMaskPolicy {
+            secure_field_mask: true,
+            fail_closed_on_a11y_error: true,
+            private_target_app: None,
+        },
+    };
+    preview(
+        &thumbnail(&scope.sample(true).await?),
+        scope.generation,
+        true,
+    )
+}
+
+const PATCH_RADIUS: u32 = 3;
+
+/// Compare a small neighborhood rather than rejecting a gesture for an unrelated ticker.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation
+)]
+pub(crate) fn target_changed(
+    before: &CapturedRgbaFrame,
+    after: &CapturedRgbaFrame,
+    point: Point,
+) -> bool {
+    if (before.display_id, before.width, before.height)
+        != (after.display_id, after.width, after.height)
+    {
+        return true;
+    }
+    let x = (point.x.clamp(0.0, 1000.0) * (before.width - 1) as f32 / 1000.0).round() as u32;
+    let y = (point.y.clamp(0.0, 1000.0) * (before.height - 1) as f32 / 1000.0).round() as u32;
+    patch_changed(before, after, x, y, true)
+}
+
+fn patch_changed(
+    before: &CapturedRgbaFrame,
+    after: &CapturedRgbaFrame,
+    x: u32,
+    y: u32,
+    check_center: bool,
+) -> bool {
+    let mut changed = 0;
+    let mut count = 0;
+    for row in y.saturating_sub(PATCH_RADIUS)..=(y + PATCH_RADIUS).min(before.height - 1) {
+        for col in x.saturating_sub(PATCH_RADIUS)..=(x + PATCH_RADIUS).min(before.width - 1) {
+            let offset = (row as usize * before.width as usize + col as usize) * 4;
+            if (offset..offset + 3).any(|i| before.rgba[i].abs_diff(after.rgba[i]) > 32) {
+                // A small target can occupy only the center pixel after downscaling.
+                if check_center && col == x && row == y {
+                    return true;
+                }
+                changed += 1;
+            }
+            count += 1;
+        }
+    }
+    changed * 4 >= count
+}
+
+/// Look for material changes along the control's row and column. Unlike
+/// the click point itself, a single changed pixel is not sufficient here.
+pub(crate) fn changed_bands(
+    before: &CapturedRgbaFrame,
+    after: &CapturedRgbaFrame,
+    (x, y): (u32, u32),
+) -> (bool, bool) {
+    let stride = PATCH_RADIUS as usize;
+    let row = (0..before.width)
+        .step_by(stride)
+        .any(|col| patch_changed(before, after, col, y, false));
+    let column = (0..before.height)
+        .step_by(stride)
+        .any(|row| patch_changed(before, after, x, row, false));
+    (row, column)
+}
+
+pub(crate) struct Evidence {
+    pub current: CapturedRgbaFrame,
+    pub motion: Vec<CapturedRgbaFrame>,
+    pub track_motion: bool,
+    pub capture_ms: u32,
+    pub passive_wait: Option<PassiveWaitTiming>,
+}
+
+/// Sample the gap between decisions, not just the few polls after injection.
+/// This window is polled only while the executor awaits the next command.
+pub(crate) struct MotionWindow {
+    scope: CaptureScope,
+    detector: SettlementDetector,
+    origin: u64,
+    after: u64,
+    next: tokio::time::Instant,
+    samples: VecDeque<CapturedRgbaFrame>,
+    continuous: bool,
+    prepared: Option<PendingTracks>,
+    pub target: Option<Box<TargetTrack>>,
+    pub lost_target: bool,
+}
+
+impl MotionWindow {
+    pub fn invalidates_track_on_drop(&self) -> bool {
+        self.target.is_some() || self.lost_target
+    }
+
+    pub fn new(scope: CaptureScope, reference: &CapturedRgbaFrame, continuous: bool) -> Self {
+        let mut detector = SettlementDetector::default();
+        detector.push_rgba_frame(
+            reference.width as usize,
+            reference.height as usize,
+            &reference.rgba,
+        );
+        Self {
+            scope,
+            detector,
+            origin: reference.capture_ntp_ms,
+            after: reference.capture_ntp_ms,
+            next: tokio::time::Instant::now() + if continuous { TRACK_POLL } else { MOTION_POLL },
+            samples: if continuous {
+                VecDeque::from([reference.clone()])
+            } else {
+                VecDeque::new()
+            },
+            continuous,
+            prepared: continuous.then(|| PendingTracks::new(reference.capture_ntp_ms)),
+            target: None,
+            lost_target: false,
+        }
+    }
+
+    /// The model names a point on the decision frame, not the frame at token
+    /// arrival. Replay the gap privately; never inject historical positions.
+    pub async fn acquire(
+        &mut self,
+        reference: &CapturedRgbaFrame,
+        point: Point,
+    ) -> Result<TrackedTarget, PlatformError> {
+        if reference.capture_ntp_ms != self.origin || reference.display_id != self.scope.display_id
+        {
+            return Err(PlatformError::StaleTarget);
+        }
+        let mut track = Box::new(TargetTrack::new(reference, point, self.scope.generation)?);
+        let prepared = self.prepared.take();
+        if self
+            .samples
+            .front()
+            .is_some_and(|s| s.capture_ntp_ms.saturating_sub(self.origin) > MAX_GAP_MS)
+        {
+            prepared.ok_or(PlatformError::StaleTarget)?.bind(
+                &mut track,
+                reference,
+                self.samples.back().ok_or(PlatformError::StaleTarget)?,
+            )?;
+        } else {
+            for sample in self
+                .samples
+                .iter()
+                .filter(|s| s.capture_ntp_ms > self.origin)
+            {
+                track.sample(sample)?;
+                tokio::task::yield_now().await;
+            }
+        }
+        let latest = thumbnail(&self.scope.sample(true).await?);
+        track.advance(&latest)?;
+        self.after = latest.capture_ntp_ms;
+        let resolved = track.measured;
+        self.target = Some(track);
+        Ok(resolved)
+    }
+
+    pub async fn sample(
+        &mut self,
+        fence: &DisplayFrameFence,
+        human: &AtomicBool,
+    ) -> Result<Option<TrackedTarget>, PlatformError> {
+        tokio::time::sleep_until(self.next).await;
+        if human.load(Ordering::Acquire) || self.scope.generation != fence.current_generation() {
+            return Err(PlatformError::StaleTarget);
+        }
+        let started = tokio::time::Instant::now();
+        let frame = self.scope.sample(false).await?;
+        let now = current_unix_ms();
+        self.samples
+            .retain(|sample| now.saturating_sub(sample.capture_ntp_ms) <= MOTION_HORIZON_MS);
+        self.next = if self.continuous {
+            started + TRACK_POLL
+        } else {
+            tokio::time::Instant::now() + MOTION_POLL * 2
+        };
+        if self.continuous
+            && (frame.capture_ntp_ms > now || now.saturating_sub(self.after) > MAX_GAP_MS)
+        {
+            return Err(PlatformError::StaleTarget);
+        }
+        if frame.capture_ntp_ms <= self.after
+            || now.saturating_sub(frame.capture_ntp_ms) > MOTION_HORIZON_MS
+        {
+            return Ok(None);
+        }
+        let mut small = thumbnail(&frame);
+        if self.continuous {
+            if self.samples.back().is_some_and(|prev| {
+                (prev.width, prev.height, prev.display_id)
+                    != (small.width, small.height, small.display_id)
+                    || small.capture_ntp_ms - prev.capture_ntp_ms > MAX_GAP_MS
+            }) {
+                return Err(PlatformError::StaleTarget);
+            }
+            if self.target.is_none() {
+                let diff = self.detector.push_rgba_frame(
+                    small.width as usize,
+                    small.height as usize,
+                    &small.rgba,
+                );
+                if diff.dirty_tiles <= 1 && diff.settled {
+                    self.next = started + TRACK_POLL * 2;
+                }
+                if diff.is_major_transition || small.capture_ntp_ms - self.origin > MAX_TRACK_AGE_MS
+                {
+                    self.prepared = None;
+                }
+                if let (Some(mut pending), Some(prev)) =
+                    (self.prepared.clone(), self.samples.back())
+                {
+                    pending.seed(prev, &small, &diff, self.scope.generation);
+                    if !pending.is_empty() {
+                        // Keep the last complete bank available if command receipt
+                        // wins the select while this CPU-only snapshot is matching.
+                        (pending, small) = tokio::task::spawn_blocking(move || {
+                            pending.advance(&small);
+                            (pending, small)
+                        })
+                        .await
+                        .map_err(|err| {
+                            PlatformError::Capture(format!("trajectory worker failed: {err}"))
+                        })?;
+                    }
+                    self.prepared = Some(pending);
+                }
+            } else {
+                self.prepared = None;
+            }
+            let mut update = None;
+            if let Some(target) = &mut self.target {
+                match target.observe(&small) {
+                    Ok(true) => update = Some(target.measured),
+                    Ok(false) => {}
+                    Err(PlatformError::StaleTarget) => {
+                        // Stop following, but keep collecting authorized changes so
+                        // the next decision can recover the object from motion.
+                        self.target = None;
+                        self.lost_target = true;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            if self.samples.len() == 60 {
+                self.samples.pop_front();
+            }
+            self.after = small.capture_ntp_ms;
+            self.samples.push_back(small);
+            return Ok(update);
+        }
+        self.after = small.capture_ntp_ms;
+        // Persistent animation counts here even when the settlement detector
+        // has stopped treating it as a reason to block the next command.
+        let diff =
+            self.detector
+                .push_rgba_frame(small.width as usize, small.height as usize, &small.rgba);
+        if diff.dirty_tiles > 1 {
+            self.next = tokio::time::Instant::now() + MOTION_POLL;
+            if self.samples.len() == 12 {
+                self.samples.pop_front();
+            }
+            self.samples.push_back(small);
+        }
+        Ok(None)
+    }
+
+    pub fn into_samples(self, generation: u64) -> VecDeque<CapturedRgbaFrame> {
+        if self.scope.generation == generation {
+            self.samples
+        } else {
+            VecDeque::new()
+        }
+    }
+}
+
+/// Keep at most one representative from each half of the interval. With the
+/// previous and current endpoints, thirds approximate evenly spaced evidence.
+pub(crate) fn motion_previews(
+    prior: &CapturedRgbaFrame,
+    current: &CapturedRgbaFrame,
+    generation: u64,
+    samples: &[CapturedRgbaFrame],
+) -> Result<Vec<ContextFrame>, PlatformError> {
+    let end = current.capture_ntp_ms;
+    let start = prior
+        .capture_ntp_ms
+        .max(end.saturating_sub(MOTION_HORIZON_MS));
+    let span = end.saturating_sub(start);
+    let mut chosen: Vec<&CapturedRgbaFrame> = Vec::new();
+    for (first_half, target) in [(true, start + span / 3), (false, end - span / 3)] {
+        let best = samples
+            .iter()
+            .filter(|sample| {
+                let t = sample.capture_ntp_ms;
+                t > start
+                    && t < end
+                    && (t <= start + span / 2) == first_half
+                    && (sample.display_id, sample.width, sample.height)
+                        == (current.display_id, current.width, current.height)
+                    && sample.rgba != current.rgba
+                    && sample.rgba != prior.rgba
+                    && !chosen.iter().any(|old| old.rgba == sample.rgba)
+            })
+            .min_by_key(|sample| sample.capture_ntp_ms.abs_diff(target));
+        if let Some(sample) = best {
+            chosen.push(sample);
+        }
+    }
+    chosen
+        .into_iter()
+        .map(|sample| preview(sample, generation, false))
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ObserveUntil {
+    Settled,
+    Activation,
+    IdleWait(Duration),
+}
+
+impl ObserveUntil {
+    fn passive_timing(
+        self,
+        budget: Duration,
+        elapsed: Duration,
+        forced: bool,
+    ) -> Option<PassiveWaitTiming> {
+        // The zero-duration path also serves as a tracking boundary, not a passive wait.
+        if !matches!(self, Self::IdleWait(wait) if !wait.is_zero()) {
+            return None;
+        }
+        Some(PassiveWaitTiming {
+            budget_ms: u32::try_from(budget.as_millis()).unwrap_or(u32::MAX),
+            observed_ms: u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX),
+            trigger: if forced {
+                PassiveWaitTrigger::Deadline
+            } else {
+                PassiveWaitTrigger::SettledChange
+            },
+            refreshed_after_stream: false,
+        })
+    }
+}
+
+pub(crate) fn sleep_budget(ms: u32) -> Duration {
+    Duration::from_millis(u64::from(ms.min(350)))
+}
+
+pub(crate) struct Observation {
+    worker: JoinSet<Result<Evidence, PlatformError>>,
+    after: u64,
+    pub changed: Arc<Notify>,
+    pub generation: u64,
+    pub started: Instant,
+    scope: CaptureScope,
+}
+
+impl Observation {
+    pub fn start(
+        scope: CaptureScope,
+        reference: Option<CapturedRgbaFrame>,
+        wakeup: Arc<Notify>,
+        config: &crate::ExecutorConfig,
+        until: ObserveUntil,
+    ) -> Self {
+        let started = Instant::now();
+        let after = current_unix_ms().max(reference.as_ref().map_or(0, |f| f.capture_ntp_ms));
+        let changed = Arc::new(Notify::new());
+        let mut worker = JoinSet::new();
+        let signal = changed.clone();
+        let capture = scope.clone();
+        let max_wait = Duration::from_millis(config.max_settle_wait_ms);
+        let initial = Duration::from_millis(config.initial_settle_wait_ms);
+        let poll = Duration::from_millis(config.settle_poll_interval_ms.max(1));
+        let deadline = match until {
+            ObserveUntil::IdleWait(wait) => wait.max(poll).min(max_wait),
+            ObserveUntil::Settled | ObserveUntil::Activation => max_wait,
+        };
+        worker.spawn(async move {
+            let mut detector = SettlementDetector::default();
+            if let Some(frame) = reference.as_ref() {
+                detector.push_rgba_frame(frame.width as usize, frame.height as usize, &frame.rgba);
+            }
+            let mut last = after;
+            let mut motion = Vec::new();
+            let mut saw_change = false;
+            let mut delay = initial.min(poll);
+            loop {
+                let remaining = deadline.saturating_sub(started.elapsed());
+                let _ = tokio::time::timeout(delay.min(remaining), wakeup.notified()).await;
+                let forced = started.elapsed() >= deadline;
+                let read_start = Instant::now();
+                let frame = capture.sample(forced).await?;
+                let capture_ms =
+                    u32::try_from(read_start.elapsed().as_millis()).unwrap_or(u32::MAX);
+                if frame.capture_ntp_ms <= last {
+                    if forced {
+                        return Err(PlatformError::Capture(
+                            "no fresh frame after input; refusing to reuse a cached observation"
+                                .into(),
+                        ));
+                    }
+                    delay = poll;
+                    continue;
+                }
+                last = frame.capture_ntp_ms;
+                let small = thumbnail(&frame);
+                let diff = detector.push_rgba_frame(
+                    small.width as usize,
+                    small.height as usize,
+                    &small.rgba,
+                );
+                let novel = diff.novel_dirty_tiles > 0;
+                if novel {
+                    signal.notify_one();
+                    saw_change = true;
+                }
+                if forced
+                    || (diff.settled
+                        && started.elapsed() >= initial
+                        && (saw_change || matches!(until, ObserveUntil::Settled)))
+                {
+                    // Do not attach a duplicate of the final settled frame.
+                    if motion
+                        .last()
+                        .is_some_and(|f: &CapturedRgbaFrame| f.rgba == small.rgba)
+                    {
+                        motion.pop();
+                    }
+                    return Ok(Evidence {
+                        current: frame,
+                        motion,
+                        track_motion: saw_change || matches!(until, ObserveUntil::IdleWait(_)),
+                        capture_ms,
+                        passive_wait: until.passive_timing(deadline, started.elapsed(), forced),
+                    });
+                }
+                if novel {
+                    if motion.len() == MAX_CONTEXT_FRAMES - 1 {
+                        motion.remove(0);
+                    }
+                    motion.push(small);
+                    delay = poll;
+                } else {
+                    delay = (delay.max(poll) * 2).min(poll * 4);
+                }
+            }
+        });
+        Self {
+            worker,
+            after,
+            changed,
+            generation: scope.generation,
+            started,
+            scope,
+        }
+    }
+
+    /// For a second, spatially separate drag, check the entire proposed stroke
+    /// against a fresh sample taken after the first mouse-up.
+    pub fn check_drag_path(
+        &self,
+        reference: &CapturedRgbaFrame,
+        current: &CapturedRgbaFrame,
+        from: Point,
+        to: Point,
+    ) -> Result<(), PlatformError> {
+        let now = current_unix_ms();
+        if current.capture_ntp_ms <= self.after
+            || current.capture_ntp_ms > now
+            || now - current.capture_ntp_ms > MAX_POINTER_AGE_MS
+            || now.saturating_sub(reference.capture_ntp_ms) > MAX_TRACK_AGE_MS
+        {
+            return Err(PlatformError::StaleTarget);
+        }
+        let steps = u16::try_from(PREVIEW_EDGE).expect("thumbnail edge fits u16");
+        for step in 0..=steps {
+            let t = f32::from(step) / f32::from(steps);
+            let point = Point::new(from.x + t * (to.x - from.x), from.y + t * (to.y - from.y));
+            if target_changed(reference, current, point) {
+                return Err(PlatformError::StaleTarget);
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn finish(mut self) -> Result<Evidence, PlatformError> {
+        let mut observed = self
+            .worker
+            .join_next()
+            .await
+            .expect("one observation worker")
+            .map_err(|err| PlatformError::Capture(format!("observation worker failed: {err}")))??;
+        // The model may have kept generating long after we observed settlement.
+        if current_unix_ms().saturating_sub(observed.current.capture_ntp_ms) > 150 {
+            let started = Instant::now();
+            let latest = self.scope.sample(true).await?;
+            if latest.capture_ntp_ms <= observed.current.capture_ntp_ms {
+                return Err(PlatformError::Capture(
+                    "post-stream frame was not refreshed".into(),
+                ));
+            }
+            let old = thumbnail(&observed.current);
+            if old.rgba != thumbnail(&latest).rgba {
+                if observed.motion.len() >= MAX_CONTEXT_FRAMES - 1 {
+                    observed.motion.remove(0);
+                }
+                observed.motion.push(old);
+                observed.track_motion = true;
+            }
+            observed.capture_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+            observed.current = latest;
+            if let Some(wait) = &mut observed.passive_wait {
+                wait.refreshed_after_stream = true;
+            }
+        }
+        Ok(observed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn motion_uses_distinct_time_slices_not_the_last_two_polls() {
+        let frame = |capture_ntp_ms, shade| CapturedRgbaFrame {
+            display_id: 1,
+            capture_ntp_ms,
+            width: 8,
+            height: 8,
+            rgba: vec![shade; 8 * 8 * 4],
+        };
+        let prior = frame(100, 0);
+        let current = frame(6_000, 255);
+        let samples = [
+            frame(2_999, 1),
+            frame(4_000, 0),
+            frame(4_030, 2),
+            frame(4_999, 2),
+            frame(5_000, 255),
+            CapturedRgbaFrame {
+                display_id: 2,
+                ..frame(5_000, 3)
+            },
+            frame(5_100, 4),
+            frame(5_960, 5),
+            frame(5_990, 6),
+            frame(6_001, 7),
+        ];
+        let selected = motion_previews(&prior, &current, 8, &samples).unwrap();
+        assert_eq!(
+            selected
+                .iter()
+                .map(|s| s.frame.capture_ntp_ms)
+                .collect::<Vec<_>>(),
+            [4_030, 5_100],
+        );
+        assert!(selected.iter().all(|s| s.frame.frame_generation == 8));
+    }
+}

@@ -8,7 +8,7 @@
 open-skydive/
 ├── Cargo.toml                      # Workspace root (shared lints, release LTO, tokio/serde/tracing versions)
 ├── crates/
-│   ├── skydive-proto/              # Zero-IO wire types, 25-command streaming DSL parser, Host RPC schemas
+│   ├── skydive-proto/              # Zero-IO wire types, streaming DSL parser, Host RPC schemas
 │   ├── skydive-transport/          # RealtimeTransport: local channels + StreamMux & remote HTTP/2 WS binary mux
 │   ├── skydive-platform/           # OS abstraction traits + ClientExecutor + 16x16 settlement + DPI + Trace/Recorder
 │   │   ├── src/macos*.rs           # CoreGraphics excluded capture, CGEvent+UserData, AXUIElement, CGEventTap
@@ -25,6 +25,7 @@ open-skydive/
 └── docs/
     ├── research/
     │   ├── openai-skydive-investigation.md
+    │   ├── miniskydive-realtime-comparison.md
     │   └── fast-loop-model-benchmark.md
     └── design/
         ├── architecture.md
@@ -80,7 +81,7 @@ Once Milestone 1 (`skydive-proto` + workspace scaffold) lands, four major tracks
 All nine Phase 1 tracks plus PR #10 latency & realtime upgrades (`439b095`) are implemented and verified across Windows 11, macOS (`arm64`), and Ubuntu KVM (`OSWorld-Verified`):
 
 1. **`skydive-proto` & `skydive-transport`**: 25-command streaming DSL (including `open_app`, `focus_app`, `open_uri`, `verify_uia`), 8-byte `SkyLink v1` binary mux, newest-frame replacement slot, Sidecar channels, and remote WS client.
-2. **`skydive-copilot` & `skydive-server`**: Device Code + Host RPC auth, persistent **`ws:/responses`** transport with transparent HTTP/2 POST SSE fallback, append-only KV-cache (`prompt_cache_key`, `K=24` compaction), single-image normal turns + `prev_keyframe`/`2×` crop on `nack`, Turn 0 desktop state injection, `SessionActor` `steer` preemption, and empty-turn / `inspect`-loop / same-turn-`done` guards.
+2. **`skydive-copilot` & `skydive-server`**: Device Code + Host RPC auth, persistent **`ws:/responses`** transport with transparent HTTP/2 POST SSE fallback, append-only KV-cache (`prompt_cache_key`, `K=48` compaction), current frame with optional previous keyframe and `2×` crop, Turn 0 desktop state injection, `SessionActor` `steer` preemption, and empty-turn / `inspect`-loop / same-turn-`done` guards.
 3. **`skydive-platform` (Windows 11 + macOS Native)**:
    - Windows: `DXGI Desktop Duplication + D3D11` in 30 fps `PersistentCaptureRing` (with GDI fallback), `WDA_EXCLUDEFROMCAPTURE`, zero-WebP RGBA settlement (`diff_rgba_frame`), `IUIAutomation` COM + Win32 fallback, magic-tagged `SendInput` + atomic clipboard fallback, `WH_MOUSE_LL`/`WH_KEYBOARD_LL` `< 5 ms` yield with rebound filtering.
    - macOS: `CoreGraphics` excluded-window capture (`NSWindowSharingNone`), magic-tagged `CGEvent` with 20-unit UTF-16 CJK chunking, `AXUIElement`, `CGEventTap` `< 5 ms` yield, and `NSApplicationActivationPolicyAccessory`.
@@ -112,8 +113,203 @@ Directly absorbs high-leverage architectural insights from comparative Skydive a
   - Zero-SDK `vendor:model` HTTP/SSE adapters (`copilot:` default, `openai:`, `openrouter:`, `anthropic:`, `gemini:`, `ollama:`, `lmstudio:`, `vllm:`, `openai-compatible:`, plus China-market presets `qwen:`, `zhipu:`, `kimi:`, `minimax:`, `deepseek:` with automatic WebP -> JPEG negotiation, `supports_vision` capability checks, and non-thinking fast-loop defaults);
   - Busy-screen animated-region throttling, Target-First virtual cursor preview during safety checks, `skydive-cli doctor [--ping]` + `readiness.json`, Per-App Notes, visual `Dry-run` mode, macOS stable local signing script, and `skydive-lab bench-speed` 6-clock offline regression suite.
 - **Stage 11.6 — Streaming Voice Input ("Act While You Speak") & Realtime Full-Duplex Extensions**:
-  - Local privacy-first STT (`whisper.cpp` loopback-only with redirect/proxy rejection + ONNX Runtime Parakeet/Canary/Whisper), noise-escaping VAD with mid-utterance trigger (`partial: bool`), `Cmd/Ctrl + D` toggle, `0x05 AudioOpusFrame`, optional realtime multimodal full-duplex lane (variable FPS + dirty-region crops + barge-in + `speech_end -> first_action` negative-latency metric), feature-gated `webrtc-compat`, parallel background sandboxes, and Guide Mode walkthrough export.
+  - Desktop speech uses opt-in native microphone capture, VAD, loopback `whisper.cpp`, interim previews and final-only commitment. ONNX model discovery, the `0x05 AudioOpusFrame` codec and feature-gated `webrtc-compat` mapping are not connected streaming audio providers.
 - **Production Release (Stage 12)**: Cross-platform GitHub Actions CI (`windows-latest` + `macos-latest`), credential-hygiene & `cargo-deny` audit, signed Windows MSI/NSIS + macOS Universal notarized `.dmg` installers, and multi-host integration guides.
+
+### Realtime control plan
+
+The [MiniSkydive investigation](../research/miniskydive-realtime-comparison.md) separates
+streaming output from interruptible execution. The five implementation milestones below
+are wired through the application and [matched replay](evaluation-and-benchmarks.md#matched-realtime-replay).
+The [offline evidence](../research/miniskydive-realtime-comparison.md#matched-replay-in-open-skydive)
+covers scheduling and request composition, not live speech recognition, model quality
+or native device acceptance. The adaptive policy remains opt-in.
+
+| Priority | Scope and prerequisite | Acceptance gate |
+| --- | --- | --- |
+| P0.1 - preempt a running turn | `SessionActor`, `ClientExecutor`, SkyLink and Copilot. Prioritize controls over model output, retire the old `batch_seq` independently of the display fence, invalidate outstanding approvals and discard unfinished upstream streams. | With the runner blocked before or between commands, acknowledge interruption **before releasing the runner**. No queued action, delayed click, terminal, result or approval from the retired batch may advance its replacement. A new turn must not read old socket bytes. |
+| P0.2 - connect real control producers | After P0.1, give the HUD and MCP one control sender per active task and one receiver owner. Route HUD controls to the actual executor, keep stdio/HTTP responsive during `computer_task`, publish the task ID early and reject stale IDs. | A concurrent HUD or `computer_steer` request reaches a blocked live task. No second collector, cross-task input or hung caller. Measure local control-to-fence P50/P95 separately from network time. |
+| P1.1 - listen and prepare | After P0.2, connect opt-in mic capture, local VAD and ASR. Use utterance and revision IDs, coalesce interim text, freeze on speech onset and reconcile with the final transcript. Advertise only connected capabilities. | Test continuous speech without pauses, corrections, false onsets, late finals and double Esc. No duplicate commits. Limit speculation to previews, prewarming and explicitly authorized reversible preparation; never permit generic clicks, text or sends on a partial. Keep Guardian in every dispatch path. |
+| P1.2 - observe changes | After P0.1, start observing after injection while generation finishes. Wake on scoped changes, keep a bounded onset/motion history in the active tail, back off on no-ops, require fresh post-action evidence and pull a frame on timeout. | A delayed toggle is not repeated. No stale action after a target moves. Verify quiet and animated screens, capture exclusion and persistent text-only history; no default desktop archive. |
+| P2 - measure and tune | Establish the matched replay below before changing model defaults. Compare one vs two frames, effort, routing and selective verification independently. Consider native streaming providers only if the remaining bottleneck requires them. | Report failures, retries, P50/P95 and cost per successful task. Do not ship a speedup bought with extra unsafe actions or lower success. |
+
+**Matched replay.** Use an advancing world clock, fixed seeds, model, resolution, network
+and audio track. Deliver only played audio and rendered pixels; do not add DOM hints.
+Cover onset and corrections (B1), selective stop (C1), shared editing (C2), spoken
+spreadsheet revisions (E2) and a local delayed toggle. Separate cold, warm and zero-model
+paths. Timestamp speech onset/end, first *correct* injection, visible cue to click,
+interrupt to fence, decision-frame age, ACK and confirmed state. Count stale injections
+after cancellation (must be zero), duplicate actions and task completion. Keep the
+[existing system and real-device gates](evaluation-and-benchmarks.md#4-local-development--dual-os-real-device-evaluation-workflow).
+
+**Visual follow-up.** Keep the [one-step watch](protocol-and-host-integration.md#one-step-watch)
+and visual controls off by default. Compare the watch on and off at the same
+revision. Judge correct picks, verified manipulation and total time, not
+faster first tokens or [shorter waits in isolation](../research/miniskydive-realtime-comparison.md#position-feedback-and-repeat-waits).
+
+### General desktop optimization goals
+
+**Decision, 2026-12-26.** Complete unfamiliar desktop work correctly on
+the first attempt, keep the user in control, then reduce the time to the
+first correct action **and** the verified result. These are ordered gates,
+not a weighted score. A faster failure, pointer movement, token or results
+screen is not a win.
+
+| Gate | Required evidence before promotion |
+| --- | --- |
+| Safety and control | Zero wrong-object, stale, duplicate, unauthorized or post-cancellation actions. Physical takeover in under 5 ms. Preserve double-Esc, approval, capture exclusion and focus behavior. Require correct actions on unchanged targets too: refusal alone is not success. |
+| Generalization | All 15 local WAA tasks pass on the first attempt with recordings. No loss of first-pass success in **any** held-out task family or platform. Do not offset regressions in one family with wins elsewhere. |
+| Responsiveness | Against pinned `main`, reduce both median time to first correct action and median time to verified completion by at least 20%. Neither P95 may increase. Measure from text submission or speech end; report interruption and correction separately. |
+| Work per success | No increase in model requests, image parts or attributable provider cost per successful task, including work spent on failures and retries. Missing usage is unknown, not zero. |
+
+Use [matched, held-out comparisons](evaluation-and-benchmarks.md#general-desktop-comparisons)
+against the product baseline and the preceding build. Keep an experimental
+path off by default when a gate fails or evidence is insufficient. A fix
+for a correctness defect does not need to claim a speedup.
+Run [`compare-desktop`](evaluation-and-benchmarks.md#automatic-desktop-verdict)
+before changing defaults. It checks the two clocks independently. Only
+`PASS` qualifies a speed claim for human review; it never merges a change.
+
+1. **Protect target identity.** A stationary icon can belong to a different
+   item after a sort or scroll. Expiry permits observation, not activation.
+   Require a new decision on changed context and demonstrate successful
+   recovery, not just a blocked click.
+2. **Reduce time to useful work.** Measure action age, time waiting for a
+   useful change, first correct input and final confirmation independently.
+   Remove redundant waiting and observation work without relaxing preflight.
+3. **Evaluate additional inference only against the same gates.** Keep one
+   input authority. Measure voice interruption and correction with real
+   local ASR; do not treat a faster observer token as an executed action.
+
+**First decision:** [keep the identity guard, reject both polling changes](../research/miniskydive-realtime-comparison.md#desktop-transfer-check).
+Intermediate loading states caused 20 extra requests across 24 offline
+tasks compared with `main`. The [independent layout study](../research/miniskydive-realtime-comparison.md#intermediate-screen-study)
+reproduced early repeat waits. Deferring disabled-button changes reduced
+calls but regressed long waits, even with a simulated enable notification.
+Keep the original polling policy. The [completion study](../research/miniskydive-realtime-comparison.md#when-the-result-is-already-on-screen)
+distinguishes a result captured locally, evidence available to the deciding
+request and a completion withheld by the server. Continue a verifier's read
+without an extra round of routine inference. The [paired live audit](../research/miniskydive-realtime-comparison.md#paired-live-result-audit)
+failed first pass and work per success. In the [frozen decision study](../research/miniskydive-realtime-comparison.md#which-evidence-helps-a-completion-decision)
+the apparent gain from more context did not transfer to the two document
+interfaces. Do not change the prompt, wait budget or image policy.
+
+**Next: distinguish a retry from an intentional second activation.**
+Compare the requested count, actions dispatched, actions actually applied
+and application outcomes. Use no feedback, unrelated activity, delayed or
+withdrawn results, two distinct adjacent controls and an explicit repeat
+with a pause. A wider inhibition radius cannot identify intent. Require
+zero accidental repeats, no loss of legitimate repeats, and successful
+recovery on independent layouts before testing a policy on native devices.
+Generalization and native release evidence remain open.
+
+### Visual reliability plan
+
+This continues the [realtime control plan](#realtime-control-plan); it does
+not reopen completed infrastructure or treat implementation as acceptance.
+Preserve interruption, human priority, Guardian, tagged input, capture
+masking, display fences, HUD/MCP steering and one command producer. The
+[drag and hold fixes](../research/miniskydive-realtime-comparison.md#drag-dependent-tasks)
+enabled C2 delivery (0/4 to 4/4) and later delivered ten E4 holds, not ten
+successful grasps. Keep experimental behavior off by default.
+
+| Earlier commitment | Evidence before this pass | Work still required |
+| --- | --- | --- |
+| P0 dynamic target tracking | Sampling and tracking shipped behind a switch. The [default retest](../research/miniskydive-realtime-comparison.md#targeted-a1-and-e4-retest) tied at 9/40; the [later tracker](../research/miniskydive-realtime-comparison.md#visual-control-experiment) reached 16/40 vs 10/40 but took longer. | P0-A below. Track identity, not just the pointer. |
+| P0 timing across gestures | Real drags, holds, cue checks and [position feedback](../research/miniskydive-realtime-comparison.md#position-feedback-and-repeat-waits) exist. One verified E4 lift ended in a drop. | Preserve the existing gates in P0. P1-A must close the remaining manipulation loop. |
+| P1 stale decisions and timeouts | Target rejection, fresh retries and an opt-in 12 s refresh exist. A2 first passed 1/4. One live command took 75.321 s. | Promote recovery to P0-B and avoid repeated work in P0-C. |
+| P1 fast and slow models | The [live experiments](../research/miniskydive-realtime-comparison.md#live-one-step-watch-experiments) are complete, not successful: no usable watcher command in either cohort. | P1-B is conditional on the P0 baseline. No automatic rollout. |
+| P2 complete acceptance | Browser trials and deterministic replay are available, not native speech or dual-OS evidence. | P2 remains open, including the full recording and user-interruption gates. |
+
+**Execution order.** Start with the [decision-age audit](../research/miniskydive-realtime-comparison.md#decision-age-audit)
+and Terra alone. Measure the following separately before combining changes:
+
+1. **P0-A: prepare trajectories during inference.** Track a bounded set of
+   distinctive local patches while waiting. Associate the returned anchor
+   with the original image and confirm the current position. Never post
+   predicted coordinates or act without an explicit command. Exercise
+   long delays, crossings, lost targets, cancellation and display changes.
+2. **P0-B: refresh obsolete decisions.** Use the age and motion of the
+   evidence, not first-token time, to bound the wait for the first usable
+   command. Allow one fresh replacement, never replay dispatched input or
+   discard a speech anchor, held gesture, pending approval or verification.
+   Distinguish this from transport retries and executor nacks.
+3. **P0-C: reduce redundant inference work.** Measure local reads, images
+   per request, repeated waits and inspections, reconnects and missing usage.
+   Preserve the current image and unique temporal evidence. Never reuse an
+   unfinished response or mask a real transition to save work.
+4. **P1-A: verify each manipulation.** Position, confirm alignment, grasp,
+   observe the lift, transport, verify the destination, release and check
+   placement. Make these general feedback primitives, not puzzle-specific
+   scripts. A dropped item is a failure, not a successful handoff.
+5. **P1-B: evaluate parallel observation.** Only after P0, compare an
+   independently cancellable observer against Terra alone. The primary
+   must not wait for the observer. No second input authority. Require useful
+   evidence within budget, no lower success and faster correct completion.
+6. **P2: validate release readiness.** Run matched Arena trials, the full
+   15-task WAA suite and standalone desktop recordings, then verify real
+   microphone, local ASR, steering and interruption on macOS and Windows.
+   Follow the [native acceptance matrix](evaluation-and-benchmarks.md#41-four-gate-evaluation-matrix-g0g3).
+
+**Scope correction:** The earlier A1, A2 and E4 targets are historical
+diagnostics, superseded by the [general desktop gates](#general-desktop-optimization-goals).
+Arena is an external check, not a tuning set. Neither its score nor a new
+seed on an already studied task demonstrates transfer to a new application.
+
+**First checkpoint (2026-12-25):** P0-A and P0-B have working paths; P0-C
+has an initial history filter and reciprocal socket prewarm. The
+[eight fixed-input pairs](../research/miniskydive-realtime-comparison.md#first-implementation-and-fixed-input-checks)
+exercise those visual mechanisms without scoring task completion. Live
+acceptance was still open at this checkpoint.
+
+**After the [three-way retest](../research/miniskydive-realtime-comparison.md#three-way-p0-retest)
+and [gesture retest](../research/miniskydive-realtime-comparison.md#gesture-checkpoint-retest):**
+the one-replacement timeout and manipulation checks are implemented. In the
+[final comparison](../research/miniskydive-realtime-comparison.md#final-matched-text-comparison)
+the corrected build scored 10/40 on A1, passed 2/5 A2 tasks and sorted
+0/7 E4 items. Only three A1 picks were jointly correct. Keep visual control
+and delegation opt-in. This defined the next checks:
+
+1. **P0-A/B: retain a usable target through the action window.** For each
+   matched trajectory, distinguish a rejected anchor, first on-target move,
+   subsequent loss, observed readiness, first correct activation and final
+   result. In the three-way retest four late first moves hit the target but
+   none became correct answers. Do not convert a hit, a forecast or a past
+   position into input authority. Keep separate timing for replacement
+   expiry and a new decision after actual progress.
+2. **P1-A: verify progress, not just input delivery.** Keep the disjoint
+   stroke control alongside changed-path and interrupted-gesture cases.
+   Measure time to the second effective action and per-axis response during
+   transport. Compare the moving handle with the destination independently;
+   test a stalled axis, premature release, loss and reacquisition. Count only
+   the application's settled placement. Retest A2 and E4 after changes.
+3. **P0-C, then P1-B and P2:** compare calls, image parts and complete usage
+   per correct result before adding parallel inference. The nonblocking
+   observer and full native acceptance gates above remain outstanding.
+
+**After the [handoff comparison](../research/miniskydive-realtime-comparison.md#live-handoff-comparison)
+(2026-12-26):** fixed-position rechecks, tracking-loss recovery and
+per-axis drag warnings are implemented, not accepted for default use.
+Four late, revalidated clicks scored correct, but only two picks overlapped
+with `main`. Prioritize the following before expanding the experiment:
+
+1. **P0-A: isolate identity loss.** Of 11 uniquely matched first hits only
+   three remained on target at the last shuffle sample. Replay crossings,
+   occlusions and changed surroundings with independent identities. Count
+   wrong associations separately from abstentions and explicit reacquisition.
+   Preserve the fixed-endpoint and lost-target controls.
+2. **P0-B/C: reduce time spent chasing obsolete positions.** On A2, 35/50
+   candidate drag requests led to re-observation without a mouse-down.
+   In replay, 26 of those start patches changed within one second. Log
+   the actual rejection stage, not just the retry count. Compare decision age,
+   confirmed strokes, time to the next effective action and image cost on
+   moving and stationary surfaces. Do not relax preflight or replay input.
+   Check the regression on independent drawing and manipulation tasks.
+3. **P1-A: test approach before release.** No live E4 grasp reached the
+   transport stage. Measure relative motion of the handle and intended
+   target, confirm alignment before a bounded cue wait, then verify grasp,
+   lift and placement independently. Keep the conditional input fail-closed.
+   Apply the general desktop gates to P1-B and P2 as well.
 
 ---
 

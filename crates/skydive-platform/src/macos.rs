@@ -7,18 +7,19 @@
 use std::collections::HashSet;
 use std::ffi::{c_char, c_void};
 use std::ptr::null_mut;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use skydive_proto::{InteractiveNode, MouseButton};
 
 use crate::capture::CapturedRgbaFrame;
 use crate::coordinates::DisplayInfo;
+use crate::held_key::KeyLatch;
 use crate::macos_accessibility::MacOsAccessibilityProvider;
 use crate::macos_capture::{CGPoint, MacOsDesktopCapture, MacOsDisplayTopology};
 use crate::magic_tag::SyntheticEventTag;
 use crate::traits::{
-    AccessibilityProvider, AccessibilitySnapshot, DisplayTopologyProvider, InputInjector,
-    PlatformError, ScreenCaptureProvider,
+    AccessibilityProvider, AccessibilitySnapshot, DisplayTopologyProvider, DragPhase,
+    InputInjector, PlatformError, ScreenCaptureProvider,
 };
 
 type CGEventRef = *mut c_void;
@@ -41,6 +42,7 @@ const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
 const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
 const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
 const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+pub(crate) const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
 const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
 const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
 
@@ -59,6 +61,7 @@ const MAX_UNICODE_CHUNK: usize = 20;
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGEventSourceCreate(state_id: u32) -> CGEventSourceRef;
+    fn CGEventSourceKeyState(state_id: u32, virtual_key: u16) -> bool;
     fn CGEventCreateMouseEvent(
         source: CGEventSourceRef,
         mouse_type: u32,
@@ -347,17 +350,19 @@ pub fn chunk_utf16_for_cgevent(text: &str) -> Vec<Vec<u16>> {
     chunks
 }
 
-fn current_mouse_location() -> CGPoint {
+fn current_mouse_location() -> Result<CGPoint, PlatformError> {
     // SAFETY: `CGEventCreate(null)` returns a transient event holding the current cursor position.
     let ev = unsafe { CGEventCreate(null_mut()) };
     if ev.is_null() {
-        return CGPoint::default();
+        return Err(PlatformError::InputInjection(
+            "Could not read the cursor position".into(),
+        ));
     }
     // SAFETY: `ev` is non-null and released immediately after reading its location.
     unsafe {
         let p = CGEventGetLocation(ev);
         CFRelease(ev.cast_const());
-        p
+        Ok(p)
     }
 }
 
@@ -394,12 +399,42 @@ fn release_source(src: CGEventSourceRef) {
 #[derive(Debug, Clone)]
 pub struct MacOsInputInjector {
     tag: SyntheticEventTag,
+    drag_position: Arc<Mutex<Option<(f32, f32)>>>,
+    held_key: KeyLatch,
 }
 
 impl MacOsInputInjector {
     /// Creates a new macOS input injector carrying `tag` for `CGEventSourceUserData`.
-    pub const fn new(tag: SyntheticEventTag) -> Self {
-        Self { tag }
+    pub fn new(tag: SyntheticEventTag) -> Self {
+        Self {
+            tag,
+            drag_position: Arc::default(),
+            held_key: KeyLatch::default(),
+        }
+    }
+
+    fn post_left_mouse(&self, kind: u32, (x, y): (f32, f32)) -> Result<(), PlatformError> {
+        let src = create_event_source();
+        let pt = CGPoint {
+            x: f64::from(x),
+            y: f64::from(y),
+        };
+        // SAFETY: The event owns its source after creation. stamp_and_post releases the event.
+        let ev = unsafe { CGEventCreateMouseEvent(src, kind, pt, K_CG_MOUSE_BUTTON_LEFT) };
+        release_source(src);
+        stamp_and_post(ev, self.tag)
+    }
+
+    fn post_key(&self, vk: u16, down: bool, flags: u64) -> Result<(), PlatformError> {
+        let src = create_event_source();
+        // SAFETY: The event retains its source. stamp_and_post handles null and releases it.
+        let ev = unsafe { CGEventCreateKeyboardEvent(src, vk, down) };
+        release_source(src);
+        if !ev.is_null() {
+            // SAFETY: The event is valid and owned until it is posted.
+            unsafe { CGEventSetFlags(ev, flags) };
+        }
+        stamp_and_post(ev, self.tag)
     }
 }
 
@@ -408,18 +443,29 @@ impl InputInjector for MacOsInputInjector {
         self.tag
     }
 
+    #[allow(clippy::cast_possible_truncation)]
+    fn cursor_position(&self) -> Result<Option<(f32, f32)>, PlatformError> {
+        let cursor = current_mouse_location()?;
+        Ok(Some((cursor.x as f32, cursor.y as f32)))
+    }
+
     fn move_cursor(&self, x: f32, y: f32) -> Result<(), PlatformError> {
-        let src = create_event_source();
-        let pt = CGPoint {
-            x: f64::from(x),
-            y: f64::from(y),
+        self.post_left_mouse(K_CG_EVENT_MOUSE_MOVED, (x, y))
+    }
+
+    fn drag_event(&self, phase: DragPhase, at: (f32, f32)) -> Result<(), PlatformError> {
+        let mut held = self
+            .drag_position
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let kind = match phase {
+            DragPhase::Down => K_CG_EVENT_LEFT_MOUSE_DOWN,
+            DragPhase::Move => K_CG_EVENT_LEFT_MOUSE_DRAGGED,
+            DragPhase::Up => K_CG_EVENT_LEFT_MOUSE_UP,
         };
-        // SAFETY: `CGEventCreateMouseEvent` accepts null or valid `CGEventSourceRef`.
-        let ev = unsafe {
-            CGEventCreateMouseEvent(src, K_CG_EVENT_MOUSE_MOVED, pt, K_CG_MOUSE_BUTTON_LEFT)
-        };
-        release_source(src);
-        stamp_and_post(ev, self.tag)
+        self.post_left_mouse(kind, at)?;
+        *held = (phase != DragPhase::Up).then_some(at);
+        Ok(())
     }
 
     fn click(&self, button: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError> {
@@ -428,7 +474,7 @@ impl InputInjector for MacOsInputInjector {
                 x: f64::from(x),
                 y: f64::from(y),
             },
-            None => current_mouse_location(),
+            None => current_mouse_location()?,
         };
         let (down_type, up_type, cg_btn, clicks) = match button {
             MouseButton::Left => (
@@ -594,21 +640,26 @@ impl InputInjector for MacOsInputInjector {
         let vk = map_key_to_macos_vk(key).ok_or_else(|| {
             PlatformError::InputInjection(format!("unsupported macOS key `{key}`"))
         })?;
-        let src = create_event_source();
-        // SAFETY: Valid virtual keycode for `CGEventCreateKeyboardEvent`.
-        let down = unsafe { CGEventCreateKeyboardEvent(src, vk, true) };
-        let up = unsafe { CGEventCreateKeyboardEvent(src, vk, false) };
-        release_source(src);
-        if !down.is_null() {
-            // SAFETY: Clear stale modifier flags so e.g. Return never becomes Shift+Return.
-            unsafe { CGEventSetFlags(down, 0) };
+        self.post_key(vk, true, 0)?;
+        self.post_key(vk, false, 0)
+    }
+
+    fn hold_key(&self, key: &str) -> Result<(), PlatformError> {
+        if crate::input_guards::is_os_secure_input_enabled() {
+            return Err(PlatformError::InputInjection(
+                "blocked key hold while macOS Secure Input is active".into(),
+            ));
         }
-        if !up.is_null() {
-            // SAFETY: Same for key-up.
-            unsafe { CGEventSetFlags(up, 0) };
-        }
-        stamp_and_post(down, self.tag)?;
-        stamp_and_post(up, self.tag)
+        let vk = map_key_to_macos_vk(key).ok_or_else(|| {
+            PlatformError::InputInjection(format!("unsupported macOS key `{key}`"))
+        })?;
+        self.held_key.press(vk, || {
+            // SAFETY: Read-only query; never take ownership of a physical press.
+            if unsafe { CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID, vk) } {
+                return Err(PlatformError::InputInjection("key already down".into()));
+            }
+            self.post_key(vk, true, modifier_flag_for_key(key).unwrap_or(0))
+        })
     }
 
     fn hotkey(&self, keys: &[String]) -> Result<(), PlatformError> {
@@ -659,6 +710,19 @@ impl InputInjector for MacOsInputInjector {
     }
 
     fn release_all(&self) -> Result<(), PlatformError> {
+        let released = self.held_key.release(|vk| self.post_key(vk, false, 0))?;
+        let mut held = self
+            .drag_position
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(at) = *held {
+            self.post_left_mouse(K_CG_EVENT_LEFT_MOUSE_UP, at)?;
+            *held = None;
+        }
+        drop(held);
+        if released {
+            return Ok(());
+        }
         let src = create_event_source();
         // Release Shift (56), Control (59), Option (58), Command (55).
         for vk in [56u16, 59, 58, 55] {
@@ -882,7 +946,7 @@ pub struct MacOsPlatform {
 
 impl MacOsPlatform {
     /// Creates a new macOS platform handle carrying `tag` for `CGEventSourceUserData`.
-    pub const fn new(tag: SyntheticEventTag) -> Self {
+    pub fn new(tag: SyntheticEventTag) -> Self {
         Self {
             injector: MacOsInputInjector::new(tag),
             accessibility: MacOsAccessibilityProvider::new(),
@@ -906,8 +970,16 @@ impl InputInjector for MacOsPlatform {
         self.injector.move_cursor(x, y)
     }
 
+    fn cursor_position(&self) -> Result<Option<(f32, f32)>, PlatformError> {
+        self.injector.cursor_position()
+    }
+
     fn click(&self, button: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError> {
         self.injector.click(button, at)
+    }
+
+    fn drag_event(&self, phase: DragPhase, at: (f32, f32)) -> Result<(), PlatformError> {
+        self.injector.drag_event(phase, at)
     }
 
     fn scroll(&self, dy: i32, dx: i32) -> Result<(), PlatformError> {
@@ -920,6 +992,10 @@ impl InputInjector for MacOsPlatform {
 
     fn press_key(&self, key: &str) -> Result<(), PlatformError> {
         self.injector.press_key(key)
+    }
+
+    fn hold_key(&self, key: &str) -> Result<(), PlatformError> {
+        self.injector.hold_key(key)
     }
 
     fn hotkey(&self, keys: &[String]) -> Result<(), PlatformError> {

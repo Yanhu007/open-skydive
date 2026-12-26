@@ -67,6 +67,35 @@ mod tests {
         );
         assert_eq!(d2.outcome, SafetyOutcome::Blocked);
         assert_eq!(d2.rule_id, "deny.password_field");
+        let hold = CommandBody::Hold { target: "S".into() };
+        assert_eq!(
+            policy.evaluate(&hold, &pw_ctx).outcome,
+            SafetyOutcome::Blocked
+        );
+        let cleanup = policy.evaluate(&CommandBody::Release, &self_ctx);
+        assert_eq!(cleanup.outcome, SafetyOutcome::Allowed);
+        let gated = skydive_proto::parse_dsl_line("press Return when blue 10,10 50,50 300")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            policy.evaluate(&gated, &pw_ctx).outcome,
+            SafetyOutcome::Blocked
+        );
+        let focused = ActionContext {
+            focused_element: Some(sample_node("Send", "Button", false)),
+            ..ActionContext::default()
+        };
+        assert_eq!(
+            policy.evaluate(&gated, &focused).outcome,
+            SafetyOutcome::ConfirmRequired
+        );
+        let track = CommandBody::Track {
+            point: Point::new(320.0, 470.0),
+        };
+        assert_eq!(
+            policy.evaluate(&track, &self_ctx).outcome,
+            SafetyOutcome::Blocked
+        );
     }
 
     #[test]
@@ -94,6 +123,29 @@ mod tests {
             button: MouseButton::Left,
             point: Some(Point::new(820.0, 120.0)),
         };
+        let drag = CommandBody::Drag {
+            from: Point::new(820.0, 120.0),
+            to: Point::new(100.0, 100.0),
+        };
+        assert_eq!(
+            Tier1Policy::new().evaluate(&drag, &mail_ctx).outcome,
+            SafetyOutcome::ConfirmRequired
+        );
+        let focused_send = ActionContext {
+            focused_element: mail_ctx.target_element.clone(),
+            ..ActionContext::default()
+        };
+        assert_eq!(
+            Tier1Policy::new()
+                .evaluate(
+                    &CommandBody::Hold {
+                        target: "Return".into()
+                    },
+                    &focused_send
+                )
+                .outcome,
+            SafetyOutcome::ConfirmRequired
+        );
 
         let (d_send, chk_send) = engine.evaluate_and_register(&click_send, &mail_ctx);
         assert_eq!(d_send.outcome, SafetyOutcome::ConfirmRequired);

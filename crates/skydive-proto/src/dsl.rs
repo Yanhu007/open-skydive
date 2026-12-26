@@ -9,6 +9,152 @@ use crate::types::{InkTool, MouseButton, Point, Rect, is_valid_hex_color};
 
 /// Maximum permitted duration for a `sleep` command in milliseconds.
 pub const MAX_SLEEP_MS: u32 = 5_000;
+/// A cue-triggered hold includes its own release, within the normal hold watchdog.
+pub const MAX_CUE_HOLD_MS: u32 = 3_000;
+
+/// A chromatic cue in a small, normalized region of the current display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CueColor {
+    Red,
+    Yellow,
+    Green,
+    Cyan,
+    Blue,
+    Magenta,
+}
+
+impl CueColor {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Red => "red",
+            Self::Yellow => "yellow",
+            Self::Green => "green",
+            Self::Cyan => "cyan",
+            Self::Blue => "blue",
+            Self::Magenta => "magenta",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VisualCue {
+    pub color: CueColor,
+    pub region: Rect,
+    pub timeout_ms: u32,
+}
+
+impl VisualCue {
+    pub fn valid(self) -> bool {
+        let Rect { x1, y1, x2, y2 } = self.region;
+        (1..=MAX_SLEEP_MS).contains(&self.timeout_ms)
+            && x1 >= 0.0
+            && y1 >= 0.0
+            && x2 <= 1000.0
+            && y2 <= 1000.0
+            && (1.0..=200.0).contains(&(x2 - x1))
+            && (1.0..=200.0).contains(&(y2 - y1))
+    }
+}
+
+/// The input to verify on the next observation, not a claim of success.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VisualGesture {
+    #[default]
+    Idle,
+    Dragged,
+    Holding,
+    Positioned,
+    Activated,
+}
+
+/// Local batch state shared by the producer and executor, not a wire command.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VisualBatch {
+    pub gesture: VisualGesture,
+    pub last_drag: Option<(Point, Point)>,
+}
+
+impl VisualBatch {
+    pub fn needs_observation(&self, next: &CommandBody) -> bool {
+        use VisualGesture::{Dragged, Holding, Idle, Positioned};
+
+        match next {
+            CommandBody::Drag { from, to } if self.gesture == Dragged => {
+                // Disjoint bounds only qualify the second path for a local
+                // pixel check. Touching paths may depend on the first result.
+                let separated = |a: f32, b: f32, c: f32, d: f32| {
+                    a.max(b) + 8.0 < c.min(d) || c.max(d) + 8.0 < a.min(b)
+                };
+                !self.last_drag.is_some_and(|(a, b)| {
+                    separated(a.x, b.x, from.x, to.x) || separated(a.y, b.y, from.y, to.y)
+                })
+            }
+            CommandBody::Drag { .. } => !matches!(self.gesture, Idle | Holding),
+            CommandBody::Hold { .. } => !matches!(self.gesture, Idle | Dragged),
+            CommandBody::Press { .. }
+            | CommandBody::Hotkey { .. }
+            | CommandBody::Click { .. }
+            | CommandBody::ClickElement { .. } => {
+                matches!(self.gesture, Dragged | Holding | Positioned)
+            }
+            _ => false,
+        }
+    }
+
+    pub fn record(&mut self, command: &CommandBody) {
+        use VisualGesture::{Activated, Dragged, Holding, Idle, Positioned};
+
+        if command.mutates_desktop() && !matches!(command, CommandBody::Hold { .. }) {
+            self.last_drag = match command {
+                CommandBody::Drag { from, to } => Some((*from, *to)),
+                _ => None,
+            };
+        }
+        self.gesture = match (self.gesture, command) {
+            (Idle, CommandBody::Drag { .. }) => Dragged,
+            (Idle, CommandBody::Hold { .. }) => Holding,
+            (Holding, CommandBody::Release)
+            | (
+                _,
+                CommandBody::Drag { .. }
+                | CommandBody::Hold { .. }
+                | CommandBody::KeyOnCue {
+                    hold_ms: Some(_), ..
+                },
+            ) => Positioned,
+            (_, CommandBody::KeyOnCue { .. } | CommandBody::Press { .. }) => Activated,
+            _ => self.gesture,
+        };
+    }
+}
+
+impl CommandBody {
+    pub const fn requires_visual_control(&self) -> bool {
+        matches!(self, Self::Track { .. } | Self::KeyOnCue { .. })
+    }
+
+    /// Commands that need fresh desktop evidence, not just presentation feedback.
+    pub const fn mutates_desktop(&self) -> bool {
+        matches!(
+            self,
+            Self::Click { .. }
+                | Self::ClickElement { .. }
+                | Self::Drag { .. }
+                | Self::Scroll { .. }
+                | Self::Text { .. }
+                | Self::TextElement { .. }
+                | Self::FocusElement { .. }
+                | Self::Press { .. }
+                | Self::KeyOnCue { .. }
+                | Self::Hold { .. }
+                | Self::Hotkey { .. }
+                | Self::OpenApp { .. }
+                | Self::FocusApp { .. }
+                | Self::OpenUri { .. }
+        )
+    }
+}
 
 /// Structured AST for a single line-streamed DSL command.
 ///
@@ -21,6 +167,8 @@ pub enum CommandBody {
         /// Destination point.
         point: Point,
     },
+    /// Follow a visible patch with the pointer, without pressing a button.
+    Track { point: Point },
     /// Click at current or specified point.
     Click {
         /// Mouse button (or double-click).
@@ -71,14 +219,21 @@ pub enum CommandBody {
         /// Normalized key name.
         key: String,
     },
+    /// One tap or self-releasing hold contingent on a fresh visual transition.
+    KeyOnCue {
+        key: String,
+        cue: VisualCue,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hold_ms: Option<u32>,
+    },
     /// Keyboard shortcut chord (e.g. `cmd+k`, `ctrl+shift+p`).
     Hotkey {
         /// Ordered chord components.
         keys: Vec<String>,
     },
-    /// Hold a key or mouse button across subsequent commands.
+    /// Hold one keyboard key across subsequent commands in this batch.
     Hold {
-        /// Key or button identifier to hold.
+        /// Key identifier to hold.
         target: String,
     },
     /// Release all currently held keys and buttons.
@@ -233,13 +388,23 @@ pub fn parse_dsl_line(raw_line: &str) -> Result<Option<CommandBody>, DslParseErr
 
     let cmd = match verb_lower.as_str() {
         "move" => parse_move(rest)?,
+        "track" => {
+            let point = parse_point(rest)?;
+            if !(0.0..=1000.0).contains(&point.x) || !(0.0..=1000.0).contains(&point.y) {
+                return Err(DslParseError::InvalidArguments {
+                    command: "track",
+                    detail: "expected a normalized point".into(),
+                });
+            }
+            CommandBody::Track { point }
+        }
         "click" => parse_click(rest)?,
         "drag" => parse_drag(rest)?,
         "scroll" => parse_scroll(rest)?,
         "text" => parse_text(rest)?,
-        "press" => parse_press(rest)?,
+        "press" => parse_key("press", rest)?,
         "hotkey" => parse_hotkey(rest)?,
-        "hold" => parse_hold(rest)?,
+        "hold" => parse_key("hold", rest)?,
         "release" => parse_no_args("release", rest, CommandBody::Release)?,
         "sleep" => parse_sleep(rest)?,
         "open_app" => CommandBody::OpenApp {
@@ -286,6 +451,7 @@ pub fn parse_dsl_line(raw_line: &str) -> Result<Option<CommandBody>, DslParseErr
 pub fn format_dsl_line(cmd: &CommandBody) -> String {
     match cmd {
         CommandBody::Move { point } => format!("move {}", format_point(*point)),
+        CommandBody::Track { point } => format!("track {}", format_point(*point)),
         CommandBody::Click { button, point } => {
             let btn = format_button(*button);
             match point {
@@ -314,6 +480,18 @@ pub fn format_dsl_line(cmd: &CommandBody) -> String {
         } => format!("text #{element_id} {}", quote_json_string(content)),
         CommandBody::FocusElement { element_id } => format!("focus #{element_id}"),
         CommandBody::Press { key } => format!("press {key}"),
+        CommandBody::KeyOnCue { key, cue, hold_ms } => {
+            let r = cue.region;
+            let action =
+                hold_ms.map_or_else(|| format!("press {key}"), |ms| format!("hold {key} {ms}"));
+            format!(
+                "{action} when {} {} {} {}",
+                cue.color.name(),
+                format_point(Point::new(r.x1, r.y1)),
+                format_point(Point::new(r.x2, r.y2)),
+                cue.timeout_ms
+            )
+        }
         CommandBody::Hotkey { keys } => format!("hotkey {}", keys.join("+")),
         CommandBody::Hold { target } => format!("hold {target}"),
         CommandBody::Release => "release".to_owned(),
@@ -697,16 +875,58 @@ fn strip_angle_brackets(token: &str) -> &str {
         .unwrap_or(token)
 }
 
-fn parse_press(rest: &str) -> Result<CommandBody, DslParseError> {
+fn parse_key(command: &'static str, rest: &str) -> Result<CommandBody, DslParseError> {
     let tokens: Vec<&str> = rest.split_whitespace().collect();
-    if tokens.len() != 1 {
-        return Err(DslParseError::InvalidArguments {
-            command: "press",
-            detail: "expected a single key name".to_owned(),
+    if let [token] = tokens.as_slice() {
+        let key = strip_angle_brackets(token).to_owned();
+        return Ok(if command == "press" {
+            CommandBody::Press { key }
+        } else {
+            CommandBody::Hold { target: key }
         });
     }
-    Ok(CommandBody::Press {
-        key: strip_angle_brackets(tokens[0]).to_owned(),
+    let invalid = || DslParseError::InvalidArguments {
+        command,
+        detail: "expected a single key or a bounded visual key condition".into(),
+    };
+    let (key, hold_ms, condition) = match (command, tokens.as_slice()) {
+        ("press", [key, "when", tail @ ..]) => (key, None, tail),
+        ("hold", [key, duration, "when", tail @ ..]) => {
+            let ms = duration.parse::<u32>().map_err(|_| invalid())?;
+            if !(1..=MAX_CUE_HOLD_MS).contains(&ms) {
+                return Err(invalid());
+            }
+            (key, Some(ms), tail)
+        }
+        _ => return Err(invalid()),
+    };
+    let [color, start, end, ms] = condition else {
+        return Err(invalid());
+    };
+    let key = strip_angle_brackets(key);
+    let color = match *color {
+        "red" => CueColor::Red,
+        "yellow" => CueColor::Yellow,
+        "green" => CueColor::Green,
+        "cyan" => CueColor::Cyan,
+        "blue" => CueColor::Blue,
+        "magenta" => CueColor::Magenta,
+        _ => return Err(invalid()),
+    };
+    let a = parse_point(start)?;
+    let b = parse_point(end)?;
+    let cue = VisualCue {
+        color,
+        region: Rect::new(a.x, a.y, b.x, b.y),
+        timeout_ms: ms.parse().map_err(|_| invalid())?,
+    };
+    if key.is_empty() || key.contains('+') || !cue.valid() {
+        return Err(invalid());
+    }
+    Ok(CommandBody::KeyOnCue {
+        key: key.into(),
+        cue,
+        hold_ms,
     })
 }
 
@@ -732,19 +952,6 @@ fn parse_hotkey(rest: &str) -> Result<CommandBody, DslParseError> {
         });
     }
     Ok(CommandBody::Hotkey { keys })
-}
-
-fn parse_hold(rest: &str) -> Result<CommandBody, DslParseError> {
-    let tokens: Vec<&str> = rest.split_whitespace().collect();
-    if tokens.len() != 1 {
-        return Err(DslParseError::InvalidArguments {
-            command: "hold",
-            detail: "expected a key or button identifier".to_owned(),
-        });
-    }
-    Ok(CommandBody::Hold {
-        target: strip_angle_brackets(tokens[0]).to_owned(),
-    })
 }
 
 fn parse_sleep(rest: &str) -> Result<CommandBody, DslParseError> {
@@ -1094,6 +1301,29 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn visual_controls_round_trip_without_downgrading_an_invalid_condition_to_a_tap() {
+        for line in [
+            "track 420,510",
+            "press Space when green 460,410 540,490 1400",
+            "hold Right 450 when yellow 460,410 540,490 800",
+        ] {
+            let cmd = parse_dsl_line(line).unwrap().unwrap();
+            assert!(cmd.requires_visual_control());
+            assert_eq!(format_dsl_line(&cmd), line);
+        }
+        for line in [
+            "track 42,1001",
+            "press Space when green 100,100 900,900 50",
+            "press Space when red 100,100 130,130 5001",
+            "press Ctrl+S when blue 40,30 65,45 500",
+            "press Return when green 40,30 65,45",
+            "hold Alt 3001 when red 40,30 65,45 500",
+        ] {
+            assert!(parse_dsl_line(line).is_err(), "{line}");
+        }
+    }
 
     #[test]
     fn parses_all_pointer_keyboard_and_control_commands() {
