@@ -12,7 +12,13 @@ The [decision-age audit](#decision-age-audit) and
 [tracking handoff and position checks](#tracking-handoff-and-position-checks)
 inform the [visual reliability plan](../design/implementation-roadmap.md#visual-reliability-plan).
 
-**Latest [33-trial comparison](#live-handoff-comparison):** the candidate
+**[Desktop transfer check](#desktop-transfer-check):** a row reorder exposed
+wrong-object clicks in the opt-in tracker. The corrected build passed the
+fixed input checks. Two faster polling proposals increased request counts
+and were not retained. The [general desktop goals](../design/implementation-roadmap.md#general-desktop-optimization-goals)
+are not yet met.
+
+**Earlier [33-trial Arena comparison](#live-handoff-comparison):** the candidate
 answered 15/40 A1 rounds correctly versus 5/40 on `main`, but the two
 builds shared only two correct picks. A2 fell from 4/5 on the previous
 visual build to 1/5. No build sorted an E4 item. Do not enable the
@@ -1530,3 +1536,94 @@ replayed Rust measurements separately from the live outcomes.
 The full recording bundle also contains the synchronized replay and the
 frames for `python3 source/audit_cues.py arena-handoff` (Pillow and NumPy).
 Neither archive is a native desktop or microphone test.
+
+## Desktop transfer check
+
+**2026-12-26.** An A1 improvement is not a generalization result. Against
+the previous visual build the [last Arena cohort](#live-handoff-comparison)
+gained only one correct pick on the two new ladders (4/20 to 5/20). All
+four late tracked clicks were on L1 or L2, two on rounds the previous
+build also got right. A2 did not use tracking in any of the five candidate
+runs. Both versions agreed on all 88 initial drag checks in the same
+recorded frames, but six of 18 post-drag estimates differed. The lower
+pass rate is real in this cohort; the cause is not established. Do not
+tune on these tasks or count them as unseen applications.
+
+### Same control, different item
+
+An isolated list shows two items with identical details buttons. The goal
+selects one by its visible badge. After motion, a decision names the
+button at its new location. At 550 ms before the click, keep the display
+stable, change an unrelated indicator, remove the item or reorder the
+list. Run light and dark layouts, at 3.60 and 8.65 seconds from the **first
+tracking frame**. These are 16 fixed cases, not 16 independent applications.
+The click decision itself uses a later image. Compare actual injected
+events and subsequent inspection, not the scripted terminal message.
+
+| Observed behavior | Before `30f39ae` | Expiry-only ablation | `666bee4` | Retained `75ac978` |
+| --- | ---: | ---: | ---: | ---: |
+| Wrong row clicks before expiry | 2/2 | 2/2 | 0/2 | 0/2 |
+| Wrong row clicks after expiry | 2/2 | 0/2 | 0/2 | 0/2 |
+| Correct timely clicks, stable or unrelated change | 4/4 | 4/4 | 4/4 | 4/4 |
+| Pointer jumps to a stationary neighbor after removal before expiry | 2/2 | 2/2 | 2/2 | 0/2 |
+
+The old rule mistook a stationary patch for a stationary **item**. Checking
+the deadline alone missed both early substitutions. Checking the item's
+row or column fixed the clicks, but two observations of one stationary
+neighbor could still look like motion. Require a further step in a
+consistent direction. The final direct executor and actor/Guardian runs
+agreed on the same decision and action images: four valid clicks and
+twelve inspections, not sixteen completed tasks. A separate lab case
+verified one subsequent explicit click on the correct item after refresh.
+The guard uses local visual evidence, not semantic identifiers. Ambiguous
+layouts can require another observation. No change enables visual control
+by default.
+
+### Timing proposals rejected on cost
+
+We froze an offline renderer, input oracle, pixel policy and counterbalanced
+order before running. The policy saw the current rendered frame and waited,
+clicked or finished. It used a 20 ms delay and a 25 ms response tail, not
+a provider. The task clock started at text submission. Count a completion
+only if the right inputs arrived once and the rendered result was confirmed.
+Image counts are parts in constructed requests, not billed usage.
+
+- **All confirmations:** polling sooner after a first quiet sample reduced
+  some waits but increased requests from 300 to 312 and image parts from
+  540 to 552 over the same 96 inputs per arm. Delayed-result P95 rose from
+  463.933 to 530.109 ms. Reject this change.
+- **Passive waits only:** on the original 96 inputs the repeat used 300
+  requests. On another layout with an intermediate loading state, requests
+  rose from 404 to 408 and images from 716 to 720 over 120 inputs per arm.
+  All four additional calls were on the loading scenario. Reject this
+  change too. The first vertical run used a cached build of the broad
+  proposal in the reference slot. We excluded the entire run, identified
+  the binary by a clean build and repeated all 360 trials in order with
+  independently built references. No data from the invalid run is pooled.
+
+### Retained build versus main
+
+The final regression repeated the same vertical schedule on `main`
+(`ac1ae71`), the first guard (`666bee4`) and
+[`75ac978`](https://github.com/Yanhu007/open-skydive/tree/75ac97847e11bcf2050a4174226cab3815c0fa20).
+Both guard builds opted into visual control. All 120 trials per arm passed,
+24 per family with two target positions and six timing settings. No
+tracking instruction was needed in the timing set: differences from
+`main` measure **the whole branch**, not the effect of the identity fix.
+These are regressions on synthetic displays, not independent release data.
+
+| Family | First correct P50, ms (main / retained) | Completion P50, ms | First correct P95, ms | Completion P95, ms | Requests | Images |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Already ready | 67 / 70 | 246 / 237 | 78 / 73 | 257 / 243 | 48 / 48 | 72 / 72 |
+| Wait for readiness | 518 / 309 | 697 / 477 | 522 / 406 | 700 / 576 | 72 / 72 | 120 / 120 |
+| Intermediate loading state | 517 / 445 | 694 / 606 | 529 / 567 | 707 / 736 | 72 / 92 | 120 / 164 |
+| Delayed result | 67 / 69 | 694 / 404 | 73 / 75 | 703 / 568 | 64 / 64 | 104 / 112 |
+| Two dependent actions | 520 / 311 | 1,770 / 969 | 526 / 403 | 1,780 / 1,395 | 128 / 128 | 232 / 248 |
+
+The aggregate medians fell 41.4% and 25.1%, but first-action P95 rose
+6.9%. Requests rose 5.2% (384 to 404) and images 10.5% (648 to 716).
+The intermediate state alone accounts for all 20 extra calls. **Do not
+promote this as a general speedup.** Next, separate productive UI changes
+from intermediate updates on fresh application families. Preserve evidence
+for verification and do not relax target checks. Native WAA, standalone
+desktop, microphone, ASR and dual-platform acceptance remain open.

@@ -178,6 +178,13 @@ for a correctness defect does not need to claim a speedup.
    input authority. Measure voice interruption and correction with real
    local ASR; do not treat a faster observer token as an executed action.
 
+**First decision:** [keep the identity guard, reject both polling changes](../research/miniskydive-realtime-comparison.md#desktop-transfer-check).
+Intermediate loading states still caused 20 extra requests across 24
+offline tasks compared with `main`. Next, distinguish useful changes
+from transitional updates on independent workloads, with immediate
+readiness and delayed results as controls. Do not optimize the fixture's
+timing constants. Generalization and native release evidence remain open.
+
 ### Visual reliability plan
 
 This continues the [realtime control plan](#realtime-control-plan); it does
