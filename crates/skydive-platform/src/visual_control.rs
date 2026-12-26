@@ -433,12 +433,13 @@ impl TargetTrack {
     }
 
     fn confirm_departure(&mut self, at: u64, dx: i64, dy: i64) -> bool {
-        // A single displacement from rest can be an occluder. Require a
-        // second distinct frame with a consistent direction before following.
+        // Both offsets start at the last confirmed position. Compare the
+        // successive steps: seeing a stationary lookalike twice is not motion.
         let tentative = self.tentative.replace((at, dx, dy));
         tentative.is_some_and(|(before, ax, ay)| {
-            let dot = ax * dx + ay * dy;
-            at > before && dot > 0 && (ax * dy - ay * dx).abs() * 2 <= dot
+            let (bx, by) = (dx - ax, dy - ay);
+            let dot = ax * bx + ay * by;
+            at > before && dot > 0 && (ax * by - ay * bx).abs() * 2 <= dot
         })
     }
 
@@ -1163,6 +1164,25 @@ mod tests {
         assert!(target.measured.velocity.x > 1000.0);
         assert!(target.advance(&scene(550, &[])).is_err());
         assert_eq!(target.measured.capture_ntp_ms, 500);
+    }
+
+    #[test]
+    fn a_stationary_neighbor_cannot_inherit_a_removed_track() {
+        let mut track = TargetTrack::new(
+            &scene(100, &[(80, 48), (80, 80)]),
+            Point::new(500.0, 500.0),
+            1,
+        )
+        .unwrap();
+        for at in [150, 200, 250, 300] {
+            assert!(!track.sample(&scene(at, &[(80, 48), (80, 80)])).unwrap());
+        }
+        let last = track.measured;
+        for at in [350, 400, 450] {
+            assert!(!track.sample(&scene(at, &[(80, 80)])).unwrap());
+        }
+        assert!(track.sample(&scene(500, &[(80, 80)])).is_err());
+        assert_eq!(track.measured, last);
     }
 
     #[test]

@@ -64,8 +64,9 @@ off; steering does not opt a running goal in. Use updated peers at both ends.
 
 `track` uses the decision timestamp, display and generation. No pointer moves
 are replayed from old frames. `sleep` and `inspect` can retain a live track.
-After at least 200 ms at rest, a large displacement needs a second matching
-direction. A brief occlusion can suppress updates for up to 150 ms; a gap
+After at least 200 ms at rest, a large displacement needs a second step
+in a consistent direction. Two samples of the same displaced position are
+not two steps. A brief occlusion can suppress updates for up to 150 ms; a gap
 between measurements longer than 250 ms ends the track. Movement beyond eight
 normalized units since the decision, uncertainty or a lost target invalidates
 a dependent activation. An implicit cursor click is not permitted on a live
