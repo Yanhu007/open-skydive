@@ -72,6 +72,10 @@ Once Milestone 1 (`skydive-proto` + workspace scaffold) lands, four major tracks
                                         +-----------------------------+
 ```
 
+The optional [button sequence](protocol-and-host-integration.md#explicit-button-sequences)
+also uses `skydive-guardian` from `skydive-platform` for a local check of
+the actual accessibility target. The normal actor check still applies.
+
 ---
 
 ## 3. Phased Delivery Plan
@@ -194,14 +198,19 @@ failed first pass and work per success. In the [frozen decision study](../resear
 the apparent gain from more context did not transfer to the two document
 interfaces. Do not change the prompt, wait budget or image policy.
 
-**Next: distinguish a retry from an intentional second activation.**
-Compare the requested count, actions dispatched, actions actually applied
-and application outcomes. Use no feedback, unrelated activity, delayed or
-withdrawn results, two distinct adjacent controls and an explicit repeat
-with a pause. A wider inhibition radius cannot identify intent. Require
-zero accidental repeats, no loss of legitimate repeats, and successful
-recovery on independent layouts before testing a policy on native devices.
-Generalization and native release evidence remain open.
+**Explicit repeats:** The [browser controls](../research/miniskydive-realtime-comparison.md#explicit-repeats-versus-retries)
+distinguished a retry from an intentional second activation when the host
+supplied the ordered targets. Keep this a separate Rust entry point. Do
+not infer permission from a natural-language keyword, a screenshot or a
+model response. The live single-click image regression prevents promotion.
+
+**Next: check observation cost and transfer.** Hold target, gesture and
+post-click pixels fixed. Compare useful inspections with redundant crops
+on completed, ambiguous and still-pending work. Preserve timely user
+takeover and correct recovery. Recheck the final window guard with a live
+model and native AX/UIA before expanding the API, including same-name
+controls and window replacement. Keep the existing focus retest and
+dual-platform release gates open.
 
 ### Visual reliability plan
 

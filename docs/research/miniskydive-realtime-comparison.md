@@ -2102,3 +2102,117 @@ Local evidence identifiers (SHA-256 prefixes): frozen schedule
 `609370a58321`, live decision ledger `de7576b39e57`. The material includes
 synthetic screens, command categories and usage, not credentials or user
 desktop content. The diagnostic is not a held-out release evaluation.
+
+### Explicit repeats versus retries
+
+**2026-12-27. Keep this capability opt-in.** A wider click exclusion radius
+cannot express the difference between "once" and "twice, with a pause".
+The [local Rust entry point](../design/protocol-and-host-integration.md#explicit-button-sequences)
+lets a trusted caller supply the app, the first button and, optionally, a
+second button and minimum gap. It does not infer intent from the wording of
+an arbitrary goal. The planner still proposes every click. Only a successful
+dispatch consumes a step, and a new observation cannot restore a spent one.
+This is a correctness experiment, **not a general desktop speedup**.
+
+#### Matched browser controls
+
+The [previous 16 input probes](#repeated-activation-is-a-separate-risk)
+reproduced exactly at `19118ab`: 8/16 matched the requested count.
+The sequence path matched 16/16. Those probes intentionally ended without
+claiming task success. For the next test, freeze three new first-party
+Chrome layouts, the model scripts and order. Use the same text instruction
+and initial pixels in each pair. Only the experimental executor receives
+the structured limit. Alternate which build runs first. Separate counts
+for commands reaching the executor, clicks sent via CDP and button events
+accepted by the application. No native applications received input.
+
+The table uses the **final** `a27a745` replay versus `19118ab`. The
+scripted planner did not read the guard state. A successful operation
+required `Completed`, exactly the requested DOM event sequence, at least
+60 ms between clicks, no wrong-target attempts and no other input.
+
+| Required outcome | Ordinary | Explicit sequence |
+| --- | ---: | ---: |
+| One click despite a second proposal | 6/16 | 16/16 |
+| Two intentional clicks on the same button | 10/16 | 16/16 |
+| Adjacent buttons, including reversed proposals | 0/4 | 4/4 |
+| Correct order on wide buttons after wrong proposals | 0/2 | 2/2 |
+| No third click after a requested pair | 2/2 | 2/2 |
+| Recover after movement, replacement or disablement | 0/6 | 6/6 |
+| **Completed operations** | **18/46** | **46/46** |
+
+The first 32 pairs crossed two layouts, center versus shifted coordinates,
+and no feedback, unrelated activity, a 160 ms delayed status or a status
+that disappeared. With one click requested, the ordinary path delivered
+26 clicks instead of 16. With two requested, it delivered 26 instead of
+32. Both counts became exact. On the third layout, distinct button centers
+were less than eight normalized units apart. The sequence used accessibility
+identity, not distance. In both replacement trials the accessible name
+changed under **byte-identical pixels**. The guard withheld the wrong
+action and a later explicit decision succeeded after restoration.
+
+Keep six negative controls separate: two premature terminals failed, two
+simulated takeovers paused and two steering/stop cases paused, with no
+second click in any of them. The ordinary path incorrectly completed both
+premature terminals. One steering case returned failure instead of pause;
+the affected layout varied between runs. This does not measure hardware
+input latency.
+
+Across the 46 completion pairs each actor sent 106 click commands and
+made 204 scripted requests. Ordinary execution injected 84 clicks but
+the pages accepted only 82: two attempted disabled buttons. The sequence
+injected 76 and the pages accepted all 76. Image parts rose from 286 to
+290; accessibility inspections rose from 738 to 838, and capture reads
+fell from 716 to 686. These are measured counts, not a claim that extra
+checks are free. `compare-desktop` returned `INCONCLUSIVE` on the scripted
+completion cohorts. Do not count stops as successful completions.
+
+#### Live decisions and follow-up
+
+The six live pairs used the **earlier** `0f13053` implementation and
+`19118ab`, a prewarmed `gpt-6.1-terra` client per task, standard policy,
+isolated browser controls and an independent visible application counter.
+There were no native clicks or microphone inputs. The two layouts ran in
+separate windows. An initial credential-store wait ended before capture
+or inference. After interruption the first three recorded pairs were
+retained, including failures. Only the three unstarted pairs ran later.
+
+| Window | Ordinary | Explicit sequence | Actor attempts, before / after | Image parts, before / after | Diagnostic verdict |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Session markers | 1/3 | 3/3 | 5 / 8 | 10 / 18 | `INCONCLUSIVE` |
+| Reading queue | 2/3 | 3/3 | 13 / 8 | 26 / 18 | `FAIL` on work |
+
+In each window, both paths succeeded on one click. The two requested
+repeats produced one application event each on the ordinary path and
+two each with the explicit sequence. A two-button baseline failed before
+its first model call; its cause was not captured. Do not attribute that
+loss to the click check. One reading-queue baseline recorded an eighth
+actor attempt rejected locally by the seven-call limit. Usage was available
+on only 7 of 18 baseline attempts, versus 16 of 16 on the experimental path.
+Actor attempts and image counts are not invoices.
+
+On the three jointly correct inputs, executor duration went from 3,110
+to 3,917 ms and 3,378 to 3,557 ms for single clicks, and from 7,110 to
+5,084 ms for the ordered reading-queue pair. These clocks exclude startup
+and authentication. The external click log starts earlier, so it cannot
+supply the matching first-action clock. The reading-queue single-click
+trial used four image parts instead of three: the candidate model also
+asked for inspection. That is a measured work veto, not proof that the
+guard caused the model to inspect. There are too few pairs for a latency
+claim and no independent `main` or native release comparison.
+
+**Post-run correction.** A separate regression switched the foreground
+app after the last click. `0f13053` accepted `done` on that unrelated
+screen. `a27a745` binds captures and inspections through completion to
+the original app, window bounds and display generation, using the same
+snapshot for masking. A same-app window move also fails closed. Recheck
+decision age at dispatch, and do not retry an uncertain injector error.
+The scripted controls were rerun after this correction, **not** the live
+model pairs. App names, bounds and bounded accessibility snapshots cannot
+identify indistinguishable windows or recycled rows. Free-form goals and
+production defaults are unchanged.
+
+Local SHA-256 prefixes: initial scripted schedule `10c868e8265f`, final
+scripted schedule `93f6d8546aa6`, final ledger `e44cd2037617`, live
+schedule `24342092ac5a`, live ledgers `95a048030b51` and `e1fadef06403`.
+Only the candidate binary changed between scripted schedules.

@@ -255,6 +255,11 @@ In a [240-request controlled comparison](./docs/research/miniskydive-realtime-co
 the benefit of extra evidence did not transfer to the document interfaces.
 The default image and prompt policies are unchanged.
 
+Rust hosts can opt into [one or two named button clicks](./docs/design/protocol-and-host-integration.md#explicit-button-sequences)
+when the user explicitly supplies the targets and order. The [browser comparison](./docs/research/miniskydive-realtime-comparison.md#explicit-repeats-versus-retries)
+found better count accuracy, not a general speedup. Free-form tasks do not
+enable repeats automatically.
+
 | Benchmark Suite | Scope | Verified Baseline (`gpt-6.1-terra`) |
 | --- | --- | --- |
 | **System Acceptance (`skydive-lab`)** | 6 deterministic OS benchmarks (Windows 11 & macOS `arm64`) | **6 / 6 PASS** on both OSes (Multi-DPI `64/64`, Self-occlusion `0 px`, Yield `< 0.01 ms`) |
