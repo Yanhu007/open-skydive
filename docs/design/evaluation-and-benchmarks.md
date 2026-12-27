@@ -452,6 +452,50 @@ See [the recorded replay](../research/miniskydive-realtime-comparison.md#matched
 and [live text trials on the original Skydive-Arena](../research/miniskydive-realtime-comparison.md#text-instruction-trials-on-skydive-arena).
 These fixtures do not replace real-device video, trace and behavior checks.
 
+### First input request timing
+
+In a live `bench-realtime` report, `samples[].action_source` describes
+the request that produced the first correct mutation. `transport` is
+`new_ws`, `reused_ws` or `http_sse`, not the trial's nominal cold/warm
+label. `attempts` includes connection retries and fallback within this
+one call. It is not an extra model-request count. `from_tail` means the
+command needed the final DSL flush rather than a newline.
+
+When present, the following `clocks_us` durations partition
+`action_request_to_ready` on a single monotonic clock. Choose exactly
+one send row according to transport. Compute totals per sample **before**
+taking percentiles. Do not add these values to the existing user clocks.
+
+| Field | Interval |
+| --- | --- |
+| `action_prepare` | Recorded decision to first attempt, including payload preparation and the initial WS pool check |
+| `action_prior_attempts` | First attempt to start of the serving attempt; zero if there was no transport retry |
+| `action_auth` | Serving attempt to credential acquisition |
+| `action_transport_setup` | Credential acquisition to send, including WS lock / connection or HTTP request construction |
+| `action_ws_write` | WS send to completed local write |
+| `action_http_to_headers` | HTTP send to response headers, **including** network and upstream wait |
+| `action_response_wait` | End of the send row to first WS text message or nonempty SSE body chunk |
+| `action_response_to_text` | That first response to first nonempty output text delta |
+| `action_text_to_input_delta` | First text to the delta supplying the mutation, including preceding output |
+| `action_tail_wait` | Last text to tail flush, or zero for a newline-delimited command |
+| `action_parse` | Final chunk or tail parse through recognition of a complete mutation |
+| `action_actor_queue` | Parsed mutation to the session actor reading it |
+| `action_actor_checks` | Actor receipt through dispatch policy and Guardian approval |
+| `action_delivery` | Approval through command construction, local transport and executor receipt |
+
+Only the first parsed mutation of an attempt is instrumented. An earlier
+wait or malformed line is not the action. Match the active decision,
+capture and batch before using the result. A cancelled stream may lack
+completion telemetry. A withheld first proposal cannot supply timings
+for a later input. Omit the breakdown for missing or inconsistent matches,
+unsuccessful tasks, stops, scripted policies and zero-model routes. A
+missing measurement is not zero.
+
+These local boundaries do not reveal network RTT, server queue time or
+provider compute separately. Compare send to first text across transports,
+not `action_response_wait` alone. Report the actual transport mix, prior
+attempts and cache coverage. See the [frozen-request and loopback controls](../research/miniskydive-realtime-comparison.md#first-input-request-timing).
+
 ### Repeated activation controls
 
 Use `cargo test -p skydive-lab --lib -- button_sequence unconfirmed_click`

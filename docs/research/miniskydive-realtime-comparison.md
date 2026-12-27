@@ -12,6 +12,12 @@ The [decision-age audit](#decision-age-audit) and
 [tracking handoff and position checks](#tracking-handoff-and-position-checks)
 inform the [visual reliability plan](../design/implementation-roadmap.md#visual-reliability-plan).
 
+**[First input request timing](#first-input-request-timing):** on eleven
+common live successes, 87.7% of request-to-ready time elapsed after the
+WS write and before the first text. Switching transports was not a
+repeatable win. One task finished on evidence that still showed work in
+progress. The live first-pass gate failed.
+
 **[Recovery and late completion](#recovery-and-late-completion):**
 both builds completed 11/12 live tasks, but not the same eleven. The
 comparison failed first pass and work per success. A subsequent scripted
@@ -2555,3 +2561,163 @@ corrected fixture `44f8c170b4f1` / `c7288f39b233`, AppKit `39858987905e` /
 `d7fa75cbe0c1`, live `4bae1dee517a` / `594eac316a9c` + `3592cea6df8e`,
 expiry `6992893c742f` / `c4732274714c`, separate repeat `9f24ff775372`.
 See the [next comparison](../design/implementation-roadmap.md#general-desktop-optimization-goals).
+
+### First input request timing
+
+**2026-12-27. Keep WebSocket as the default. Do not claim a general speedup.**
+The previous study measured 91% of aggregate first-action time inside
+one interval. The [new probe](https://github.com/Yanhu007/open-skydive/tree/65d1b8cd54dea1d07def297d4b3325c92bcf1e2b)
+splits that interval on the request whose command actually reached the
+fixture. It does not equate the first line, a hover or the end of the
+response with the first correct action. It changes neither prompts nor
+input authority. The [SSE fix](https://github.com/Yanhu007/open-skydive/tree/e729925c91946e682a318b2d6d2ba40fd64a87b8)
+followed the live task comparison and was measured separately.
+
+#### Live task comparison
+
+Freeze three new first-party Chrome layouts: a portrait field log, a
+dark pattern editor and a wide inventory panel downscaled for the model.
+Each has a single click, a single click with feedback delayed by 1,050 ms,
+an ordered pair and an intentional repeat. Rotate all six orders twice
+across the [parent of the expiry change](https://github.com/Yanhu007/open-skydive/tree/b037660bc56ccaae571b6839996d0f20b53d41c8),
+the instrumented candidate and another run of the parent binary. Each
+task starts a new prewarmed Terra client. Hold the standard policy,
+60 ms minimum gap and first request fixed within each group. Require the
+right application events and visible count on the full WebP **used to
+decide** `done`. Match decoded pixels to independent renders of ready,
+processing and both count states, not the page state at audit time.
+
+| Live arm | Verified | Requests / images | Usage reports | First correct P50 / P95, ms | Verified return P50 / P95, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Parent | 12/12 | 33 / 63 | 33/33 | 1,766 / 2,257 | 5,233 / 5,771 |
+| Candidate | 11/12 | 32 / 62 | 30/32 | 1,644 / 1,763 | 5,368 / 7,974 |
+| Repeat parent | 12/12 | 33 / 63 | 31/33 | 1,699 / 1,786 | 5,640 / 7,980 |
+
+All 54 requested clicks reached the right controls in order. On the
+delayed inventory task the candidate issued `inspect` with the click
+and finished on a screen still showing `Processing...`. Both parent
+runs saw the same processing image, waited, then saw `Applied: 1`.
+The candidate's later local capture also showed the result, but that
+image could not have informed its decision. This was **not** an expired
+frame. Neither an extra inspection nor the timing probe has been shown
+to cause the failure. Do not special-case the text or layout.
+
+`compare-desktop`: **`FAIL` on first pass**. All other gates were
+`INCONCLUSIVE`. Count all starts: pooled requests per success were
+2.75 / 2.91 / 2.75 and images 5.25 / 5.64 / 5.25. The lost cohort has
+no candidate success denominator. The table times only the eleven common
+successes from executor start through the first callback and final return,
+excluding authentication setup and prewarming. P95 here is the maximum.
+The candidate reached the first callback sooner than the parent in nine
+of eleven pairs but verified sooner in only four.
+
+#### What the 91% contained
+
+This is a **new** sample, not a reconstruction of the preceding ten
+trials. Request to ready accounted for 15.337 of 17.923 aggregate seconds
+to first correct input (85.6%). All eleven matched first inputs used a
+pooled WS connection, one transport attempt and a newline. The
+[monotonic boundaries](../design/evaluation-and-benchmarks.md#first-input-request-timing)
+sum exactly per sample. Percentiles below are taken after grouping each
+sample's intervals.
+
+| Candidate request to ready | P50, ms | P95, ms | Share of aggregate interval |
+| --- | ---: | ---: | ---: |
+| Preparation, auth, transport setup and WS write | 0.727 | 0.828 | 0.05% |
+| Write complete to first WS text message | 802.623 | 1,140.703 | 59.56% |
+| First message to first nonempty output delta | 412.037 | 529.072 | 28.15% |
+| First delta to delta completing the mutation | 138.925 | 242.651 | 12.22% |
+| Waiting to flush an unterminated line | 0 | 0 | 0% |
+| Final parse, actor queue, policy and delivery | 0.212 | 0.611 | 0.02% |
+| **Request to ready** | **1,418.511** | **1,539.157** | **100%** |
+
+The two intervals before output text together accounted for **87.7% of
+request-to-ready** and **75.1% of time to first correct input**. They
+include network, gateway, provider and local receive work. A client
+timestamp cannot tell how much was model compute. Removing Guardian or
+shortening pointer preflight would not address this wait.
+
+#### Same inputs over two transports
+
+Reconstruct the twelve first requests from their original WebPs and
+instructions. Verify the exact JSON digest **before** transport framing.
+Rotate WS, HTTP SSE and an independent repeat WS pool, keeping each client
+alive across tasks. Count three additional priming calls separately.
+Score exactly one left-click proposal on the requested first button,
+without another mutation, parse error or terminal. **Execute nothing.**
+These are proposals, not task successes or executor clocks.
+
+| Transport, twelve fixed requests each | Correct proposals | First text P50 / P95, ms | Parsed mutation P50 / P95, ms | Tail flushes |
+| --- | ---: | ---: | ---: | ---: |
+| WS | 12/12 | 868 / 1,441 | 967 / 1,566 | 2 |
+| HTTP SSE | 12/12 | 946 / 1,160 | 1,018 / 1,256 | 2 |
+| Repeat WS | 12/12 | 961 / 1,708 | 1,080 / 1,745 | 1 |
+
+All 39 calls reported usage. The twelve scored requests per arm used
+16,206 input tokens, 16,170 cached. HTTP beat the first WS pool to a
+parsed mutation on 4/12 inputs and the other on 6/12. The paired median
+HTTP difference changed sign (+76.5 ms versus -77.7 ms). An HTTP response
+header already includes some upstream waiting: comparing just the time
+from headers to body with the time from WS write to first message would
+be misleading. These highly cached one-step results do not justify a
+transport switch or a billing claim.
+
+#### A reproducible SSE wait
+
+The fallback previously kept reading until HTTP EOF after
+`response.completed`. A final DSL line without a newline could wait
+for a trailer or consume text beyond the completed response. A loopback
+regression kept the body open and sent extra text after completion. It
+timed out before the fix. Now the client flushes only the original line
+and retains the terminal usage. No partial delta triggers early execution.
+
+Drive the actual client, actor and executor against a loopback pixel
+policy using the 30 readiness inputs. Split the command into two deltas
+18 ms apart; emit completion 38 ms after the last delta. In the held
+case delay the trailing SSE sentinel another 180 ms. Reverse the order
+of the four conditions on the second build. No real provider is involved.
+
+| Request to ready, P50 / P95 in ms | Before | After |
+| --- | ---: | ---: |
+| WS, newline | 85.2 / 86.9 | 84.6 / 86.2 |
+| WS, tail | 125.6 / 127.0 | 124.4 / 125.5 |
+| HTTP SSE, tail | 126.6 / 128.1 | 124.7 / 126.1 |
+| HTTP SSE, tail and held trailer | 308.6 / 311.2 | 125.0 / 126.5 |
+
+All 240 attempts passed, with 100 requests and 146 image parts per
+30-input condition. All 30 held cases improved. Median paired tail wait
+fell by 182.5 ms; the ordinary SSE control changed by only 0.5 ms. The
+held condition's first-correct P50 moved from 654.5 to 460.2 ms and
+verified return from 845.3 to 636.1 ms. This removes an artificial,
+reproducible stall. It cannot explain the live WS results. All four
+automatic verdicts were `INCONCLUSIVE`.
+
+#### Guard and generalization controls
+
+Run the same three layouts with a scripted planner. The
+[pinned main](https://github.com/Yanhu007/open-skydive/tree/4159b98ca512a7c20124530ee3d4456c18f56158)
+has no explicit sequence API, so compare **ordinary** requests separately.
+The instructions and initial images match; the builds' system prompts
+differ. Main completed 12/12 (45 requests / 78 images). Both the
+[previous PR head](https://github.com/Yanhu007/open-skydive/tree/652e12fe75dcd58aa0df7921f5fee98ecf95cbfd)
+and the probe completed 9/12 (45 / 66). All three intentional repeats
+lost their second click to the unconfirmed-activation guard. The script
+then said `done` with only one callback. **First pass failed against
+main**; fewer images do not compensate. This predates the probe. Do not
+turn an arbitrary text instruction into authority to repeat.
+
+With the explicit request, the expiry parent completed 12/15 (51 / 75).
+The previous head and probe both completed 15/15 (54 / 81): one extra
+decision per deliberately expired result, no extra input. Each arm also
+passed six separate steering/stop and simulated takeover checks (9 / 12).
+The ordinary and explicit probe comparisons against the previous head
+were `INCONCLUSIVE`, as was the explicit comparison against the parent.
+The usual 30 readiness and 36 standard offline replays also matched the
+previous head on every outcome, request count and image count. None of
+these controls replaces native acceptance.
+
+Local SHA-256 prefixes, schedule / first ledger: ordinary `3d36c3551491`
+/ `c6f82b7609c8`, explicit `6b412b71fed1` / `235a13ed8d87`, live
+`5996dc426477` / `a79273de0bfd`, frozen transport `a642c4cbd0b3` /
+`b679a7026ad2`. Loopback plans before / after: `a6a1fa3e0c5a` /
+`249f0598edee`. See the [next comparisons](../design/implementation-roadmap.md#general-desktop-optimization-goals).

@@ -4,6 +4,12 @@
 **Endpoints:** `wss://api.githubcopilot.com/responses` (`ws:/responses`, default) with automatic fallback to `POST https://api.githubcopilot.com/responses` (warm HTTP/2 streaming SSE)  
 **Test Payload:** Real desktop screenshot (`1280x720` WebP, 22,248 bytes) + `open-skydive` system prompt + single-line DSL task (`Open Calculator and compute 15 * 24.`).
 
+**Follow-up, 2026-12-27:** the [first-input study](miniskydive-realtime-comparison.md#first-input-request-timing)
+separates first response, first text, complete mutation and executor
+receipt. It compares matched Terra requests, not the historical model
+ranking below. The default remains WS. The SSE client no longer waits for
+HTTP EOF after an explicit `response.completed`.
+
 ---
 
 ## 1. Model TTFT & DSL Compliance Benchmark

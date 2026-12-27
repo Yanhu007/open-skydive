@@ -210,6 +210,12 @@ and the [targeted A1 and E4 retest](./docs/research/miniskydive-realtime-compari
 model waits after motion or an idle wait. It is off by default and independent
 of the adaptive reasoning policy.
 
+Live `bench-realtime` samples can [break down the request that produced the first correct input](./docs/design/evaluation-and-benchmarks.md#first-input-request-timing).
+In the [transport study](./docs/research/miniskydive-realtime-comparison.md#first-input-request-timing),
+most of that interval elapsed before the first text delta. Switching from
+WebSocket to HTTP did not consistently help. SSE now finishes at the explicit
+completion event rather than waiting for the HTTP body to close.
+
 `SKYDIVE_VISUAL_CONTROL=1` on the client opts eligible Act goals into
 [pointer tracking and visually timed keys](./docs/design/protocol-and-host-integration.md#visual-controls).
 It uses a denser local sampling window while waiting for a model decision.

@@ -214,15 +214,25 @@ An expired final decision can request a new observation once, not a replay
 of the inputs. Verify foreground hits, cancellation, focus and restoration
 on macOS and Windows, including [UIA identity reuse](evaluation-and-benchmarks.md#windows-button-identity-self-test).
 
-**Next performance comparison:** the live candidate spent 91% of aggregate
-time to first correct action between the relevant request and the ready
-command on ten common successes. Split that interval into client, transport
-and generation time before changing any local wait. Compare the expiry fix
-with its parent and pinned `main` on new layouts, including timely responses,
-delayed results and corrections. Rotate a repeated baseline, count extra
-inspections and require complete usage and both timing gates. Neither the
-[previous work regression](../research/miniskydive-realtime-comparison.md#live-cost-and-decision-quality)
-nor the later first-pass failure is cleared by scripted recovery.
+**Request timing:** [eleven new common successes](../research/miniskydive-realtime-comparison.md#first-input-request-timing)
+put 87.7% of request-to-ready time between WS write completion and first
+text. This is not a provider compute measurement. Keep WS as the default:
+switching to HTTP did not consistently beat repeating WS. Remove the
+proven wait after an explicit SSE completion, not local input checks.
+
+**Next correctness comparison:** the ordinary path lost all three
+intentional repeats against pinned `main`. Never turn a proximity miss
+or a word in a goal into a new grant. Pair one-click retries with intended
+repeats and require the receiving application's exact count, including
+after cancellation. Separately replay a premature `done` on pending
+feedback alongside late success, withdrawal and unrelated motion.
+Reject a blanket extra wait if it adds work to unchanged successes.
+
+**Next latency comparison:** isolate a newly prewarmed connection from one
+that has served earlier requests, with a repeat control. Match model,
+effort, initial pixels and cache conditions. Preserve request-scoped auth
+and socket retirement. Require complete usage, both user clocks and
+first-pass success on unseen tasks before promoting a policy.
 
 ### Visual reliability plan
 
