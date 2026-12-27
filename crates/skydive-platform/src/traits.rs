@@ -18,7 +18,7 @@ pub enum PlatformError {
     Capture(String),
     #[error("desktop target changed or its previous activation is not yet confirmed")]
     StaleTarget,
-    #[error("foreground application changed or became unavailable after pointer selection")]
+    #[error("foreground application or window changed or became unavailable")]
     WindowChanged,
     /// Accessibility / `UIAutomation` query failed.
     #[error("accessibility query failed: {0}")]
@@ -42,6 +42,25 @@ pub struct AccessibilitySnapshot {
     pub focused_element: Option<InteractiveNode>,
     /// Bounded list of interactive elements.
     pub interactive_nodes: Vec<InteractiveNode>,
+}
+
+/// Local, short-lived object identity. Never included in observations or traces.
+#[derive(PartialEq, Eq)]
+pub enum AccessibilityId {
+    Window {
+        handle: usize,
+        process_id: u32,
+    },
+    /// A provider's runtime ID, scoped to the identified window.
+    Runtime(Vec<i32>),
+    #[cfg(target_os = "macos")]
+    Ax(crate::macos_accessibility::AxIdentity),
+}
+
+impl std::fmt::Debug for AccessibilityId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AccessibilityId(..)")
+    }
 }
 
 /// One left-button transition of a drag, in global logical coordinates.
@@ -106,6 +125,24 @@ pub trait AccessibilityProvider: Send + Sync {
 
     /// Captures a concise interactive tree for the frontmost window.
     fn inspect_frontmost(&self) -> Result<AccessibilitySnapshot, PlatformError>;
+
+    /// Return the identity of the foreground window that supplied the snapshot.
+    /// Explicit sequences require identity, including on isolated desktops.
+    fn inspect_button_window(
+        &self,
+    ) -> Result<(AccessibilitySnapshot, AccessibilityId), PlatformError> {
+        Err(PlatformError::Unsupported("window identity"))
+    }
+
+    /// Identify the actual hit, verifying its window and metadata in the same lookup.
+    fn identify_button(
+        &self,
+        _window: &AccessibilityId,
+        _point: (f32, f32),
+        _expected: &InteractiveNode,
+    ) -> Result<AccessibilityId, PlatformError> {
+        Err(PlatformError::Unsupported("button identity"))
+    }
 
     /// Fast `< 0.2 ms` query returning only the frontmost application name without traversing the UI tree.
     fn frontmost_app_name(&self) -> Option<String> {

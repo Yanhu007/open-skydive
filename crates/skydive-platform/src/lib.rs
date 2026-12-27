@@ -96,8 +96,8 @@ pub use trace_log::{
     DEFAULT_TRACE_DIR, SessionTraceLogger, TraceRecord, redact_secrets, sanitize_command_for_log,
 };
 pub use traits::{
-    AccessibilityProvider, AccessibilitySnapshot, DisplayTopologyProvider, DragPhase,
-    InputInjector, PlatformError, ScreenCaptureProvider,
+    AccessibilityId, AccessibilityProvider, AccessibilitySnapshot, DisplayTopologyProvider,
+    DragPhase, InputInjector, PlatformError, ScreenCaptureProvider,
 };
 pub use voice::{
     AUDIO_SAMPLE_RATE_48K, LocalSttClient, LoopbackTarget, NoiseEscapingVad, OnnxSttModel,

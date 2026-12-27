@@ -2242,7 +2242,9 @@ mod tests {
         }
 
         mod button_sequence {
-            use skydive_platform::{ButtonSequence, ExecutorEvent, ExecutorOutcome};
+            use skydive_platform::{
+                AccessibilityId, ButtonSequence, ExecutorEvent, ExecutorOutcome,
+            };
 
             use super::*;
 
@@ -2252,6 +2254,9 @@ mod tests {
                 Pause,
                 SwitchApp,
                 MoveWindow,
+                ReplaceWindow,
+                SwitchOnVerification,
+                ReplaceButton,
                 Uncertain,
             }
 
@@ -2296,6 +2301,41 @@ mod tests {
                         interactive_nodes: self.nodes.clone(),
                         ..Default::default()
                     })
+                }
+
+                fn inspect_button_window(
+                    &self,
+                ) -> Result<(AccessibilitySnapshot, AccessibilityId), PlatformError>
+                {
+                    let replaced = self.clicked.load(Ordering::Acquire)
+                        && matches!(
+                            self.after,
+                            AfterClick::ReplaceWindow | AfterClick::SwitchOnVerification
+                        );
+                    Ok((
+                        self.inspect_frontmost()?,
+                        AccessibilityId::Window {
+                            handle: 1 + usize::from(replaced),
+                            process_id: 7,
+                        },
+                    ))
+                }
+
+                fn identify_button(
+                    &self,
+                    _window: &AccessibilityId,
+                    (x, y): (f32, f32),
+                    expected: &InteractiveNode,
+                ) -> Result<AccessibilityId, PlatformError> {
+                    if self.element_at_point(x, y)?.as_ref() != Some(expected) {
+                        return Err(PlatformError::StaleTarget);
+                    }
+                    let replaced = self.clicked.load(Ordering::Acquire)
+                        && self.after == AfterClick::ReplaceButton;
+                    Ok(AccessibilityId::Runtime(vec![
+                        expected.bounds.x,
+                        i32::from(replaced),
+                    ]))
                 }
             }
 
@@ -2367,7 +2407,18 @@ mod tests {
                 )
                 .with_isolated_desktop()
                 .with_event_observer(Arc::new(move |event| {
-                    if matches!(event, ExecutorEvent::Applied(_)) {
+                    if after == AfterClick::SwitchOnVerification {
+                        if let ExecutorEvent::Received(ServerEvent::ComputerCommands {
+                            updates,
+                            ..
+                        }) = event
+                            && updates
+                                .iter()
+                                .any(|u| matches!(u.command, Some(CommandBody::VerifyUia { .. })))
+                        {
+                            panel.clicked.store(true, Ordering::Release);
+                        }
+                    } else if matches!(event, ExecutorEvent::Applied(_)) {
                         panel.clicked.store(true, Ordering::Release);
                         if after == AfterClick::Pause {
                             sender.try_send(ClientEvent::SessionPause).unwrap();
@@ -2485,7 +2536,11 @@ mod tests {
 
             #[tokio::test]
             async fn another_app_or_window_cannot_supply_the_terminal_observation() {
-                for after in [AfterClick::SwitchApp, AfterClick::MoveWindow] {
+                for after in [
+                    AfterClick::SwitchApp,
+                    AfterClick::MoveWindow,
+                    AfterClick::ReplaceWindow,
+                ] {
                     let (result, events) = exercise(
                         ONCE,
                         vec![button("Advance", 800, 320)],
@@ -2497,6 +2552,51 @@ mod tests {
                     assert_eq!(result.status, ExecutorStatus::Failed);
                     assert_eq!(result.steps_executed, 1);
                 }
+            }
+
+            #[tokio::test]
+            async fn identical_text_in_a_replacement_window_does_not_verify_a_click() {
+                let (result, events) = exercise(
+                    ONCE,
+                    vec![button("Advance", 800, 320)],
+                    &[
+                        &["click left 500,500"],
+                        &["verify_uia \"Advance\""],
+                        &["done \"Checked\""],
+                    ],
+                    AfterClick::SwitchOnVerification,
+                )
+                .await;
+                assert_eq!(events.len(), 1);
+                assert_eq!(result.status, ExecutorStatus::Failed);
+                assert!(result.trace[1].contains(" -> ERR:"), "{result:?}");
+            }
+
+            #[tokio::test]
+            async fn an_identical_replacement_cannot_spend_the_second_click() {
+                let (result, events) = exercise(
+                    ButtonSequence {
+                        then: Some(("Advance", 10)),
+                        ..ONCE
+                    },
+                    vec![button("Advance", 800, 320)],
+                    &[
+                        &["click left 500,500"],
+                        &["sleep 50"],
+                        &["click left 550,500"],
+                        &["done \"Checked\""],
+                    ],
+                    AfterClick::ReplaceButton,
+                )
+                .await;
+                assert_eq!(events.len(), 1);
+                assert!(
+                    result
+                        .trace
+                        .iter()
+                        .any(|line| line.contains("not yet confirmed"))
+                );
+                assert_eq!(result.status, ExecutorStatus::Failed);
             }
 
             #[tokio::test]

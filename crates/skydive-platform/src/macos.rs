@@ -18,8 +18,8 @@ use crate::macos_accessibility::MacOsAccessibilityProvider;
 use crate::macos_capture::{CGPoint, MacOsDesktopCapture, MacOsDisplayTopology};
 use crate::magic_tag::SyntheticEventTag;
 use crate::traits::{
-    AccessibilityProvider, AccessibilitySnapshot, DisplayTopologyProvider, DragPhase,
-    InputInjector, PlatformError, ScreenCaptureProvider,
+    AccessibilityId, AccessibilityProvider, AccessibilitySnapshot, DisplayTopologyProvider,
+    DragPhase, InputInjector, PlatformError, ScreenCaptureProvider,
 };
 
 type CGEventRef = *mut c_void;
@@ -1014,6 +1014,21 @@ impl AccessibilityProvider for MacOsPlatform {
 
     fn inspect_frontmost(&self) -> Result<AccessibilitySnapshot, PlatformError> {
         self.accessibility.inspect_frontmost()
+    }
+
+    fn inspect_button_window(
+        &self,
+    ) -> Result<(AccessibilitySnapshot, AccessibilityId), PlatformError> {
+        self.accessibility.inspect_button_window()
+    }
+
+    fn identify_button(
+        &self,
+        window: &AccessibilityId,
+        point: (f32, f32),
+        expected: &InteractiveNode,
+    ) -> Result<AccessibilityId, PlatformError> {
+        self.accessibility.identify_button(window, point, expected)
     }
 
     fn frontmost_app_name(&self) -> Option<String> {

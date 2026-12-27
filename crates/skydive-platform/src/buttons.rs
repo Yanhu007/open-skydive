@@ -9,7 +9,9 @@ use skydive_proto::{
     CommandBody, InteractiveNode, MAX_TRACK_AGE_MS, MouseButton, RectPx, SafetyOutcome,
 };
 
-use crate::{AccessibilityProvider, AccessibilitySnapshot, ExecutorStatus, PlatformError};
+use crate::{
+    AccessibilityId, AccessibilityProvider, AccessibilitySnapshot, ExecutorStatus, PlatformError,
+};
 
 /// Explicit local input for [`crate::ClientExecutor::run_button_sequence`].
 #[derive(Debug, Clone, Copy)]
@@ -44,6 +46,7 @@ pub(crate) struct ButtonWindow {
     app: String,
     bounds: RectPx,
     generation: u64,
+    identity: AccessibilityId,
 }
 
 impl ButtonWindow {
@@ -55,19 +58,27 @@ impl ButtonWindow {
         if self.generation != generation {
             return Err(PlatformError::StaleTarget);
         }
-        let snapshot = provider
+        let (snapshot, identity) = provider
             .ok_or(PlatformError::WindowChanged)?
-            .inspect_frontmost()?;
-        if snapshot.frontmost_app != self.app || snapshot.window_bounds != self.bounds {
+            .inspect_button_window()?;
+        if identity != self.identity
+            || snapshot.frontmost_app != self.app
+            || snapshot.window_bounds != self.bounds
+        {
             return Err(PlatformError::WindowChanged);
         }
         Ok(snapshot)
     }
 }
 
+struct Target {
+    node: InteractiveNode,
+    identity: AccessibilityId,
+}
+
 pub(crate) struct ButtonPlan {
     pub window: Arc<ButtonWindow>,
-    pending: std::vec::IntoIter<InteractiveNode>,
+    pending: std::vec::IntoIter<Arc<Target>>,
     gap: Duration,
     last: Option<Receipt>,
 }
@@ -96,11 +107,15 @@ fn unique_button<'a>(
 }
 
 impl ButtonPlan {
+    #[allow(clippy::cast_precision_loss)]
     pub fn bind(
         request: ButtonSequence<'_>,
-        snapshot: &AccessibilitySnapshot,
+        provider: &dyn AccessibilityProvider,
         generation: u64,
     ) -> Result<Self, (ExecutorStatus, String)> {
+        let (snapshot, identity) = provider
+            .inspect_button_window()
+            .map_err(|err| (ExecutorStatus::Failed, err.to_string()))?;
         let window = snapshot.window_bounds;
         if request.app.trim().is_empty()
             || request.app != snapshot.frontmost_app
@@ -116,9 +131,13 @@ impl ButtonPlan {
             ));
         }
         let policy = Tier1Policy::new();
-        let mut buttons = Vec::with_capacity(2);
+        let mut buttons: Vec<Arc<Target>> = Vec::with_capacity(2);
         for label in std::iter::once(request.first).chain(request.then.map(|(label, _)| label)) {
-            let Some(button) = unique_button(snapshot, label).filter(|_| !label.trim().is_empty())
+            if let Some(first) = buttons.first().filter(|first| first.node.name == label) {
+                buttons.push(first.clone());
+                continue;
+            }
+            let Some(button) = unique_button(&snapshot, label).filter(|_| !label.trim().is_empty())
             else {
                 return Err((
                     ExecutorStatus::Failed,
@@ -139,18 +158,37 @@ impl ButtonPlan {
                 },
             );
             match decision.outcome {
-                SafetyOutcome::Allowed => buttons.push(button.clone()),
+                SafetyOutcome::Allowed => {}
                 SafetyOutcome::ConfirmRequired => {
                     return Err((ExecutorStatus::NeedsConfirmation, decision.explanation));
                 }
                 _ => return Err((ExecutorStatus::Blocked, decision.explanation)),
             }
+            let b = button.bounds;
+            let center = (
+                b.x as f32 + b.width as f32 * 0.5,
+                b.y as f32 + b.height as f32 * 0.5,
+            );
+            let target_id = provider
+                .identify_button(&identity, center, button)
+                .map_err(|err| (ExecutorStatus::Failed, err.to_string()))?;
+            if buttons.iter().any(|prior| prior.identity == target_id) {
+                return Err((
+                    ExecutorStatus::Failed,
+                    "Distinct button labels resolved to the same object.".into(),
+                ));
+            }
+            buttons.push(Arc::new(Target {
+                node: button.clone(),
+                identity: target_id,
+            }));
         }
         Ok(Self {
             window: Arc::new(ButtonWindow {
                 app: snapshot.frontmost_app.clone(),
                 bounds: window,
                 generation,
+                identity,
             }),
             pending: buttons.into_iter(),
             gap: Duration::from_millis(u64::from(request.then.map_or(0, |(_, ms)| ms))),
@@ -204,7 +242,7 @@ impl ButtonPlan {
     }
 
     pub fn expected(&self) -> Option<&InteractiveNode> {
-        self.pending.as_slice().first()
+        self.pending.as_slice().first().map(|target| &target.node)
     }
 
     /// Re-hit-test the actual dispatch point after pacing and the fresh capture.
@@ -215,16 +253,25 @@ impl ButtonPlan {
         (x, y): (f32, f32),
         generation: u64,
     ) -> Result<(), PlatformError> {
-        let expected = self.expected().ok_or(PlatformError::StaleTarget)?;
+        let target = self
+            .pending
+            .as_slice()
+            .first()
+            .ok_or(PlatformError::StaleTarget)?;
+        let expected = &target.node;
         let b = expected.bounds;
         let window = self.window.inspect(Some(provider), generation)?;
         if unique_button(&window, &expected.name) != Some(expected)
             || !(b.x as f32..b.x as f32 + b.width as f32).contains(&x)
             || !(b.y as f32..b.y as f32 + b.height as f32).contains(&y)
-            || provider.element_at_point(x, y)?.as_ref() != Some(expected)
             || provider.is_secure_input_active()
-            || provider.frontmost_app_name().as_deref() != Some(&self.window.app)
         {
+            return Err(PlatformError::StaleTarget);
+        }
+        if provider.frontmost_app_name().as_deref() != Some(&self.window.app) {
+            return Err(PlatformError::WindowChanged);
+        }
+        if provider.identify_button(&self.window.identity, (x, y), expected)? != target.identity {
             return Err(PlatformError::StaleTarget);
         }
         Ok(())

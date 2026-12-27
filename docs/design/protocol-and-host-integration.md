@@ -79,10 +79,17 @@ Guardian policy on each target before starting. A confirmation requirement
 returns `NeedsConfirmation` without dispatch; a protected app remains blocked.
 The actor still checks each command normally.
 
-The original app name, window bounds and display generation also constrain
-subsequent captures and inspections. Recheck the target before pacing and
-again at the final hit point on a fresh screen. Require the same role,
-label, bounds and enabled state. Only an allowed click replaces the
+The accessibility provider must implement `inspect_button_window` and
+`identify_button`, even for an isolated desktop. Bind each distinct button
+at its center before submitting the goal. A repeat shares the first
+object; different labels cannot authorize the same object twice. Neither
+an unsupported provider nor a missing identity falls back to a label match.
+
+Keep the original app, window object, bounds and display generation for
+captures, inspections, `verify_uia` and the final screen. Recheck the target
+before pacing. On a fresh screen, require the same unique role, label,
+bounds and enabled state, and identify the object at the actual dispatch
+point in that window. Only an allowed click replaces the
 ordinary eight-unit proximity check. A second click or terminal needs
 a later batch and an observation newer than the last click. The decision
 may be at most eight seconds old; the final pointer check uses the
@@ -93,10 +100,15 @@ indexed click or second action from the same image is allowed.
 An uncertain injector error stops the task rather than retrying. A
 cancellation or replacement submission retires the sequence. A premature
 `done` fails; successful delivery still requires separate verification of
-the application's effect. The guard uses bounded AX/UIA snapshots, not
-persistent window or element IDs. Do not use it for indistinguishable
-same-name replacements or infer an item's identity across list reordering.
-No HUD, MCP, ordinary Act goal or remote message opts into this mode.
+the application's effect. macOS compares retained AX references with
+`CFEqual`, checks `AXWindow` and requires a focused window (no main-window
+fallback). Windows checks foreground and hit-window handles, process
+ownership and the UIA runtime ID. A Win32-only hit or a cross-process
+provider is insufficient. These identities are local and short-lived;
+they never enter SkyLink, the model prompt or the trace. They cannot detect
+every recycled ID or a change of data behind an unchanged control. Do not
+infer row identity across reordering. No HUD, MCP, ordinary Act goal or
+remote message opts into this mode.
 
 #### Visual controls
 

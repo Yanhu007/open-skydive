@@ -437,11 +437,7 @@ impl ClientExecutor {
                 "Button sequences require accessibility.".into(),
             )
         })?;
-        let generation = self.frame_fence.current_generation();
-        let snapshot = provider
-            .inspect_frontmost()
-            .map_err(|err| (ExecutorStatus::Failed, err.to_string()))?;
-        ButtonPlan::bind(request, &snapshot, generation)
+        ButtonPlan::bind(request, provider, self.frame_fence.current_generation())
     }
 
     /// Expose a control-only handle to the host after submission. This future remains
@@ -1286,6 +1282,10 @@ impl ClientExecutor {
                                 };
                                 let log_command = if outside_sequence {
                                     "command outside requested button sequence"
+                                } else if buttons.is_some()
+                                    && nack == Some(NackReason::WindowChanged)
+                                {
+                                    "button sequence withheld"
                                 } else if guarded_text || nack == Some(NackReason::WindowChanged) {
                                     "keyboard input withheld"
                                 } else {
@@ -2702,17 +2702,20 @@ impl ClientExecutor {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(80)).await;
             }
-            if let Ok(snap) = a11y.inspect_frontmost() {
-                if let Some(focused) = &snap.focused_element {
-                    if normalize_verify_text(&focused.name).contains(&needle) {
-                        return Ok(());
-                    }
-                }
-                for node in &snap.interactive_nodes {
-                    if normalize_verify_text(&node.name).contains(&needle) {
-                        return Ok(());
-                    }
-                }
+            let snap = if let Some(window) = &self.button_window {
+                window.inspect(Some(a11y.as_ref()), self.frame_fence.current_generation())?
+            } else if let Ok(snapshot) = a11y.inspect_frontmost() {
+                snapshot
+            } else {
+                continue;
+            };
+            if snap
+                .focused_element
+                .iter()
+                .chain(&snap.interactive_nodes)
+                .any(|node| normalize_verify_text(&node.name).contains(&needle))
+            {
+                return Ok(());
             }
         }
         Err(PlatformError::InputInjection(format!(
