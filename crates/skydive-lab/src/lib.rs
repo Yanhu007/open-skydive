@@ -446,6 +446,7 @@ mod tests {
             drag: Mutex<Vec<(DragPhase, (f32, f32))>>,
             moved: Notify,
             fail_motion: bool,
+            fail_after_click: bool,
             held: Mutex<Option<String>>,
             down: Notify,
         }
@@ -466,6 +467,9 @@ mod tests {
             }
             fn click(&self, _b: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError> {
                 self.events.lock().unwrap().push(format!("click({at:?})"));
+                if self.fail_after_click {
+                    return Err(PlatformError::StaleTarget);
+                }
                 Ok(())
             }
             fn drag_event(&self, phase: DragPhase, at: (f32, f32)) -> Result<(), PlatformError> {
@@ -2242,7 +2246,20 @@ mod tests {
 
             use super::*;
 
-            struct Panel(Vec<InteractiveNode>);
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum AfterClick {
+                Stay,
+                Pause,
+                SwitchApp,
+                MoveWindow,
+                Uncertain,
+            }
+
+            struct Panel {
+                nodes: Vec<InteractiveNode>,
+                clicked: std::sync::atomic::AtomicBool,
+                after: AfterClick,
+            }
 
             impl AccessibilityProvider for Panel {
                 #[allow(clippy::cast_precision_loss)]
@@ -2252,7 +2269,7 @@ mod tests {
                     y: f32,
                 ) -> Result<Option<InteractiveNode>, PlatformError> {
                     Ok(self
-                        .0
+                        .nodes
                         .iter()
                         .find(|node| {
                             let rect = node.bounds;
@@ -2263,15 +2280,20 @@ mod tests {
                 }
 
                 fn inspect_frontmost(&self) -> Result<AccessibilitySnapshot, PlatformError> {
+                    let clicked = self.clicked.load(Ordering::Acquire);
                     Ok(AccessibilitySnapshot {
-                        frontmost_app: "Review".into(),
+                        frontmost_app: if clicked && self.after == AfterClick::SwitchApp {
+                            "Unrelated".into()
+                        } else {
+                            "Review".into()
+                        },
                         window_bounds: RectPx {
-                            x: 0,
+                            x: i32::from(clicked && self.after == AfterClick::MoveWindow),
                             y: 0,
                             width: 1920,
                             height: 1080,
                         },
-                        interactive_nodes: self.0.clone(),
+                        interactive_nodes: self.nodes.clone(),
                         ..Default::default()
                     })
                 }
@@ -2302,7 +2324,7 @@ mod tests {
                 request: ButtonSequence<'_>,
                 nodes: Vec<InteractiveNode>,
                 batches: &[&[&str]],
-                pause_after_click: bool,
+                after: AfterClick,
             ) -> (ExecutorOutcome, Vec<String>) {
                 let runner = ScriptedTurnRunner::new(
                     batches
@@ -2324,7 +2346,15 @@ mod tests {
                 )
                 .with_turn_policy(skydive_server::TurnPolicy::Standard);
                 let task = tokio::spawn(actor.run());
-                let injector = Arc::new(RecordingInjector::default());
+                let injector = Arc::new(RecordingInjector {
+                    fail_after_click: after == AfterClick::Uncertain,
+                    ..RecordingInjector::default()
+                });
+                let panel = Arc::new(Panel {
+                    nodes,
+                    clicked: std::sync::atomic::AtomicBool::new(false),
+                    after,
+                });
                 let mut executor = ClientExecutor::new(
                     ExecutorConfig {
                         max_settle_wait_ms: 30,
@@ -2332,13 +2362,16 @@ mod tests {
                     },
                     mapper(),
                     injector.clone(),
-                    Some(Arc::new(Panel(nodes))),
+                    Some(panel.clone()),
                     Some(Arc::new(StaticCapture)),
                 )
                 .with_isolated_desktop()
                 .with_event_observer(Arc::new(move |event| {
-                    if pause_after_click && matches!(event, ExecutorEvent::Applied(_)) {
-                        sender.try_send(ClientEvent::SessionPause).unwrap();
+                    if matches!(event, ExecutorEvent::Applied(_)) {
+                        panel.clicked.store(true, Ordering::Release);
+                        if after == AfterClick::Pause {
+                            sender.try_send(ClientEvent::SessionPause).unwrap();
+                        }
                     }
                 }));
                 let result = tokio::time::timeout(
@@ -2371,12 +2404,13 @@ mod tests {
                                 &["click left 450,500"],
                                 &["done \"Checked\""],
                             ],
-                            false,
+                            AfterClick::Stay,
                         )
                         .await;
                         assert_eq!(result.status, ExecutorStatus::Completed, "{result:?}");
                         assert_eq!(events.len(), 1 + usize::from(then.is_some()));
                         assert!(events.iter().all(|event| event.starts_with("click(")));
+                        assert_eq!(result.trace[2].contains(" -> ok"), then.is_some());
                     }
                 }
             }
@@ -2397,7 +2431,7 @@ mod tests {
                         &["click left 502,500"],
                         &["done \"Checked\""],
                     ],
-                    false,
+                    AfterClick::Stay,
                 )
                 .await;
                 assert_eq!(result.status, ExecutorStatus::Completed, "{result:?}");
@@ -2421,7 +2455,7 @@ mod tests {
                     then: Some(("Advance", 5_000)),
                     ..ONCE
                 };
-                for pause in [false, true] {
+                for after in [AfterClick::Stay, AfterClick::Pause] {
                     let (result, events) = exercise(
                         twice,
                         vec![button("Advance", 800, 320)],
@@ -2433,20 +2467,50 @@ mod tests {
                             &["click left 500,500"],
                             &["done \"Too early\""],
                         ],
-                        pause,
+                        after,
                     )
                     .await;
                     assert_eq!(events.len(), 1);
                     assert!(events[0].starts_with("click("));
                     assert_eq!(
                         result.status,
-                        if pause {
+                        if after == AfterClick::Pause {
                             ExecutorStatus::PausedByUser
                         } else {
                             ExecutorStatus::Failed
                         }
                     );
                 }
+            }
+
+            #[tokio::test]
+            async fn another_app_or_window_cannot_supply_the_terminal_observation() {
+                for after in [AfterClick::SwitchApp, AfterClick::MoveWindow] {
+                    let (result, events) = exercise(
+                        ONCE,
+                        vec![button("Advance", 800, 320)],
+                        &[&["click left 500,500"], &["done \"Checked\""]],
+                        after,
+                    )
+                    .await;
+                    assert_eq!(events.len(), 1);
+                    assert_eq!(result.status, ExecutorStatus::Failed);
+                    assert_eq!(result.steps_executed, 1);
+                }
+            }
+
+            #[tokio::test]
+            async fn uncertain_dispatch_stops_instead_of_retrying_the_same_step() {
+                let (result, events) = exercise(
+                    ONCE,
+                    vec![button("Advance", 800, 320)],
+                    &[&["click left 500,500"], &["click left 550,500"]],
+                    AfterClick::Uncertain,
+                )
+                .await;
+                assert_eq!(events.len(), 1);
+                assert_eq!(result.status, ExecutorStatus::Failed);
+                assert!(result.summary.contains("dispatch uncertain"));
             }
 
             #[tokio::test]
@@ -2463,8 +2527,13 @@ mod tests {
                         ExecutorStatus::Failed,
                     ),
                 ] {
-                    let (result, events) =
-                        exercise(ButtonSequence { first, ..ONCE }, nodes, &[], false).await;
+                    let (result, events) = exercise(
+                        ButtonSequence { first, ..ONCE },
+                        nodes,
+                        &[],
+                        AfterClick::Stay,
+                    )
+                    .await;
                     assert_eq!(result.status, expected);
                     assert!(events.is_empty());
                 }

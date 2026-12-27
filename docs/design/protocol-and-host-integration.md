@@ -48,6 +48,56 @@ Held keys use `InputInjector::hold_key` and `release_all` (remote `HoldKey` and
 `ReleaseAll`). A backend without hold support returns an error. A remote host
 must also release its own keys on disconnect.
 
+#### Explicit button sequences
+
+This is an **opt-in local Rust API**, not a DSL extension. For a trusted
+caller that knows the exact app, targets and count, start a fresh session
+and call `ClientExecutor::run_button_sequence` instead of `run_goal`:
+
+```rust
+let request = skydive_platform::ButtonSequence {
+    app: "Editor",
+    first: "Add marker",
+    then: Some(("Add marker", 250)),
+};
+let outcome = executor.run_button_sequence(&mut transport, request, 8).await;
+```
+
+`then: None` authorizes one left click. A second step names the same or a
+different button and a minimum gap of 1 to 5,000 ms from successful dispatch.
+This is not a double-click or an automatic replay. Each click needs its own
+model decision with explicit coordinates. The minimum gap is a precondition,
+not a delay that queues a stale command. The actor sees a text instruction;
+the local plan is never derived from model output, page content or free text.
+It cannot be enlarged by steering or an approval.
+
+Use a single display, normalized coordinates, masked capture, accessibility
+and direct pointer dispatch. Both named buttons must already be uniquely
+identifiable in the initial snapshot as enabled, non-password `Button` or
+`AXButton` nodes inside the foreground window. The executor checks the local
+Guardian policy on each target before starting. A confirmation requirement
+returns `NeedsConfirmation` without dispatch; a protected app remains blocked.
+The actor still checks each command normally.
+
+The original app name, window bounds and display generation also constrain
+subsequent captures and inspections. Recheck the target before pacing and
+again at the final hit point on a fresh screen. Require the same role,
+label, bounds and enabled state. Only an allowed click replaces the
+ordinary eight-unit proximity check. A second click or terminal needs
+a later batch and an observation newer than the last click. The decision
+may be at most eight seconds old; the final pointer check uses the
+120 ms fresh-sample limit. An out-of-order or extra click prompts
+re-observation without restoring consumed steps. No keyboard substitute,
+indexed click or second action from the same image is allowed.
+
+An uncertain injector error stops the task rather than retrying. A
+cancellation or replacement submission retires the sequence. A premature
+`done` fails; successful delivery still requires separate verification of
+the application's effect. The guard uses bounded AX/UIA snapshots, not
+persistent window or element IDs. Do not use it for indistinguishable
+same-name replacements or infer an item's identity across list reordering.
+No HUD, MCP, ordinary Act goal or remote message opts into this mode.
+
 #### Visual controls
 
 Set `SKYDIVE_VISUAL_CONTROL=1` **on the executor** to enable this experiment.

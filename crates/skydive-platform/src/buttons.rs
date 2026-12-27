@@ -1,6 +1,7 @@
 //! A trusted caller supplies the sequence. Neither screen contents nor
 //! model output can add another activation to it.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use skydive_guardian::{ActionContext, Tier1Policy};
@@ -38,10 +39,34 @@ struct Receipt {
     applied: Instant,
 }
 
-pub(crate) struct ButtonPlan {
+/// A capture worker can check the original window without holding click authority.
+pub(crate) struct ButtonWindow {
     app: String,
-    window: RectPx,
+    bounds: RectPx,
     generation: u64,
+}
+
+impl ButtonWindow {
+    pub fn inspect(
+        &self,
+        provider: Option<&dyn AccessibilityProvider>,
+        generation: u64,
+    ) -> Result<AccessibilitySnapshot, PlatformError> {
+        if self.generation != generation {
+            return Err(PlatformError::StaleTarget);
+        }
+        let snapshot = provider
+            .ok_or(PlatformError::WindowChanged)?
+            .inspect_frontmost()?;
+        if snapshot.frontmost_app != self.app || snapshot.window_bounds != self.bounds {
+            return Err(PlatformError::WindowChanged);
+        }
+        Ok(snapshot)
+    }
+}
+
+pub(crate) struct ButtonPlan {
+    pub window: Arc<ButtonWindow>,
     pending: std::vec::IntoIter<InteractiveNode>,
     gap: Duration,
     last: Option<Receipt>,
@@ -83,7 +108,7 @@ impl ButtonPlan {
             || window.height == 0
             || request
                 .then
-                .is_some_and(|(_, ms)| !(1..=5000).contains(&ms))
+                .is_some_and(|(_, ms)| !(1..=skydive_proto::dsl::MAX_SLEEP_MS).contains(&ms))
         {
             return Err((
                 ExecutorStatus::Failed,
@@ -122,9 +147,11 @@ impl ButtonPlan {
             }
         }
         Ok(Self {
-            app: snapshot.frontmost_app.clone(),
-            window,
-            generation,
+            window: Arc::new(ButtonWindow {
+                app: snapshot.frontmost_app.clone(),
+                bounds: window,
+                generation,
+            }),
             pending: buttons.into_iter(),
             gap: Duration::from_millis(u64::from(request.then.map_or(0, |(_, ms)| ms))),
             last: None,
@@ -159,17 +186,21 @@ impl ButtonPlan {
                 )
         };
         valid
-            && generation == self.generation
-            && capture_ms > 0
+            && generation == self.window.generation
             && decision_ms == Some(capture_ms)
-            && crate::current_unix_ms()
-                .checked_sub(capture_ms)
-                .is_some_and(|age| age <= MAX_TRACK_AGE_MS)
+            && Self::fresh(capture_ms)
             && self.last.as_ref().is_none_or(|last| {
                 batch > last.batch
                     && capture_ms > last.applied_ms
                     && (terminal || last.applied.elapsed() >= self.gap)
             })
+    }
+
+    pub fn fresh(capture_ms: u64) -> bool {
+        capture_ms > 0
+            && crate::current_unix_ms()
+                .checked_sub(capture_ms)
+                .is_some_and(|age| age <= MAX_TRACK_AGE_MS)
     }
 
     pub fn expected(&self) -> Option<&InteractiveNode> {
@@ -186,16 +217,13 @@ impl ButtonPlan {
     ) -> Result<(), PlatformError> {
         let expected = self.expected().ok_or(PlatformError::StaleTarget)?;
         let b = expected.bounds;
-        let window = provider.inspect_frontmost()?;
-        if generation != self.generation
-            || window.frontmost_app != self.app
-            || window.window_bounds != self.window
-            || unique_button(&window, &expected.name) != Some(expected)
+        let window = self.window.inspect(Some(provider), generation)?;
+        if unique_button(&window, &expected.name) != Some(expected)
             || !(b.x as f32..b.x as f32 + b.width as f32).contains(&x)
             || !(b.y as f32..b.y as f32 + b.height as f32).contains(&y)
             || provider.element_at_point(x, y)?.as_ref() != Some(expected)
             || provider.is_secure_input_active()
-            || provider.frontmost_app_name().as_deref() != Some(&self.app)
+            || provider.frontmost_app_name().as_deref() != Some(&self.window.app)
         {
             return Err(PlatformError::StaleTarget);
         }

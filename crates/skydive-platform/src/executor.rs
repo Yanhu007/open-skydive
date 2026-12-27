@@ -15,7 +15,7 @@ use skydive_proto::{
 use skydive_transport::ClientTransport;
 use tokio::sync::Notify;
 
-use crate::buttons::{ButtonPlan, ButtonSequence};
+use crate::buttons::{ButtonPlan, ButtonSequence, ButtonWindow};
 use crate::capture::{
     CapturedRgbaFrame, ComposedHit, MultiDisplayLayout, build_cursor_crop_payload,
     build_multi_display_frame_payload, current_unix_ms,
@@ -203,6 +203,7 @@ pub struct ClientExecutor {
     decision_frame: Option<CapturedRgbaFrame>,
     decision_generation: u64,
     decision_app: Option<String>,
+    button_window: Option<Arc<ButtonWindow>>,
     request_crop: bool,
     onset: Option<ContextFrame>,
     unconfirmed: Option<Activation>,
@@ -255,6 +256,7 @@ impl ClientExecutor {
             decision_frame: None,
             decision_generation: 0,
             decision_app: None,
+            button_window: None,
             request_crop: false,
             onset: None,
             unconfirmed: None,
@@ -385,22 +387,27 @@ impl ClientExecutor {
     }
 
     /// Execute only a trusted caller's named left clicks, each from a separate
-    /// decision. No model DSL line or free-form goal can enable this mode.
+    /// decision. Use a fresh session for this request. No model DSL line or
+    /// free-form goal can enable this mode. Completion is not an application
+    /// receipt; verify the intended effect separately.
     pub async fn run_button_sequence(
         &mut self,
         transport: &mut ClientTransport,
         request: ButtonSequence<'_>,
         max_steps: u32,
     ) -> ExecutorOutcome {
-        self.run_inner(
-            transport,
-            &request.instruction(),
-            ExecutionMode::Act,
-            max_steps,
-            |_| {},
-            Some(request),
-        )
-        .await
+        let result = self
+            .run_inner(
+                transport,
+                &request.instruction(),
+                ExecutionMode::Act,
+                max_steps,
+                |_| {},
+                Some(request),
+            )
+            .await;
+        self.button_window = None;
+        result
     }
 
     fn bind_buttons(
@@ -461,6 +468,9 @@ impl ClientExecutor {
         started_task: impl FnOnce(tokio::sync::mpsc::Sender<ClientEvent>),
         request: Option<ButtonSequence<'_>>,
     ) -> ExecutorOutcome {
+        const EVENT_ID: &str = "exec-ev-1";
+        const SUBMISSION_ID: &str = "exec-sub-1";
+
         let started = Instant::now();
         let mut buttons = match request.map(|r| self.bind_buttons(r)).transpose() {
             Ok(plan) => plan,
@@ -468,6 +478,7 @@ impl ClientExecutor {
                 return self.finish_outcome(status, reason, 0, started, None, vec![], vec![]);
             }
         };
+        self.button_window = buttons.as_ref().map(|plan| plan.window.clone());
         if let Some(logger) = &self.trace_logger {
             logger.write_record(TraceRecord {
                 ts_unix_ms: current_unix_ms(),
@@ -515,8 +526,8 @@ impl ClientExecutor {
             && (self.isolated || self.decision_app.is_some());
         if let Err(err) = transport
             .send_event(ClientEvent::InputTextAppend {
-                client_event_id: "exec-ev-1".to_owned(),
-                submission_id: "exec-sub-1".to_owned(),
+                client_event_id: EVENT_ID.to_owned(),
+                submission_id: SUBMISSION_ID.to_owned(),
                 text: goal.to_owned(),
                 desktop_state: self.desktop_state(),
                 mode,
@@ -603,9 +614,14 @@ impl ClientExecutor {
             if buttons.is_some() {
                 if event.cancelled_batch().is_some()
                     || matches!(&event, ServerEvent::InputAccepted { client_event_id, submission_id }
-                        if accepted || client_event_id != "exec-ev-1" || submission_id != "exec-sub-1")
+                        if accepted || client_event_id != EVENT_ID || submission_id != SUBMISSION_ID)
                 {
-                    let _ = self.injector.release_all();
+                    if let Some(observer) = &self.event_observer {
+                        observer(ExecutorEvent::Received(&event));
+                    }
+                    if let Err(err) = self.injector.release_all() {
+                        break 'events Some(err);
+                    }
                     return self.finish_outcome(
                         ExecutorStatus::PausedByUser,
                         "Button sequence interrupted. Submit a new request to continue.".into(),
@@ -863,6 +879,14 @@ impl ClientExecutor {
                             }
                             if batch_seq <= transport.cancelled_through() {
                                 break;
+                            }
+                            if buttons.is_some()
+                                && (human.load(Ordering::Acquire)
+                                    || !ButtonPlan::fresh(upd.input_video_capture_ntp_ms)
+                                    || self.frame_fence.current_generation()
+                                        != upd.frame_generation)
+                            {
+                                break 'events Some(PlatformError::StaleTarget);
                             }
                             let _ = self.injector.release_all();
                             if self.capture.is_some() && latest_webp.is_none() {
@@ -1393,7 +1417,7 @@ impl ClientExecutor {
                     });
                     failed_batch_seq = None;
                     if batch_results.is_empty() {
-                        if consecutive_empty_turns < 2 {
+                        if buttons.is_none() && consecutive_empty_turns < 2 {
                             consecutive_empty_turns += 1;
                             if let Some(frame) = self.capture_and_push_frame(transport) {
                                 latest_webp = Some(frame);
@@ -1829,8 +1853,14 @@ impl ClientExecutor {
                         self.decision_generation,
                     )?;
                     if self.frame_fence.current_generation() != self.decision_generation
+                        || self
+                            .decision_frame
+                            .as_ref()
+                            .is_none_or(|source| !ButtonPlan::fresh(source.capture_ntp_ms))
                         || current.as_ref().is_none_or(|frame| {
-                            current_unix_ms().abs_diff(frame.capture_ntp_ms) > MAX_POINTER_AGE_MS
+                            current_unix_ms()
+                                .checked_sub(frame.capture_ntp_ms)
+                                .is_none_or(|age| age > MAX_POINTER_AGE_MS)
                         })
                     {
                         return Err(PlatformError::StaleTarget);
@@ -2384,6 +2414,7 @@ impl ClientExecutor {
             display: self.mapper.display(display_id).copied(),
             generation: self.frame_fence.current_generation(),
             motion_app: None,
+            button_window: self.button_window.clone(),
             policy: crate::secure_mask::PrivacyMaskPolicy {
                 secure_field_mask: self.config.secure_field_mask,
                 fail_closed_on_a11y_error: self.config.secure_field_mask
@@ -2570,11 +2601,17 @@ impl ClientExecutor {
                 self.publish_frame(transport, &raw, scope.generation, &[])?;
             }
         }
-        let snap = self
-            .accessibility
-            .as_ref()
-            .and_then(|a11y| a11y.inspect_frontmost().ok())
-            .unwrap_or_default();
+        let snap = if let Some(window) = &self.button_window {
+            window.inspect(
+                self.accessibility.as_deref(),
+                self.frame_fence.current_generation(),
+            )?
+        } else {
+            self.accessibility
+                .as_ref()
+                .and_then(|a11y| a11y.inspect_frontmost().ok())
+                .unwrap_or_default()
+        };
         let compacted_nodes =
             skydive_proto::compact_accessibility_nodes(&snap.interactive_nodes, snap.window_bounds);
         self.last_compacted_nodes.clone_from(&compacted_nodes);

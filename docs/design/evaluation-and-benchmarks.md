@@ -442,6 +442,24 @@ See [the recorded replay](../research/miniskydive-realtime-comparison.md#matched
 and [live text trials on the original Skydive-Arena](../research/miniskydive-realtime-comparison.md#text-instruction-trials-on-skydive-arena).
 These fixtures do not replace real-device video, trace and behavior checks.
 
+### Repeated activation controls
+
+Use `cargo test -p skydive-lab --lib -- button_sequence unconfirmed_click`
+for the isolated executor regressions. Compare the legacy `run_goal` path
+with the [explicit sequence API](protocol-and-host-integration.md#explicit-button-sequences)
+by giving both actors exactly the text returned by `ButtonSequence::instruction`.
+Only the second executor receives the trusted structured request. Never use
+the implementation's remaining count as the success oracle.
+
+Record dispatched click lines, injector calls and ordered application events
+separately. Require the requested sequence, actual minimum gap, no invalid
+target at dispatch and an explicit completed result. A click on a disabled
+control may reach the injector without a corresponding application event.
+Count that as an error. Check early completion, takeover and steering in
+separate negative controls, not in the successful-task denominator. Keep
+scripted and live runs separate; the [browser study](../research/miniskydive-realtime-comparison.md#explicit-repeats-versus-retries)
+is diagnostic, not a native comparison against `main`.
+
 ---
 
 ## 4. Local Development & Dual-OS Real-Device Evaluation Workflow

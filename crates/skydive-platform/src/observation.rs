@@ -12,12 +12,14 @@ use skydive_proto::{
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
+use crate::buttons::ButtonWindow;
 use crate::capture::{
     CapturedRgbaFrame, build_screen_frame_payload, current_unix_ms, downscale_rgba_if_needed,
 };
 use crate::coordinates::{DisplayFrameFence, DisplayInfo};
 use crate::secure_mask::{
     FramePrivacyVerdict, PrivacyMaskPolicy, apply_privacy_masks_rgba, evaluate_frame_privacy,
+    evaluate_snapshot_privacy,
 };
 use crate::settlement::SettlementDetector;
 use crate::traits::{AccessibilityProvider, PlatformError, ScreenCaptureProvider};
@@ -38,6 +40,7 @@ pub(crate) struct CaptureScope {
     pub display: Option<DisplayInfo>,
     pub generation: u64,
     pub motion_app: Option<String>,
+    pub button_window: Option<Arc<ButtonWindow>>,
 }
 
 impl CaptureScope {
@@ -66,7 +69,17 @@ impl CaptureScope {
         {
             return Err(PlatformError::StaleTarget);
         }
-        match evaluate_frame_privacy(&self.policy, self.accessibility.as_deref()) {
+        let privacy = if let Some(window) = &self.button_window {
+            let snapshot = window.inspect(self.accessibility.as_deref(), self.generation)?;
+            evaluate_snapshot_privacy(
+                &self.policy,
+                &snapshot,
+                crate::input_guards::is_os_secure_input_enabled(),
+            )
+        } else {
+            evaluate_frame_privacy(&self.policy, self.accessibility.as_deref())
+        };
+        match privacy {
             FramePrivacyVerdict::Hold(reason) => {
                 Err(PlatformError::Capture(reason.overlay_message()))
             }
@@ -141,6 +154,7 @@ pub async fn speech_onset_preview(
         display: Some(display),
         generation: 1,
         motion_app: None,
+        button_window: None,
         policy: PrivacyMaskPolicy {
             secure_field_mask: true,
             fail_closed_on_a11y_error: true,
