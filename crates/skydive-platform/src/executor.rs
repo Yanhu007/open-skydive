@@ -15,6 +15,7 @@ use skydive_proto::{
 use skydive_transport::ClientTransport;
 use tokio::sync::Notify;
 
+use crate::buttons::{ButtonPlan, ButtonSequence};
 use crate::capture::{
     CapturedRgbaFrame, ComposedHit, MultiDisplayLayout, build_cursor_crop_payload,
     build_multi_display_frame_payload, current_unix_ms,
@@ -383,9 +384,61 @@ impl ClientExecutor {
             .await
     }
 
+    /// Execute only a trusted caller's named left clicks, each from a separate
+    /// decision. No model DSL line or free-form goal can enable this mode.
+    pub async fn run_button_sequence(
+        &mut self,
+        transport: &mut ClientTransport,
+        request: ButtonSequence<'_>,
+        max_steps: u32,
+    ) -> ExecutorOutcome {
+        self.run_inner(
+            transport,
+            &request.instruction(),
+            ExecutionMode::Act,
+            max_steps,
+            |_| {},
+            Some(request),
+        )
+        .await
+    }
+
+    fn bind_buttons(
+        &self,
+        request: ButtonSequence<'_>,
+    ) -> Result<ButtonPlan, (ExecutorStatus, String)> {
+        if self.capture.is_none()
+            || !self.config.secure_field_mask
+            || self.config.coord_mode != CoordMode::Normalized1000
+            || self.mapper.display_count() != 1
+            || self.mapper.displays()[0].id != self.config.display_id
+            || self.config.background_first_dispatch
+            || self
+                .config
+                .expected_app
+                .as_deref()
+                .is_some_and(|app| app != request.app)
+        {
+            return Err((
+                ExecutorStatus::Failed,
+                "Button sequences require one authorized display, masked capture and direct pointer input.".into(),
+            ));
+        }
+        let provider = self.accessibility.as_deref().ok_or_else(|| {
+            (
+                ExecutorStatus::Failed,
+                "Button sequences require accessibility.".into(),
+            )
+        })?;
+        let generation = self.frame_fence.current_generation();
+        let snapshot = provider
+            .inspect_frontmost()
+            .map_err(|err| (ExecutorStatus::Failed, err.to_string()))?;
+        ButtonPlan::bind(request, &snapshot, generation)
+    }
+
     /// Expose a control-only handle to the host after submission. This future remains
     /// the sole receiver for the original goal and all its steering revisions.
-    #[allow(clippy::too_many_lines)]
     pub async fn run_goal_with_start(
         &mut self,
         transport: &mut ClientTransport,
@@ -394,7 +447,27 @@ impl ClientExecutor {
         max_steps: u32,
         started_task: impl FnOnce(tokio::sync::mpsc::Sender<ClientEvent>),
     ) -> ExecutorOutcome {
+        self.run_inner(transport, goal, mode, max_steps, started_task, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn run_inner(
+        &mut self,
+        transport: &mut ClientTransport,
+        goal: &str,
+        mode: ExecutionMode,
+        max_steps: u32,
+        started_task: impl FnOnce(tokio::sync::mpsc::Sender<ClientEvent>),
+        request: Option<ButtonSequence<'_>>,
+    ) -> ExecutorOutcome {
         let started = Instant::now();
+        let mut buttons = match request.map(|r| self.bind_buttons(r)).transpose() {
+            Ok(plan) => plan,
+            Err((status, reason)) => {
+                return self.finish_outcome(status, reason, 0, started, None, vec![], vec![]);
+            }
+        };
         if let Some(logger) = &self.trace_logger {
             logger.write_record(TraceRecord {
                 ts_unix_ms: current_unix_ms(),
@@ -433,6 +506,7 @@ impl ClientExecutor {
             );
         }
         let visual_control = mode == ExecutionMode::Act
+            && buttons.is_none()
             && self.config.visual_control
             && self.config.secure_field_mask
             && self.config.coord_mode == CoordMode::Normalized1000
@@ -470,6 +544,7 @@ impl ClientExecutor {
         let mut consecutive_empty_turns = 0u32;
         let mut batch_results: Vec<CommandExecutionResult> = Vec::new();
         let mut current_batch_seq: u64 = 0;
+        let mut accepted = false;
         let mut pointer_focus: Option<PointerFocus> = None;
         let mut nacked_batch_seq = None;
         let mut failed_batch_seq: Option<u64> = None;
@@ -525,6 +600,24 @@ impl ClientExecutor {
                 transport.recv_event().await
             };
             let Some(event) = event else { break None };
+            if buttons.is_some() {
+                if event.cancelled_batch().is_some()
+                    || matches!(&event, ServerEvent::InputAccepted { client_event_id, submission_id }
+                        if accepted || client_event_id != "exec-ev-1" || submission_id != "exec-sub-1")
+                {
+                    let _ = self.injector.release_all();
+                    return self.finish_outcome(
+                        ExecutorStatus::PausedByUser,
+                        "Button sequence interrupted. Submit a new request to continue.".into(),
+                        total_steps,
+                        started,
+                        latest_webp,
+                        overlay_commands,
+                        trace,
+                    );
+                }
+                accepted |= matches!(event, ServerEvent::InputAccepted { .. });
+            }
             let keep_window = match &event {
                 ServerEvent::ComputerCommands { .. } => event.cancelled_batch().is_none(),
                 ServerEvent::TelemetryFrame { .. } | ServerEvent::ComputerLabelUpdated { .. } => {
@@ -696,6 +789,17 @@ impl ClientExecutor {
                         let Some(cmd) = upd.command else {
                             continue;
                         };
+                        let outside_sequence = buttons.as_ref().is_some_and(|plan| {
+                            !accepted
+                                || self.frame_fence.current_generation() != self.decision_generation
+                                || !plan.accepts(
+                                    &cmd,
+                                    batch_seq,
+                                    upd.frame_generation,
+                                    upd.input_video_capture_ntp_ms,
+                                    self.decision_frame.as_ref().map(|f| f.capture_ntp_ms),
+                                )
+                        });
                         if feedback.as_ref().is_some_and(|f| !f.sequence.accepts(&cmd)) {
                             tracing::warn!(batch_seq, "discarding input past visual boundary");
                             break;
@@ -724,6 +828,13 @@ impl ClientExecutor {
                             observation = self.observe(ObserveUntil::IdleWait(sleep_budget(*ms)));
                         }
                         if let CommandBody::Done { summary } = cmd {
+                            if outside_sequence
+                                || (buttons.is_some() && human.load(Ordering::Acquire))
+                            {
+                                break 'events Some(PlatformError::InputInjection(
+                                    "Cannot finish without a new observation after all requested clicks.".into()
+                                ));
+                            }
                             // An instant route or local verification can end the turn
                             // before the usual telemetry / command-results exchange.
                             if let Some(job) = observation.take() {
@@ -907,7 +1018,8 @@ impl ClientExecutor {
                                 cmd,
                                 CommandBody::Text { .. } | CommandBody::TextElement { .. }
                             );
-                        if !guarded_text && let Some(observer) = &self.command_observer {
+                        let defer_observer = guarded_text || buttons.is_some();
+                        if !defer_observer && let Some(observer) = &self.command_observer {
                             observer(&cmd);
                         }
                         let focused_pw = self.is_focused_password();
@@ -947,7 +1059,8 @@ impl ClientExecutor {
                                     })
                                     || matches!(cmd, CommandBody::Track { .. })
                                         && !batch_results.is_empty());
-                        let res = if invalid_visual
+                        let res = if outside_sequence
+                            || invalid_visual
                             || feedback
                                 .as_ref()
                                 .is_some_and(|f| f.batch.needs_observation(&cmd))
@@ -1005,6 +1118,7 @@ impl ClientExecutor {
                                     &mut overlay_commands,
                                     observation.as_ref(),
                                     keyboard_focus,
+                                    buttons.as_ref(),
                                     &mut held,
                                     motion.as_deref_mut(),
                                     feedback.as_deref_mut(),
@@ -1043,7 +1157,7 @@ impl ClientExecutor {
                         };
                         match res {
                             Ok(snapped_point) => {
-                                if guarded_text && let Some(observer) = &self.command_observer {
+                                if defer_observer && let Some(observer) = &self.command_observer {
                                     observer(&cmd);
                                 }
                                 if mode == ExecutionMode::Act
@@ -1059,6 +1173,11 @@ impl ClientExecutor {
                                         }
                                     }
                                     let applied_ms = current_unix_ms();
+                                    if let Some(plan) = &mut buttons
+                                        && matches!(cmd, CommandBody::Click { .. })
+                                    {
+                                        plan.delivered(batch_seq, applied_ms);
+                                    }
                                     if let Some(observer) = &self.event_observer {
                                         observer(ExecutorEvent::Applied(&cmd));
                                     }
@@ -1141,12 +1260,13 @@ impl ClientExecutor {
                                     PlatformError::StaleTarget => Some(NackReason::StaleFrame),
                                     _ => None,
                                 };
-                                let log_command =
-                                    if guarded_text || nack == Some(NackReason::WindowChanged) {
-                                        "keyboard input withheld"
-                                    } else {
-                                        &dsl_line
-                                    };
+                                let log_command = if outside_sequence {
+                                    "command outside requested button sequence"
+                                } else if guarded_text || nack == Some(NackReason::WindowChanged) {
+                                    "keyboard input withheld"
+                                } else {
+                                    &dsl_line
+                                };
                                 trace.push(format!("{log_command} -> ERR: {err_str}"));
                                 if let Some(logger) = &self.trace_logger {
                                     logger.write_record(TraceRecord {
@@ -1156,7 +1276,8 @@ impl ClientExecutor {
                                         step: total_steps,
                                         event: if nack.is_some() { "nack" } else { "command" }
                                             .into(),
-                                        dsl: (nack.is_none() && !guarded_text).then_some(dsl_line),
+                                        dsl: (nack.is_none() && !guarded_text && !outside_sequence)
+                                            .then_some(dsl_line),
                                         frontmost_app,
                                         normalized_point: norm_pt,
                                         mapped_logical: nack
@@ -1186,6 +1307,10 @@ impl ClientExecutor {
                                         tracing::warn!(%err, "target invalidation was not delivered");
                                     }
                                     break;
+                                }
+                                // An OS error can occur after a partial dispatch.
+                                if buttons.is_some() {
+                                    break 'events Some(err);
                                 }
                                 batch_results.push(CommandExecutionResult {
                                     command_id: upd.id,
@@ -1542,6 +1667,7 @@ impl ClientExecutor {
         overlay_commands: &mut Vec<CommandBody>,
         observation: Option<&Observation>,
         keyboard_focus: Option<&PointerFocus>,
+        buttons: Option<&ButtonPlan>,
         held: &mut Option<HeldKey>,
         motion: Option<&mut MotionWindow>,
         feedback: Option<&mut VisualFeedback>,
@@ -1655,6 +1781,9 @@ impl ClientExecutor {
                     None
                 };
 
+                if buttons.is_some_and(|plan| hit_node.as_ref() != plan.expected()) {
+                    return Err(PlatformError::StaleTarget);
+                }
                 if self.config.click_pacing_enabled
                     && self.config.click_pacing_ms > 0
                     && let Some(node) = &hit_node
@@ -1685,12 +1814,28 @@ impl ClientExecutor {
                     }
                 }
 
+                let point_to_check = final_logical.unwrap_or(self.last_cursor_logical);
+                // Only the typed sequence replaces proximity-based deduplication.
+                // The normal pixel preflight and cancellation fence still apply.
                 let current = self
-                    .check_target(
-                        final_logical.unwrap_or(self.last_cursor_logical),
-                        Some(*button),
-                    )
+                    .check_target(point_to_check, buttons.is_none().then_some(*button))
                     .await?;
+                if let Some(plan) = buttons {
+                    plan.check_hit(
+                        self.accessibility
+                            .as_deref()
+                            .ok_or(PlatformError::StaleTarget)?,
+                        point_to_check,
+                        self.decision_generation,
+                    )?;
+                    if self.frame_fence.current_generation() != self.decision_generation
+                        || current.as_ref().is_none_or(|frame| {
+                            current_unix_ms().abs_diff(frame.capture_ntp_ms) > MAX_POINTER_AGE_MS
+                        })
+                    {
+                        return Err(PlatformError::StaleTarget);
+                    }
+                }
                 if let Some(mut track) = motion.and_then(|window| window.target.take()) {
                     self.check_visual_scope(track.measured.frame_generation)?;
                     let current = current.as_ref().ok_or(PlatformError::StaleTarget)?;
@@ -1720,7 +1865,14 @@ impl ClientExecutor {
                 }
 
                 check_batch()?;
-                self.injector.click(*button, final_logical)?;
+                if let Err(err) = self.injector.click(*button, final_logical) {
+                    if buttons.is_some() {
+                        return Err(PlatformError::InputInjection(format!(
+                            "Button dispatch uncertain, not retrying: {err}"
+                        )));
+                    }
+                    return Err(err);
+                }
                 Ok(snapped_out)
             }
             CommandBody::ClickElement { button, element_id } => {

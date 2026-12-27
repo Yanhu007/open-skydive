@@ -3620,6 +3620,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+ "skydive-guardian",
  "skydive-proto",
  "skydive-transport",
  "thiserror 2.0.21",

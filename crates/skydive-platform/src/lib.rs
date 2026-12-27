@@ -3,6 +3,7 @@
 //! and accessibility inspection.
 
 pub mod app_notes;
+mod buttons;
 pub mod capture;
 pub mod capture_ring;
 pub mod coordinates;
@@ -46,6 +47,7 @@ pub mod windows_dxgi;
 pub mod windows_hook;
 
 pub use app_notes::{AppNotesStore, MAX_APP_NOTE_APPS, MAX_NOTES_PER_APP, ReadinessReport};
+pub use buttons::ButtonSequence;
 pub use capture::{
     CapturedRgbaFrame, ComposedHit, MultiDisplayLayout, ThumbnailRegion, build_cursor_crop_payload,
     build_focused_screen_frame_payload, build_multi_display_frame_payload,

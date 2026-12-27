@@ -2237,6 +2237,240 @@ mod tests {
             task.await.unwrap().unwrap();
         }
 
+        mod button_sequence {
+            use skydive_platform::{ButtonSequence, ExecutorEvent, ExecutorOutcome};
+
+            use super::*;
+
+            struct Panel(Vec<InteractiveNode>);
+
+            impl AccessibilityProvider for Panel {
+                #[allow(clippy::cast_precision_loss)]
+                fn element_at_point(
+                    &self,
+                    x: f32,
+                    y: f32,
+                ) -> Result<Option<InteractiveNode>, PlatformError> {
+                    Ok(self
+                        .0
+                        .iter()
+                        .find(|node| {
+                            let rect = node.bounds;
+                            (rect.x as f32..rect.x as f32 + rect.width as f32).contains(&x)
+                                && (rect.y as f32..rect.y as f32 + rect.height as f32).contains(&y)
+                        })
+                        .cloned())
+                }
+
+                fn inspect_frontmost(&self) -> Result<AccessibilitySnapshot, PlatformError> {
+                    Ok(AccessibilitySnapshot {
+                        frontmost_app: "Review".into(),
+                        window_bounds: RectPx {
+                            x: 0,
+                            y: 0,
+                            width: 1920,
+                            height: 1080,
+                        },
+                        interactive_nodes: self.0.clone(),
+                        ..Default::default()
+                    })
+                }
+            }
+
+            fn button(name: &str, x: i32, width: u32) -> InteractiveNode {
+                InteractiveNode {
+                    name: name.into(),
+                    role: "AXButton".into(),
+                    bounds: RectPx {
+                        x,
+                        y: 520,
+                        width,
+                        height: 40,
+                    },
+                    enabled: true,
+                    is_password: false,
+                }
+            }
+
+            const ONCE: ButtonSequence<'static> = ButtonSequence {
+                app: "Review",
+                first: "Advance",
+                then: None,
+            };
+
+            async fn exercise(
+                request: ButtonSequence<'_>,
+                nodes: Vec<InteractiveNode>,
+                batches: &[&[&str]],
+                pause_after_click: bool,
+            ) -> (ExecutorOutcome, Vec<String>) {
+                let runner = ScriptedTurnRunner::new(
+                    batches
+                        .iter()
+                        .map(|batch| {
+                            batch
+                                .iter()
+                                .map(|line| skydive_proto::parse_dsl_line(line).unwrap().unwrap())
+                                .collect()
+                        })
+                        .collect(),
+                );
+                let (mut client, server) = in_memory_pair(16);
+                let sender = client.control_sender();
+                let actor = SessionActor::new(
+                    SessionConfig::sidecar("buttons").with_instant_router(false),
+                    server,
+                    Arc::new(runner),
+                )
+                .with_turn_policy(skydive_server::TurnPolicy::Standard);
+                let task = tokio::spawn(actor.run());
+                let injector = Arc::new(RecordingInjector::default());
+                let mut executor = ClientExecutor::new(
+                    ExecutorConfig {
+                        max_settle_wait_ms: 30,
+                        ..ExecutorConfig::default()
+                    },
+                    mapper(),
+                    injector.clone(),
+                    Some(Arc::new(Panel(nodes))),
+                    Some(Arc::new(StaticCapture)),
+                )
+                .with_isolated_desktop()
+                .with_event_observer(Arc::new(move |event| {
+                    if pause_after_click && matches!(event, ExecutorEvent::Applied(_)) {
+                        sender.try_send(ClientEvent::SessionPause).unwrap();
+                    }
+                }));
+                let result = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    executor.run_button_sequence(&mut client, request, 10),
+                )
+                .await
+                .unwrap();
+                drop(client);
+                drop(executor);
+                assert!(matches!(
+                    task.await.unwrap(),
+                    Ok(()) | Err(skydive_transport::TransportError::Closed)
+                ));
+                let events = injector.events.lock().unwrap().clone();
+                (result, events)
+            }
+
+            #[tokio::test]
+            async fn only_the_requested_clicks_survive_waits_and_coordinate_drift() {
+                for second in ["click left 500,500", "click left 550,500"] {
+                    for then in [None, Some(("Advance", 10))] {
+                        let (result, events) = exercise(
+                            ButtonSequence { then, ..ONCE },
+                            vec![button("Advance", 800, 320)],
+                            &[
+                                &["click left 500,500"],
+                                &["sleep 50"],
+                                &[second],
+                                &["click left 450,500"],
+                                &["done \"Checked\""],
+                            ],
+                            false,
+                        )
+                        .await;
+                        assert_eq!(result.status, ExecutorStatus::Completed, "{result:?}");
+                        assert_eq!(events.len(), 1 + usize::from(then.is_some()));
+                        assert!(events.iter().all(|event| event.starts_with("click(")));
+                    }
+                }
+            }
+
+            #[tokio::test]
+            async fn nearby_distinct_buttons_require_the_right_order_and_new_observations() {
+                let (result, events) = exercise(
+                    ButtonSequence {
+                        app: "Review",
+                        first: "Back",
+                        then: Some(("Next", 10)),
+                    },
+                    vec![button("Back", 944, 12), button("Next", 958, 12)],
+                    &[
+                        &["click left 502,500"],
+                        &["click left 495,500"],
+                        &["click left 495,500"],
+                        &["click left 502,500"],
+                        &["done \"Checked\""],
+                    ],
+                    false,
+                )
+                .await;
+                assert_eq!(result.status, ExecutorStatus::Completed, "{result:?}");
+                assert_eq!(
+                    events,
+                    ["click(Some((950.0, 540.0)))", "click(Some((964.0, 540.0)))"]
+                );
+                assert_eq!(
+                    result
+                        .trace
+                        .iter()
+                        .filter(|s| s.contains(" -> ERR:"))
+                        .count(),
+                    2
+                );
+            }
+
+            #[tokio::test]
+            async fn no_speculative_tail_early_finish_or_user_interruption_can_grant_a_repeat() {
+                let twice = ButtonSequence {
+                    then: Some(("Advance", 5_000)),
+                    ..ONCE
+                };
+                for pause in [false, true] {
+                    let (result, events) = exercise(
+                        twice,
+                        vec![button("Advance", 800, 320)],
+                        &[
+                            &["click left 500,500", "click left 550,500"],
+                            &["click double 500,500"],
+                            &["click left #1"],
+                            &["press Return"],
+                            &["click left 500,500"],
+                            &["done \"Too early\""],
+                        ],
+                        pause,
+                    )
+                    .await;
+                    assert_eq!(events.len(), 1);
+                    assert!(events[0].starts_with("click("));
+                    assert_eq!(
+                        result.status,
+                        if pause {
+                            ExecutorStatus::PausedByUser
+                        } else {
+                            ExecutorStatus::Failed
+                        }
+                    );
+                }
+            }
+
+            #[tokio::test]
+            async fn a_named_request_is_not_a_guardian_grant_or_a_tie_breaker() {
+                for (first, nodes, expected) in [
+                    (
+                        "Send",
+                        vec![button("Send", 800, 320)],
+                        ExecutorStatus::NeedsConfirmation,
+                    ),
+                    (
+                        "Advance",
+                        vec![button("Advance", 800, 320), button("Advance", 1300, 100)],
+                        ExecutorStatus::Failed,
+                    ),
+                ] {
+                    let (result, events) =
+                        exercise(ButtonSequence { first, ..ONCE }, nodes, &[], false).await;
+                    assert_eq!(result.status, expected);
+                    assert!(events.is_empty());
+                }
+            }
+        }
+
         #[tokio::test]
         async fn remote_steer_interrupts_a_paced_click_and_skips_queued_input() {
             let runner = Arc::new(ScriptedTurnRunner::new(vec![
