@@ -627,11 +627,14 @@ impl CopilotResponsesClient {
         let mut byte_stream = resp.bytes_stream();
         let turn_deadline = tokio::time::Instant::now() + Duration::from_secs(120);
 
-        while let Some(chunk_res) = tokio::time::timeout_at(turn_deadline, byte_stream.next())
-            .await
-            .map_err(|_| {
-                CopilotClientError::StreamError("http2 sse turn timed out after 120s".to_owned())
-            })?
+        'response: while let Some(chunk_res) =
+            tokio::time::timeout_at(turn_deadline, byte_stream.next())
+                .await
+                .map_err(|_| {
+                    CopilotClientError::StreamError(
+                        "http2 sse turn timed out after 120s".to_owned(),
+                    )
+                })?
         {
             let chunk = chunk_res?;
             if !chunk.is_empty()
@@ -673,6 +676,9 @@ impl CopilotResponsesClient {
                     }
                     SseResponseEvent::Completed(u) => {
                         usage = u;
+                        // The DSL tail belongs to this response. A delayed HTTP
+                        // trailer or another text event must not extend it.
+                        break 'response;
                     }
                     SseResponseEvent::Error(msg) => {
                         return Err(CopilotClientError::StreamError(msg));
@@ -745,6 +751,59 @@ fn is_retryable(err: &CopilotClientError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sse_completion_flushes_only_its_own_tail_without_waiting_for_eof() {
+        use skydive_proto::{ExecutionMode, HostAuthLease};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = crate::StaticTokenProvider::from_lease(HostAuthLease {
+            bearer_token: "test-lease".into(),
+            endpoint: Some(format!("http://{}", listener.local_addr().unwrap())),
+            expires_at_unix_ms: u64::MAX,
+            profile_generation: 1,
+        });
+        let mut client = CopilotResponsesClient::new(Arc::new(provider)).unwrap();
+        client.prefer_ws = false;
+        let prefix = ConversationPrefix::new("test", "Press Tab", ExecutionMode::Act);
+        let tail = TemporalVisionBundle::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        let serve = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(stream.read_u8().await.unwrap());
+            }
+            stream
+                .write_all(concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"press T\"}\n\n",
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ab\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":7}}}\n\n",
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"\\npress Space\\n\"}\n\n"
+                ).as_bytes())
+                .await
+                .unwrap();
+            stream
+        };
+        // Keep the response body open until the client finishes.
+        let (_stream, result) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(serve, client.stream_turn(&prefix, &tail, tx))
+        })
+        .await
+        .expect("a completed SSE response must not wait for the HTTP body to close");
+        result.unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(StreamedTurnItem::Command(CommandBody::Press { key })) if key == "Tab"
+        ));
+        assert!(matches!(
+            rx.recv().await,
+            Some(StreamedTurnItem::Completed { usage, .. }) if usage.input_tokens == 7
+        ));
+        assert!(rx.recv().await.is_none());
+    }
 
     #[test]
     fn preparing_a_socket_retry_preserves_the_sse_fallback_body() {
