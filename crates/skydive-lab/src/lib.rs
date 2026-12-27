@@ -2366,6 +2366,18 @@ mod tests {
                 batches: &[&[&str]],
                 after: AfterClick,
             ) -> (ExecutorOutcome, Vec<String>) {
+                let (result, events, _) =
+                    measure(request, nodes, batches, after, ExecutorConfig::default()).await;
+                (result, events)
+            }
+
+            async fn measure(
+                request: ButtonSequence<'_>,
+                nodes: Vec<InteractiveNode>,
+                batches: &[&[&str]],
+                after: AfterClick,
+                config: ExecutorConfig,
+            ) -> (ExecutorOutcome, Vec<String>, skydive_server::SessionMetrics) {
                 let runner = ScriptedTurnRunner::new(
                     batches
                         .iter()
@@ -2385,7 +2397,11 @@ mod tests {
                     Arc::new(runner),
                 )
                 .with_turn_policy(skydive_server::TurnPolicy::Standard);
-                let task = tokio::spawn(actor.run());
+                let task = tokio::spawn(async move {
+                    let mut stats = skydive_server::SessionMetrics::default();
+                    let result = actor.run_with_metrics(&mut stats).await;
+                    (result, stats)
+                });
                 let injector = Arc::new(RecordingInjector {
                     fail_after_click: after == AfterClick::Uncertain,
                     ..RecordingInjector::default()
@@ -2398,7 +2414,7 @@ mod tests {
                 let mut executor = ClientExecutor::new(
                     ExecutorConfig {
                         max_settle_wait_ms: 30,
-                        ..ExecutorConfig::default()
+                        ..config
                     },
                     mapper(),
                     injector.clone(),
@@ -2433,12 +2449,43 @@ mod tests {
                 .unwrap();
                 drop(client);
                 drop(executor);
+                let (actor_result, stats) = task.await.unwrap();
                 assert!(matches!(
-                    task.await.unwrap(),
+                    actor_result,
                     Ok(()) | Err(skydive_transport::TransportError::Closed)
                 ));
                 let events = injector.events.lock().unwrap().clone();
-                (result, events)
+                (result, events, stats)
+            }
+
+            #[tokio::test]
+            async fn only_native_size_final_inspections_can_omit_the_crop() {
+                let click = "click left 500,500";
+                for (width, first, second, crops) in [
+                    (64, click, "inspect", 0),
+                    (32, click, "inspect", 1),
+                    (64, "inspect", click, 1),
+                    (64, click, click, 1),
+                ] {
+                    let (result, events, stats) = measure(
+                        ONCE,
+                        vec![button("Advance", 800, 320)],
+                        &[&[first], &[second], &["done \"Checked\""]],
+                        AfterClick::Stay,
+                        ExecutorConfig {
+                            max_frame_width: width,
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                    assert_eq!(result.status, ExecutorStatus::Completed, "{result:?}");
+                    assert_eq!(events.len(), 1);
+                    assert_eq!(
+                        (stats.requests, stats.images),
+                        (3, 3 + crops),
+                        "{width}: {first}, {second}"
+                    );
+                }
             }
 
             #[tokio::test]

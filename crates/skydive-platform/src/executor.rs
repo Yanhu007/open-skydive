@@ -161,6 +161,13 @@ enum Activation {
     Space,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Inspection {
+    Inline,
+    Refresh,
+    FinalButtonCheck,
+}
+
 #[derive(Default)]
 struct PublishedObservation {
     settled_ms: u32,
@@ -204,7 +211,7 @@ pub struct ClientExecutor {
     decision_generation: u64,
     decision_app: Option<String>,
     button_window: Option<Arc<ButtonWindow>>,
-    request_crop: bool,
+    crop_for: Option<Inspection>,
     onset: Option<ContextFrame>,
     unconfirmed: Option<Activation>,
     human_interrupted: Arc<AtomicBool>,
@@ -257,7 +264,7 @@ impl ClientExecutor {
             decision_generation: 0,
             decision_app: None,
             button_window: None,
-            request_crop: false,
+            crop_for: None,
             onset: None,
             unconfirmed: None,
             human_interrupted: Arc::new(AtomicBool::new(false)),
@@ -496,7 +503,7 @@ impl ClientExecutor {
 
         transport.drain_stale_events();
         self.decision_frame = None;
-        self.request_crop = false;
+        self.crop_for = None;
         self.unconfirmed = None;
         self.last_compacted_nodes.clear();
         let mut observed_cutoff = transport.cancelled_through();
@@ -692,7 +699,7 @@ impl ClientExecutor {
                 batch_results.clear();
                 stale_track = false;
                 observation = None;
-                self.request_crop = false;
+                self.crop_for = None;
                 self.onset = None;
                 if let ServerEvent::ComputerCommands { updates, .. } = &event
                     && let Some(start_ms) = updates
@@ -1105,7 +1112,7 @@ impl ClientExecutor {
                         {
                             match &cmd {
                                 CommandBody::Inspect => self
-                                    .send_inspect_result(&upd.id, transport, false)
+                                    .send_inspect_result(&upd.id, transport, Inspection::Inline)
                                     .await
                                     .map(|()| None),
                                 CommandBody::Label { .. }
@@ -1357,7 +1364,10 @@ impl ClientExecutor {
                     }
                 }
                 ServerEvent::ComputerInspectStarted { id, .. } => {
-                    if let Err(err) = self.send_inspect_result(&id, transport, true).await {
+                    if let Err(err) = self
+                        .send_inspect_result(&id, transport, Inspection::Refresh)
+                        .await
+                    {
                         let _ = self.injector.release_all();
                         return self.finish_outcome(
                             ExecutorStatus::Failed,
@@ -2266,7 +2276,8 @@ impl ClientExecutor {
                 }
                 // Automatically attach a bounded UIA snapshot (including below-the-fold Text nodes)
                 // so the next model turn can read page values directly without extra scroll turns.
-                self.send_inspect_result(cmd_id, transport, false).await?;
+                self.send_inspect_result(cmd_id, transport, Inspection::Inline)
+                    .await?;
                 Ok(None)
             }
             CommandBody::FocusApp { title } => {
@@ -2284,7 +2295,13 @@ impl ClientExecutor {
                 Ok(None)
             }
             CommandBody::Inspect => {
-                self.send_inspect_result(cmd_id, transport, false).await?;
+                let inspection = if buttons.is_some_and(|plan| plan.expected().is_none()) {
+                    Inspection::FinalButtonCheck
+                } else {
+                    Inspection::Inline
+                };
+                self.send_inspect_result(cmd_id, transport, inspection)
+                    .await?;
                 Ok(None)
             }
             CommandBody::Label { .. }
@@ -2566,7 +2583,13 @@ impl ClientExecutor {
             self.decision_app = self.observe_frontmost_app();
         }
         let webp = payload.webp_bytes.clone();
-        if std::mem::take(&mut self.request_crop) {
+        // Once no clicks remain, a native-size lossless screen already contains
+        // every crop pixel. Keep the crop for targeting, recovery and scaled screens.
+        let native_screen = self.multi_display_layout.is_none()
+            && (u32::from(payload.width), u32::from(payload.height)) == (raw.width, raw.height);
+        if let Some(inspection) = self.crop_for.take()
+            && !(inspection == Inspection::FinalButtonCheck && native_screen)
+        {
             let cursor = self
                 .mapper
                 .from_global_logical(
@@ -2590,13 +2613,13 @@ impl ClientExecutor {
         &mut self,
         id: &str,
         transport: &ClientTransport,
-        start_turn: bool,
+        inspection: Inspection,
     ) -> Result<(), PlatformError> {
         // A streamed inspect cannot replace the decision frame of later commands
         // in that same batch. Its crop belongs to the next settled observation.
         if let Some(scope) = self.capture_scope(self.config.display_id) {
-            self.request_crop = true;
-            if start_turn {
+            self.crop_for = Some(inspection);
+            if inspection == Inspection::Refresh {
                 let raw = scope.sample(true).await?;
                 self.publish_frame(transport, &raw, scope.generation, &[])?;
             }

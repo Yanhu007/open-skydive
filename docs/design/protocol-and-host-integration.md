@@ -24,7 +24,7 @@ To minimize Time-to-First-Action (TTFA) on Copilot `ws:/responses` (and HTTP/2 `
 | `focus_app "<window_title>"` | Bring an existing visible window matching substring to foreground | Promotes occluded windows via Z-order (`AttachThreadInput` on Windows) |
 | `open_uri "<uri>"` | Open an OS URI or Settings deep-link (`ms-settings:...`, URLs) | Uses native `ShellExecuteW` on Windows without leaking keystrokes; auto-attaches UIA snapshot |
 | `verify_uia "<expected_text>"` | Fast local `< 5 ms` AX/UIA text assertion on frontmost app | Permits safe single-turn `action -> verify_uia -> done` completion |
-| `inspect` | Request AX/UIA interactive element tree + `2×` crop and end the current batch | A response cannot see its own inspection result. Actions after an accepted `inspect` are discarded; the next request uses the refreshed observation. Guarded after 2 consecutive inspect-only turns. |
+| `inspect` | Request the AX/UIA tree and a fresh screen with an optional native-resolution crop; end the current batch | A response cannot see its own inspection result. Actions after an accepted `inspect` are discarded; the next request uses the refreshed observation. Guarded after 2 consecutive inspect-only turns. |
 | `confirm "<reason>"` | Pause and surface `GuardianCard` / Host approval before next action | Required before irreversible external sends, deletions, or purchases |
 | `done "<summary>"` | Mark current user/host goal complete with concise outcome summary | Blocked in same turn as mutating actions unless preceded by `verify_uia`; flushes final verification frame |
 
@@ -96,6 +96,13 @@ may be at most eight seconds old; the final pointer check uses the
 120 ms fresh-sample limit. An out-of-order or extra click prompts
 re-observation without restoring consumed steps. No keyboard substitute,
 indexed click or second action from the same image is allowed.
+
+Only in this opt-in path, after the last authorized click is delivered,
+an inline `inspect` omits the cursor crop if the high-detail lossless
+screen is unscaled and not a display composite. The fresh screen and
+accessibility result are still required. A pending click, a server-requested
+refresh after a rejection or a downscaled screen keeps the crop. Having no
+clicks left says nothing about whether the application has finished.
 
 An uncertain injector error stops the task rather than retrying. A
 cancellation or replacement submission retires the sequence. A premature

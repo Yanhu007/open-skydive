@@ -263,7 +263,7 @@ pub enum CommandBody {
         /// Expected substring to match in window title, focused element, or interactive nodes.
         expected: String,
     },
-    /// Request immediate AX/UIA interactive element tree + 2x crop.
+    /// Request the AX/UIA tree and a fresh screen with an optional native-resolution crop.
     Inspect,
     /// Pause and surface `GuardianCard` / Host approval before proceeding.
     Confirm {
