@@ -1,0 +1,7 @@
+{
+  "model": "gpt-6.1-terra",
+  "actor_effort": "low",
+  "review_effort": "low",
+  "max_steps": 50,
+  "check_window": 50
+}

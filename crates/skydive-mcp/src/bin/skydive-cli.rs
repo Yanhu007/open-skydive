@@ -18,7 +18,7 @@ use skydive_platform::{
 use skydive_proto::{CursorSpeed, ExecutionMode, HostAuthLease};
 use skydive_server::{CopilotTurnRunner, ScriptedTurnRunner, TurnRunner};
 
-const DEFAULT_OAUTH_CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
+use skydive_copilot::device_auth::DEFAULT_OAUTH_CLIENT_ID;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();

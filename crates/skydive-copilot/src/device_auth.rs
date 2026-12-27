@@ -20,6 +20,9 @@ use crate::auth::{
 /// Refresh margin ahead of token expiration (60 seconds).
 pub const TOKEN_REFRESH_LEAD_MS: u64 = 60_000;
 
+/// Public OAuth application identifier shared by standalone device-login clients.
+pub const DEFAULT_OAUTH_CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
+
 /// Device Code prompt returned by GitHub OAuth `POST /login/device/code`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceCodePrompt {

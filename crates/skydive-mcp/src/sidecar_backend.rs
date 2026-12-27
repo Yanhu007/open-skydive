@@ -152,6 +152,7 @@ impl SidecarMcpBackend {
                     steer,
                     partial: false,
                     target_os: Some(std::env::consts::OS.to_owned()),
+                    max_steps: None,
                 })
                 .await
             {

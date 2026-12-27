@@ -75,6 +75,64 @@ Once Milestone 1 (`skydive-proto` + workspace scaffold) lands, four major tracks
 
 ## 3. Phased Delivery Plan
 
+### Targeted convergence: goal completion and recovery
+
+**Closed 2026-12-27.** Retain [policy A](../../benchmarks/osworld_adapter/baseline.json).
+The [closeout](evaluation-and-benchmarks.md#6-osworld-and-waa-closeout) supersedes
+the earlier iteration plan. The 90 tasks that never earned full credit are
+archived regression cases, not a queue to retry or a release requirement.
+
+Starting point after `conv8d`: 112/154 WAA and 293/368 OSWorld full scores
+across accumulated attempts, not fresh Pass@1. Only the 117 remaining cases
+were eligible, including nine previously blocked by external dependencies.
+The campaign used the production model and 50-step budget as a control for
+[separate comparisons](../../benchmarks/osworld_adapter/README.md#controlled-budget-and-model-comparisons).
+Safety checks and official scoring remain unchanged. The work covered:
+
+1. **P0 - Evidence.** Link the goal, issued commands, receipts and next
+   observation. Never count a missing receipt as a successful action. Challenge
+   completion after an uncertain outcome without replaying the input. Compare
+   final screenshots and persisted state against the evaluator readout.
+2. **P0 - Progress.** Track outstanding subgoals and the last observed change.
+   Switch methods on repeated lack of progress, not simply repeated clicks.
+   Verify that read-only navigation and already-satisfied goals still terminate.
+3. **P1 - Recovery.** Reserve time for saving and checking outputs. Separate
+   unsupported requirements from temporary obstacles or a failed strategy.
+   Compare false completion and false refusal together.
+4. **P2 - Output fidelity.** Compare content, structure, location and rendering
+   separately; preserve partial scores and report evaluator exceptions separately.
+
+Keep the full historical inventory separate from any future, explicitly
+approved regression check. Freeze only the affected tasks and controls for
+that check, keyed by suite, domain and full task ID. Record each attempt's
+deployed version, terminal state, score delta and first divergence. Report
+exclusions, interruptions and blockers separately. Do not replay uncertain
+actions or pass evaluator rules or reference outputs to the agent.
+
+**Acceptance is by outcome, not implementation.** Before changing a mechanism,
+identify the affected task IDs, reproduce the first observable divergence and
+state which independently observable outcome should change. Test that the
+mechanism fires and corrects that divergence on the same failure fixture, with
+a passing control where available. A successful receipt, `done`, a save shortcut
+or fewer steps does not establish that the requested result persisted.
+
+Implement only general behaviors. Keep task IDs, fixture-specific filenames,
+expected answers, evaluator labels and score thresholds out of the runtime.
+Check unrelated positive and negative controls (including intentional copies,
+permitted navigation and already-satisfied goals). Diagnose differences in
+reference dates or scoring separately; never change the environment or the
+requested scope to match an answer.
+
+The [strict outcome comparison](../../benchmarks/osworld_adapter/README.md#measuring-the-unresolved-set)
+requires a complete unresolved manifest, not a targeted subset. Only a first
+valid official full score removes a task. Show partial gains, regressions,
+errors, blockers and untested cases separately. A newly passing task is not
+proof that a particular change
+caused it: require the matching trigger, changed behavior and independent output
+evidence before crediting that mechanism. If an expected result is unchanged,
+keep the issue open and investigate the first mismatch. Do not repeat the same
+attempt without new evidence; pause a direction after two unproductive rounds.
+
 ### Phase 1 (Completed Core MVP — Visual + Streaming Actions + Dual-OS Native + `ws:/responses` + GPU Overlay + Multi-Host MCP)
 
 All nine Phase 1 tracks plus PR #10 latency & realtime upgrades (`439b095`) are implemented and verified across Windows 11, macOS (`arm64`), and Ubuntu KVM (`OSWorld-Verified`):

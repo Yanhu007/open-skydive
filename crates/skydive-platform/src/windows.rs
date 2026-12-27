@@ -30,7 +30,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::magic_tag::SyntheticEventTag;
-use crate::traits::{InputInjector, PlatformError};
+use crate::traits::{DragEvent, InputInjector, PlatformError};
 
 /// Enables `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` for the current process.
 pub fn enable_per_monitor_dpi_v2() -> bool {
@@ -247,6 +247,28 @@ impl InputInjector for Win32InputInjector {
             MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
             self.tag.as_usize(),
         );
+        Self::dispatch(&[input])
+    }
+
+    fn drag_event(&self, event: DragEvent) -> Result<(), PlatformError> {
+        let extra = self.tag.as_usize();
+        let input = match event {
+            DragEvent::Press(x, y) => {
+                let (x, y) = logical_to_win32_virtual_desktop(x, y);
+                make_mouse_input(
+                    x,
+                    y,
+                    0,
+                    MOUSEEVENTF_MOVE
+                        | MOUSEEVENTF_ABSOLUTE
+                        | MOUSEEVENTF_VIRTUALDESK
+                        | MOUSEEVENTF_LEFTDOWN,
+                    extra,
+                )
+            }
+            DragEvent::Move(x, y) => return self.move_cursor(x, y),
+            DragEvent::Release(_) => make_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP, extra),
+        };
         Self::dispatch(&[input])
     }
 

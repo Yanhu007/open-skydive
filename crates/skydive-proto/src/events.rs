@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::dsl::CommandBody;
-use crate::types::{CoordMode, ExecutionMode, Point, ServerMode};
+use crate::types::{CoordMode, ExecutionMode, Point, ReasoningEffort, ServerMode};
 
 /// Capabilities advertised when a session is created.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +136,52 @@ pub struct StageTimings {
     pub speech_end_to_first_action_ms: Option<i64>,
 }
 
+/// Ordered logical calls within one observation, not network transport retries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "role", content = "effort", rename_all = "snake_case")]
+pub enum ModelCall {
+    Actor(ReasoningEffort),
+    Delivery(ReasoningEffort),
+    Destination(ReasoningEffort),
+    Completion(ReasoningEffort),
+}
+
+/// Non-sensitive decision markers. Never include model text, filenames or addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutcomeSignal {
+    /// A valid progress report preceded the first command.
+    Checkpoint,
+    /// The report still lists outstanding work.
+    PendingWork,
+    /// Repeated selection and navigation without an edit.
+    NavigationLoop,
+    /// A substantial input or a submitted query recurred across several turns.
+    RepeatedInput,
+    /// A replay or a conflicting destination and its dependent tail were withheld.
+    InputHeld,
+    /// Multiple different web hosts were submitted in a short window.
+    SiteDrift,
+    /// A save operation named a different document.
+    DestinationChanged,
+    /// A clean observation-only verification agreed with the requested outcome.
+    Verified,
+    /// The request cannot be met under its stated constraints.
+    Unsupported,
+    /// The target of the observed work is inconsistent with the request.
+    WrongTarget,
+    /// There is visible work left to do.
+    Incomplete,
+    /// The current view does not establish the result.
+    Unverified,
+    /// A read-only reviewer did not return exactly one valid verdict.
+    ReviewUnavailable,
+    /// A proposed terminal command was not sent to the client.
+    TerminalHeld,
+    /// A recovery pass emitted a non-terminal desktop action.
+    RecoveryAction,
+}
+
 /// Maximum raw attachment size allowed in `history_blobs` / `memory.attachment.chunk` (8 MiB).
 pub const MAX_MEMORY_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
 
@@ -242,6 +288,12 @@ pub enum ServerEvent {
         input_tokens: u64,
         /// Output tokens generated.
         output_tokens: u64,
+        /// Evidence and guard decisions, including any in-turn retry.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        outcome_signals: Vec<OutcomeSignal>,
+        /// Role and request effort, without prompts or model-generated text.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        model_calls: Vec<ModelCall>,
         /// Optional 12-stage `AVASTiming`-style span breakdown anchored to `capture_ntp_ms`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stage_timings: Option<StageTimings>,
@@ -390,6 +442,9 @@ pub enum ClientEvent {
         /// Optional target OS identifier (`"windows"`, `"linux"`, `"macos"`) for cross-OS remote sessions.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_os: Option<String>,
+        /// Optional client turn limit for planning. The client remains the enforcer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_steps: Option<u32>,
     },
     /// Signals that the user began speaking again (full-duplex barge-in), cancelling pending
     /// queued actions immediately so the new voice instruction takes priority.
@@ -508,6 +563,7 @@ mod tests {
             steer: true,
             partial: false,
             target_os: Some("windows".to_owned()),
+            max_steps: None,
         };
         let cli_json = serde_json::to_string(&cli).unwrap();
         assert!(cli_json.contains("\"type\":\"input.text.append\""));

@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+use crate::macos::K_CG_EVENT_LEFT_MOUSE_DRAGGED;
 use crate::macos_capture::CGPoint;
 use crate::magic_tag::{RawInputEvent, SyntheticEventTag, YieldAction, YieldDetector};
 use crate::traits::PlatformError;
@@ -157,6 +158,7 @@ fn run_tap_loop(ctx: &Arc<TapContext>, tx: &std::sync::mpsc::Sender<Result<usize
     let mask = (1u64 << K_CG_EVENT_LEFT_MOUSE_DOWN)
         | (1u64 << K_CG_EVENT_RIGHT_MOUSE_DOWN)
         | (1u64 << K_CG_EVENT_MOUSE_MOVED)
+        | (1u64 << K_CG_EVENT_LEFT_MOUSE_DRAGGED)
         | (1u64 << K_CG_EVENT_KEY_DOWN);
 
     let raw_ctx = Arc::into_raw(Arc::clone(ctx)).cast_mut().cast::<c_void>();
@@ -273,9 +275,9 @@ unsafe extern "C" fn event_tap_callback(
             }
             RawInputEvent::Pointer { source_tag }
         }
-        K_CG_EVENT_LEFT_MOUSE_DOWN | K_CG_EVENT_RIGHT_MOUSE_DOWN => {
-            RawInputEvent::Pointer { source_tag }
-        }
+        K_CG_EVENT_LEFT_MOUSE_DOWN
+        | K_CG_EVENT_RIGHT_MOUSE_DOWN
+        | K_CG_EVENT_LEFT_MOUSE_DRAGGED => RawInputEvent::Pointer { source_tag },
         K_CG_EVENT_KEY_DOWN => {
             // SAFETY: `event` is valid.
             let keycode =
