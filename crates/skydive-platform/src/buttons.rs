@@ -60,6 +60,30 @@ struct Receipt {
     batch: u64,
     applied_ms: u64,
     applied: Instant,
+    recheck_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ButtonDecision {
+    Allow,
+    Reject,
+    RefreshCompletion,
+}
+
+impl Receipt {
+    fn verification(&mut self, capture_ms: u64, now: u64) -> ButtonDecision {
+        if capture_ms > now || self.recheck_ms.is_some_and(|at| capture_ms < at) {
+            return ButtonDecision::Reject;
+        }
+        if now - capture_ms <= MAX_TRACK_AGE_MS {
+            return ButtonDecision::Allow;
+        }
+        if self.recheck_ms.is_some() {
+            return ButtonDecision::Reject;
+        }
+        self.recheck_ms = Some(now);
+        ButtonDecision::RefreshCompletion
+    }
 }
 
 /// A capture worker can check the original window without holding click authority.
@@ -260,43 +284,61 @@ impl ButtonPlan {
         self.check = PendingCheck::UncertainDispatch;
     }
 
-    pub fn accepts(
-        &self,
+    pub fn decision(
+        &mut self,
         command: &CommandBody,
         batch: u64,
         generation: u64,
         capture_ms: u64,
         decision_ms: Option<u64>,
-    ) -> bool {
+    ) -> ButtonDecision {
         let terminal = matches!(command, CommandBody::Done { .. });
         if !terminal && !command.mutates_desktop() {
-            return !matches!(
+            return if matches!(
                 command,
                 CommandBody::Move { .. } | CommandBody::Track { .. } | CommandBody::Release
-            );
+            ) {
+                ButtonDecision::Reject
+            } else {
+                ButtonDecision::Allow
+            };
         }
-        let valid = if terminal {
-            self.pending.len() == 0
-        } else {
-            self.pending.len() > 0
-                && matches!(
-                    command,
-                    CommandBody::Click {
-                        button: MouseButton::Left,
-                        point: Some(_)
-                    }
-                )
-        };
-        valid
-            && generation == self.window.generation
-            && decision_ms == Some(capture_ms)
+        if generation != self.window.generation
+            || decision_ms != Some(capture_ms)
+            || self
+                .last
+                .as_ref()
+                .is_some_and(|last| batch <= last.batch || capture_ms <= last.applied_ms)
+        {
+            return ButtonDecision::Reject;
+        }
+        if terminal {
+            return match &mut self.last {
+                Some(last) if self.pending.len() == 0 => {
+                    last.verification(capture_ms, crate::current_unix_ms())
+                }
+                _ => ButtonDecision::Reject,
+            };
+        }
+        if self.pending.len() > 0
+            && matches!(
+                command,
+                CommandBody::Click {
+                    button: MouseButton::Left,
+                    point: Some(_)
+                }
+            )
             && Self::fresh(capture_ms)
             && !matches!(self.check, PendingCheck::Replaced { observed_ms } if capture_ms <= observed_ms)
-            && self.last.as_ref().is_none_or(|last| {
-                batch > last.batch
-                    && capture_ms > last.applied_ms
-                    && (terminal || last.applied.elapsed() >= self.gap)
-            })
+            && self
+                .last
+                .as_ref()
+                .is_none_or(|last| last.applied.elapsed() >= self.gap)
+        {
+            ButtonDecision::Allow
+        } else {
+            ButtonDecision::Reject
+        }
     }
 
     pub fn fresh(capture_ms: u64) -> bool {
@@ -354,6 +396,38 @@ impl ButtonPlan {
             batch,
             applied_ms,
             applied: Instant::now(),
+            recheck_ms: None,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_completion_requires_one_new_observation_not_a_longer_deadline() {
+        let mut receipt = Receipt {
+            batch: 1,
+            applied_ms: 99,
+            applied: Instant::now(),
+            recheck_ms: None,
+        };
+        let now = 101 + MAX_TRACK_AGE_MS;
+        assert_eq!(receipt.verification(now + 1, now), ButtonDecision::Reject);
+        assert_eq!(receipt.verification(101, now), ButtonDecision::Allow);
+        assert_eq!(
+            receipt.verification(100, now),
+            ButtonDecision::RefreshCompletion
+        );
+        assert_eq!(
+            receipt.verification(now - 1, now + 1),
+            ButtonDecision::Reject
+        );
+        assert_eq!(receipt.verification(now, now + 1), ButtonDecision::Allow);
+        assert_eq!(
+            receipt.verification(now, now + MAX_TRACK_AGE_MS + 1),
+            ButtonDecision::Reject
+        );
     }
 }

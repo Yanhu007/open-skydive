@@ -97,6 +97,14 @@ may be at most eight seconds old; the final pointer check uses the
 re-observation without restoring consumed steps. No keyboard substitute,
 indexed click or second action from the same image is allowed.
 
+If the last requested click has been delivered and only the age of an
+otherwise valid `done` prevents completion, reject that `done` with
+`stale_frame` once. The resulting inspection must supply a fresh image
+from the bound window, captured no earlier than the refresh request.
+Require a new completion decision; a second expiry fails. This does not
+reset the step budget, restore a click, accept a premature terminal or
+skip the final capture. Other rejected inputs still follow normal guards.
+
 Only in this opt-in path, after the last authorized click is delivered,
 an inline `inspect` omits the cursor crop if the high-detail lossless
 screen is unscaled and not a display composite. The fresh screen and

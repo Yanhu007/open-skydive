@@ -15,7 +15,7 @@ use skydive_proto::{
 use skydive_transport::ClientTransport;
 use tokio::sync::Notify;
 
-use crate::buttons::{ButtonPlan, ButtonProgress, ButtonSequence, ButtonWindow};
+use crate::buttons::{ButtonDecision, ButtonPlan, ButtonProgress, ButtonSequence, ButtonWindow};
 use crate::capture::{
     CapturedRgbaFrame, ComposedHit, MultiDisplayLayout, build_cursor_crop_payload,
     build_multi_display_frame_payload, current_unix_ms,
@@ -821,17 +821,24 @@ impl ClientExecutor {
                         let Some(cmd) = upd.command else {
                             continue;
                         };
-                        let outside_sequence = buttons.as_ref().is_some_and(|plan| {
-                            !accepted
-                                || self.frame_fence.current_generation() != self.decision_generation
-                                || !plan.accepts(
-                                    &cmd,
-                                    batch_seq,
-                                    upd.frame_generation,
-                                    upd.input_video_capture_ntp_ms,
-                                    self.decision_frame.as_ref().map(|f| f.capture_ntp_ms),
-                                )
-                        });
+                        let decision = match buttons.as_deref_mut() {
+                            None => ButtonDecision::Allow,
+                            Some(_)
+                                if !accepted
+                                    || self.frame_fence.current_generation()
+                                        != self.decision_generation =>
+                            {
+                                ButtonDecision::Reject
+                            }
+                            Some(plan) => plan.decision(
+                                &cmd,
+                                batch_seq,
+                                upd.frame_generation,
+                                upd.input_video_capture_ntp_ms,
+                                self.decision_frame.as_ref().map(|f| f.capture_ntp_ms),
+                            ),
+                        };
+                        let outside_sequence = decision != ButtonDecision::Allow;
                         if feedback.as_ref().is_some_and(|f| !f.sequence.accepts(&cmd)) {
                             tracing::warn!(batch_seq, "discarding input past visual boundary");
                             break;
@@ -859,7 +866,11 @@ impl ClientExecutor {
                             // timeout. Never shorten an observation already tracking an edit.
                             observation = self.observe(ObserveUntil::IdleWait(sleep_budget(*ms)));
                         }
-                        if let CommandBody::Done { summary } = cmd {
+                        // Route only an expired, otherwise valid completion through the
+                        // stale-frame nack. No delivered step becomes available again.
+                        if decision != ButtonDecision::RefreshCompletion
+                            && let CommandBody::Done { summary } = cmd
+                        {
                             if outside_sequence
                                 || (buttons.is_some() && human.load(Ordering::Acquire))
                             {
@@ -1308,7 +1319,9 @@ impl ClientExecutor {
                                     PlatformError::StaleTarget => Some(NackReason::StaleFrame),
                                     _ => None,
                                 };
-                                let log_command = if outside_sequence {
+                                let log_command = if decision == ButtonDecision::RefreshCompletion {
+                                    "expired completion requires a fresh observation"
+                                } else if outside_sequence {
                                     "command outside requested button sequence"
                                 } else if buttons.is_some()
                                     && nack == Some(NackReason::WindowChanged)
