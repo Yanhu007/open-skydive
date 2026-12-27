@@ -115,7 +115,8 @@ impl AccessibilityProvider for Win32AccessibilityProvider {
         };
         // SAFETY: All window and UIA lookups are read-only on this thread.
         unsafe {
-            let root = GetAncestor(WindowFromPoint(point), GA_ROOT);
+            let host = WindowFromPoint(point);
+            let root = GetAncestor(host, GA_ROOT);
             if &window_id(root)? != window || root != GetForegroundWindow() {
                 return Err(PlatformError::WindowChanged);
             }
@@ -132,11 +133,16 @@ impl AccessibilityProvider for Win32AccessibilityProvider {
             }
             let id = runtime_id(&hit).ok_or(PlatformError::StaleTarget)?;
             if &window_id(GetForegroundWindow())? != window
-                || GetAncestor(WindowFromPoint(point), GA_ROOT) != root
+                || WindowFromPoint(point) != host
+                || GetAncestor(host, GA_ROOT) != root
             {
                 return Err(PlatformError::WindowChanged);
             }
-            Ok(AccessibilityId::Runtime(id))
+            // UIA can reuse a runtime ID after a child HWND is destroyed.
+            Ok(AccessibilityId::Hosted {
+                handle: host as usize,
+                runtime_id: id,
+            })
         }
     }
 

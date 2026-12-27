@@ -193,10 +193,17 @@ fn mutation_kind(command: &CommandBody) -> Option<&'static str> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ActionReady {
+    pub request_us: Option<u64>,
+    pub received_us: u64,
+}
+
 #[derive(Debug, Default, Clone)]
 pub(super) struct State {
     pub passive_waits: Vec<ObservedWait>,
     pub first_correct: Option<u64>,
+    pub action_ready: Option<ActionReady>,
     pub confirmed: Option<u64>,
     pub ack: Option<u64>,
     pub click_cue: Option<u64>,
@@ -255,19 +262,30 @@ impl World {
     pub fn record(&self, event: ExecutorEvent<'_>) {
         match event {
             ExecutorEvent::Received(ServerEvent::ComputerCommands { batch_seq, updates }) => {
+                let received_us = micros(self.started.elapsed());
                 for update in updates.iter().filter(|u| u.op == CommandUpdateOp::Ready) {
                     let mut state = self.state();
                     state.batch = *batch_seq;
                     state.capture_ms = update.input_video_capture_ntp_ms;
                     // The actor runs one request at a time. A retry may use the
                     // same screen; only the last attempt dispatched the command.
-                    if let Some(decision) =
-                        self.decisions.lock().expect("replay decisions").last_mut()
-                        && decision.capture_ms == state.capture_ms
-                    {
+                    let mut decisions = self.decisions.lock().expect("replay decisions");
+                    let decision = decisions
+                        .last_mut()
+                        .filter(|d| d.capture_ms == state.capture_ms);
+                    let kind = update.command.as_ref().and_then(mutation_kind);
+                    // A ready mutation may be refused. Replace its clock until
+                    // the fixture actually receives the first correct input.
+                    if kind.is_some() && state.first_correct.is_none() {
+                        state.action_ready = Some(ActionReady {
+                            request_us: decision.as_ref().map(|d| d.at_us),
+                            received_us,
+                        });
+                    }
+                    if let Some(decision) = decision {
                         decision.batch_seq = Some(*batch_seq);
                         decision.done |= matches!(update.command, Some(CommandBody::Done { .. }));
-                        if let Some(kind) = update.command.as_ref().and_then(mutation_kind) {
+                        if let Some(kind) = kind {
                             decision.dispatched_inputs.push(kind);
                         }
                     }

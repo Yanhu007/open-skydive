@@ -109,13 +109,38 @@ cancellation or replacement submission retires the sequence. A premature
 `done` fails; successful delivery still requires separate verification of
 the application's effect. macOS compares retained AX references with
 `CFEqual`, checks `AXWindow` and requires a focused window (no main-window
-fallback). Windows checks foreground and hit-window handles, process
-ownership and the UIA runtime ID. A Win32-only hit or a cross-process
+fallback). Windows binds the hit child HWND and opaque UIA runtime ID
+inside the foreground process and root window. A Win32-only hit or a cross-process
 provider is insufficient. These identities are local and short-lived;
 they never enter SkyLink, the model prompt or the trace. They cannot detect
 every recycled ID or a change of data behind an unchanged control. Do not
 infer row identity across reordering. No HUD, MCP, ordinary Act goal or
 remote message opts into this mode.
+
+`ExecutorOutcome::button_progress` is local evidence, not a continuation
+token. It is absent for free-form tasks and requests that never bound.
+`delivered` counts successful injector returns, not proposals or UI effects.
+`remaining` counts outstanding steps in the caller's original order.
+`Some(0)` does not imply verification succeeded. `None` means dispatch
+was uncertain: reconcile with the application and never assume it is
+safe to retry. A pause or cancellation never grants a new action.
+
+`target_change` describes the pending step, not the entire task:
+
+- `Unavailable`: the target check failed, for example after movement.
+- `Replaced`: an identical-looking hit had a different object identity.
+  A new decision needs a frame newer than the mismatch and the original
+  object. The number of mismatches does not prove permanent loss.
+- `Retired`: the provider positively identified an invalid original
+  reference, so stop instead of requesting more observations. On macOS,
+  this requires `kAXErrorInvalidUIElement` on the retained object, not a
+  timeout. Providers without this evidence retain normal bounded recovery.
+
+Delivery clears the target diagnostic. If the host independently verifies
+the first effect and the user authorizes the outstanding action on a new
+object, start a **fresh session** for that one click, honoring the original
+minimum gap. Recheck the app and target and run Guardian again. Never
+rerun the original pair, rebind automatically or turn `remaining` into input.
 
 #### Visual controls
 

@@ -2243,7 +2243,8 @@ mod tests {
 
         mod button_sequence {
             use skydive_platform::{
-                AccessibilityId, ButtonSequence, ExecutorEvent, ExecutorOutcome,
+                AccessibilityId, ButtonProgress, ButtonSequence, ButtonTargetChange, ExecutorEvent,
+                ExecutorOutcome,
             };
 
             use super::*;
@@ -2257,12 +2258,17 @@ mod tests {
                 ReplaceWindow,
                 SwitchOnVerification,
                 ReplaceButton,
+                RetireButton,
+                RestoreButton,
+                ReuseRuntimeId,
+                MoveButton,
                 Uncertain,
             }
 
             struct Panel {
                 nodes: Vec<InteractiveNode>,
                 clicked: std::sync::atomic::AtomicBool,
+                replacement_checks: AtomicUsize,
                 after: AfterClick,
             }
 
@@ -2273,6 +2279,10 @@ mod tests {
                     x: f32,
                     y: f32,
                 ) -> Result<Option<InteractiveNode>, PlatformError> {
+                    if self.clicked.load(Ordering::Acquire) && self.after == AfterClick::MoveButton
+                    {
+                        return Ok(None);
+                    }
                     Ok(self
                         .nodes
                         .iter()
@@ -2331,11 +2341,24 @@ mod tests {
                         return Err(PlatformError::StaleTarget);
                     }
                     let replaced = self.clicked.load(Ordering::Acquire)
-                        && self.after == AfterClick::ReplaceButton;
-                    Ok(AccessibilityId::Runtime(vec![
-                        expected.bounds.x,
-                        i32::from(replaced),
-                    ]))
+                        && match self.after {
+                            AfterClick::ReplaceButton | AfterClick::RetireButton => true,
+                            AfterClick::RestoreButton => {
+                                self.replacement_checks.fetch_add(1, Ordering::Relaxed) < 2
+                            }
+                            _ => false,
+                        };
+                    let new_host = self.after == AfterClick::ReuseRuntimeId
+                        && self.clicked.load(Ordering::Acquire);
+                    Ok(AccessibilityId::Hosted {
+                        handle: 2 + usize::from(new_host),
+                        runtime_id: vec![expected.bounds.x, i32::from(replaced)],
+                    })
+                }
+
+                fn button_identity_retired(&self, original: &AccessibilityId) -> bool {
+                    self.after == AfterClick::RetireButton
+                        && matches!(original, AccessibilityId::Hosted { runtime_id, .. } if runtime_id.last() == Some(&0))
                 }
             }
 
@@ -2409,6 +2432,7 @@ mod tests {
                 let panel = Arc::new(Panel {
                     nodes,
                     clicked: std::sync::atomic::AtomicBool::new(false),
+                    replacement_checks: AtomicUsize::default(),
                     after,
                 });
                 let mut executor = ClientExecutor::new(
@@ -2570,6 +2594,7 @@ mod tests {
                     .await;
                     assert_eq!(events.len(), 1);
                     assert!(events[0].starts_with("click("));
+                    assert_eq!(result.button_progress.unwrap().remaining, Some(1));
                     assert_eq!(
                         result.status,
                         if after == AfterClick::Pause {
@@ -2598,6 +2623,7 @@ mod tests {
                     assert_eq!(events.len(), 1);
                     assert_eq!(result.status, ExecutorStatus::Failed);
                     assert_eq!(result.steps_executed, 1);
+                    assert_eq!(result.button_progress.unwrap().remaining, Some(0));
                 }
             }
 
@@ -2620,30 +2646,108 @@ mod tests {
             }
 
             #[tokio::test]
-            async fn an_identical_replacement_cannot_spend_the_second_click() {
-                let (result, events) = exercise(
-                    ButtonSequence {
-                        then: Some(("Advance", 10)),
-                        ..ONCE
-                    },
-                    vec![button("Advance", 800, 320)],
-                    &[
-                        &["click left 500,500"],
-                        &["sleep 50"],
-                        &["click left 550,500"],
-                        &["done \"Checked\""],
-                    ],
-                    AfterClick::ReplaceButton,
+            async fn stale_hits_and_identical_replacements_have_distinct_evidence() {
+                for (after, change) in [
+                    (AfterClick::MoveButton, ButtonTargetChange::Unavailable),
+                    (AfterClick::ReplaceButton, ButtonTargetChange::Replaced),
+                    (AfterClick::ReuseRuntimeId, ButtonTargetChange::Replaced),
+                ] {
+                    let (result, events) = exercise(
+                        ButtonSequence {
+                            then: Some(("Advance", 10)),
+                            ..ONCE
+                        },
+                        vec![button("Advance", 800, 320)],
+                        &[
+                            &["click left 500,500"],
+                            &["sleep 50"],
+                            &["click left 550,500"],
+                            &["done \"Checked\""],
+                        ],
+                        after,
+                    )
+                    .await;
+                    assert_eq!(events.len(), 1);
+                    assert_eq!(result.status, ExecutorStatus::Failed);
+                    assert_eq!(
+                        result.button_progress,
+                        Some(ButtonProgress {
+                            delivered: 1,
+                            remaining: Some(1),
+                            target_change: Some(change),
+                        })
+                    );
+                }
+            }
+
+            #[tokio::test]
+            async fn only_the_original_can_recover_without_a_new_request() {
+                let request = ButtonSequence {
+                    then: Some(("Next", 10)),
+                    ..ONCE
+                };
+                let nodes = vec![button("Advance", 320, 320), button("Next", 1280, 320)];
+                let batches: &[&[&str]] = &[
+                    &["click left 250,500"],
+                    &["sleep 50"],
+                    &["click left 750,500"],
+                    &["sleep 50"],
+                    &["click left 750,500"],
+                    &["sleep 50"],
+                    &["click left 750,500"],
+                    &["done \"Checked\""],
+                ];
+                let (restored, events) =
+                    exercise(request, nodes.clone(), batches, AfterClick::RestoreButton).await;
+                assert_eq!(restored.status, ExecutorStatus::Completed, "{restored:?}");
+                assert_eq!(events.len(), 2);
+                assert_eq!(
+                    restored.button_progress,
+                    Some(ButtonProgress {
+                        delivered: 2,
+                        remaining: Some(0),
+                        target_change: None,
+                    })
+                );
+
+                let (stopped, events, stats) = measure(
+                    request,
+                    nodes.clone(),
+                    batches,
+                    AfterClick::RetireButton,
+                    ExecutorConfig::default(),
                 )
                 .await;
+                assert_eq!(stopped.status, ExecutorStatus::Failed);
                 assert_eq!(events.len(), 1);
-                assert!(
-                    result
-                        .trace
-                        .iter()
-                        .any(|line| line.contains("not yet confirmed"))
+                assert_eq!(stats.requests, 3);
+                assert_eq!(
+                    stopped.button_progress,
+                    Some(ButtonProgress {
+                        delivered: 1,
+                        remaining: Some(1),
+                        target_change: Some(ButtonTargetChange::Retired),
+                    })
                 );
-                assert_eq!(result.status, ExecutorStatus::Failed);
+
+                let (new_request, events) = exercise(
+                    ButtonSequence {
+                        first: "Next",
+                        ..ONCE
+                    },
+                    nodes,
+                    &[
+                        &["click left 250,500"],
+                        &["click left 750,500"],
+                        &["done \"Checked\""],
+                    ],
+                    AfterClick::Stay,
+                )
+                .await;
+                assert_eq!(new_request.status, ExecutorStatus::Completed);
+                assert_eq!(events.len(), 1);
+                assert!(new_request.trace[0].contains(" -> ERR:"));
+                assert_eq!(new_request.button_progress.unwrap().delivered, 1);
             }
 
             #[tokio::test]
@@ -2658,6 +2762,7 @@ mod tests {
                 assert_eq!(events.len(), 1);
                 assert_eq!(result.status, ExecutorStatus::Failed);
                 assert!(result.summary.contains("dispatch uncertain"));
+                assert_eq!(result.button_progress.unwrap().remaining, None);
             }
 
             #[tokio::test]
@@ -2683,6 +2788,7 @@ mod tests {
                     .await;
                     assert_eq!(result.status, expected);
                     assert!(events.is_empty());
+                    assert!(result.button_progress.is_none());
                 }
             }
         }

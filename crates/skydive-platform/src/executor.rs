@@ -15,7 +15,7 @@ use skydive_proto::{
 use skydive_transport::ClientTransport;
 use tokio::sync::Notify;
 
-use crate::buttons::{ButtonPlan, ButtonSequence, ButtonWindow};
+use crate::buttons::{ButtonPlan, ButtonProgress, ButtonSequence, ButtonWindow};
 use crate::capture::{
     CapturedRgbaFrame, ComposedHit, MultiDisplayLayout, build_cursor_crop_payload,
     build_multi_display_frame_payload, current_unix_ms,
@@ -57,6 +57,8 @@ pub struct ExecutorOutcome {
     pub summary: String,
     /// Total atomic commands executed across all turns.
     pub steps_executed: usize,
+    /// Only set for a successfully bound explicit sequence. Not a retry instruction.
+    pub button_progress: Option<ButtonProgress>,
     /// Total wall-clock duration in milliseconds.
     pub duration_ms: u64,
     /// Latest captured verification frame (WebP bytes), if a capture provider is attached.
@@ -403,17 +405,26 @@ impl ClientExecutor {
         request: ButtonSequence<'_>,
         max_steps: u32,
     ) -> ExecutorOutcome {
-        let result = self
+        let started = Instant::now();
+        let mut plan = match self.bind_buttons(request) {
+            Ok(plan) => plan,
+            Err((status, reason)) => {
+                return self.finish_outcome(status, reason, 0, started, None, vec![], vec![]);
+            }
+        };
+        let mut result = self
             .run_inner(
                 transport,
                 &request.instruction(),
                 ExecutionMode::Act,
                 max_steps,
                 |_| {},
-                Some(request),
+                Some(&mut plan),
+                started,
             )
             .await;
         self.button_window = None;
+        result.button_progress = Some(plan.progress());
         result
     }
 
@@ -457,11 +468,19 @@ impl ClientExecutor {
         max_steps: u32,
         started_task: impl FnOnce(tokio::sync::mpsc::Sender<ClientEvent>),
     ) -> ExecutorOutcome {
-        self.run_inner(transport, goal, mode, max_steps, started_task, None)
-            .await
+        self.run_inner(
+            transport,
+            goal,
+            mode,
+            max_steps,
+            started_task,
+            None,
+            Instant::now(),
+        )
+        .await
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     async fn run_inner(
         &mut self,
         transport: &mut ClientTransport,
@@ -469,18 +488,12 @@ impl ClientExecutor {
         mode: ExecutionMode,
         max_steps: u32,
         started_task: impl FnOnce(tokio::sync::mpsc::Sender<ClientEvent>),
-        request: Option<ButtonSequence<'_>>,
+        mut buttons: Option<&mut ButtonPlan>,
+        started: Instant,
     ) -> ExecutorOutcome {
         const EVENT_ID: &str = "exec-ev-1";
         const SUBMISSION_ID: &str = "exec-sub-1";
 
-        let started = Instant::now();
-        let mut buttons = match request.map(|r| self.bind_buttons(r)).transpose() {
-            Ok(plan) => plan,
-            Err((status, reason)) => {
-                return self.finish_outcome(status, reason, 0, started, None, vec![], vec![]);
-            }
-        };
         self.button_window = buttons.as_ref().map(|plan| plan.window.clone());
         if let Some(logger) = &self.trace_logger {
             logger.write_record(TraceRecord {
@@ -1145,7 +1158,7 @@ impl ClientExecutor {
                                     &mut overlay_commands,
                                     observation.as_ref(),
                                     keyboard_focus,
-                                    buttons.as_ref(),
+                                    buttons.as_deref_mut(),
                                     &mut held,
                                     motion.as_deref_mut(),
                                     feedback.as_deref_mut(),
@@ -1200,7 +1213,7 @@ impl ClientExecutor {
                                         }
                                     }
                                     let applied_ms = current_unix_ms();
-                                    if let Some(plan) = &mut buttons
+                                    if let Some(plan) = buttons.as_deref_mut()
                                         && matches!(cmd, CommandBody::Click { .. })
                                     {
                                         plan.delivered(batch_seq, applied_ms);
@@ -1274,7 +1287,15 @@ impl ClientExecutor {
                                     },
                                 });
                             }
-                            Err(err) => {
+                            Err(mut err) => {
+                                if let (Some(plan), Some(provider)) =
+                                    (buttons.as_deref_mut(), self.accessibility.as_deref())
+                                    && !outside_sequence
+                                    && matches!(cmd, CommandBody::Click { .. })
+                                    && matches!(err, PlatformError::StaleTarget)
+                                {
+                                    err = plan.reject_target(provider);
+                                }
                                 if cmd.requires_visual_control()
                                     || motion.as_ref().is_some_and(|w| w.target.is_some())
                                 {
@@ -1701,7 +1722,7 @@ impl ClientExecutor {
         overlay_commands: &mut Vec<CommandBody>,
         observation: Option<&Observation>,
         keyboard_focus: Option<&PointerFocus>,
-        buttons: Option<&ButtonPlan>,
+        mut buttons: Option<&mut ButtonPlan>,
         held: &mut Option<HeldKey>,
         motion: Option<&mut MotionWindow>,
         feedback: Option<&mut VisualFeedback>,
@@ -1815,7 +1836,10 @@ impl ClientExecutor {
                     None
                 };
 
-                if buttons.is_some_and(|plan| hit_node.as_ref() != plan.expected()) {
+                if buttons
+                    .as_deref()
+                    .is_some_and(|plan| hit_node.as_ref() != plan.expected())
+                {
                     return Err(PlatformError::StaleTarget);
                 }
                 if self.config.click_pacing_enabled
@@ -1854,7 +1878,7 @@ impl ClientExecutor {
                 let current = self
                     .check_target(point_to_check, buttons.is_none().then_some(*button))
                     .await?;
-                if let Some(plan) = buttons {
+                if let Some(plan) = buttons.as_deref_mut() {
                     plan.check_hit(
                         self.accessibility
                             .as_deref()
@@ -1906,7 +1930,8 @@ impl ClientExecutor {
 
                 check_batch()?;
                 if let Err(err) = self.injector.click(*button, final_logical) {
-                    if buttons.is_some() {
+                    if let Some(plan) = buttons {
+                        plan.dispatch_uncertain();
                         return Err(PlatformError::InputInjection(format!(
                             "Button dispatch uncertain, not retrying: {err}"
                         )));
@@ -2842,6 +2867,7 @@ impl ClientExecutor {
             status,
             summary,
             steps_executed,
+            button_progress: None,
             duration_ms,
             final_frame_webp,
             overlay_commands,

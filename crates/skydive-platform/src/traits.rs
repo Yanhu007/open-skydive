@@ -18,6 +18,10 @@ pub enum PlatformError {
     Capture(String),
     #[error("desktop target changed or its previous activation is not yet confirmed")]
     StaleTarget,
+    #[error(
+        "original button identity expired; verify prior effects before authorizing a new request"
+    )]
+    ButtonRetired,
     #[error("foreground application or window changed or became unavailable")]
     WindowChanged,
     /// Accessibility / `UIAutomation` query failed.
@@ -53,6 +57,11 @@ pub enum AccessibilityId {
     },
     /// A provider's runtime ID, scoped to the identified window.
     Runtime(Vec<i32>),
+    /// A runtime ID whose native host can be replaced within the same top-level window.
+    Hosted {
+        handle: usize,
+        runtime_id: Vec<i32>,
+    },
     #[cfg(target_os = "macos")]
     Ax(crate::macos_accessibility::AxIdentity),
 }
@@ -142,6 +151,12 @@ pub trait AccessibilityProvider: Send + Sync {
         _expected: &InteractiveNode,
     ) -> Result<AccessibilityId, PlatformError> {
         Err(PlatformError::Unsupported("button identity"))
+    }
+
+    /// Only true if the original object is known to be permanently invalid.
+    /// An unavailable control, a timeout or a different hit is not proof.
+    fn button_identity_retired(&self, _original: &AccessibilityId) -> bool {
+        false
     }
 
     /// Fast `< 0.2 ms` query returning only the frontmost application name without traversing the UI tree.

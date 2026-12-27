@@ -22,6 +22,27 @@ pub struct ButtonSequence<'a> {
     pub then: Option<(&'a str, u32)>,
 }
 
+/// Local delivery evidence, never a grant to execute or repeat a click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ButtonProgress {
+    /// Successful injector returns, not confirmed application effects.
+    pub delivered: usize,
+    /// Undelivered steps in the caller's original order. Unknown after an injector error.
+    pub remaining: Option<usize>,
+    /// Evidence from checking the still-pending target, cleared on delivery.
+    pub target_change: Option<ButtonTargetChange>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ButtonTargetChange {
+    /// Geometry, pixels or hit metadata did not match. The object may return.
+    Unavailable,
+    /// A matching-looking control had a different accessibility identity.
+    Replaced,
+    /// The provider confirmed the original object can no longer be used.
+    Retired,
+}
+
 impl ButtonSequence<'_> {
     /// The planner sees a normal text instruction, not the local authorization state.
     pub fn instruction(&self) -> String {
@@ -76,9 +97,19 @@ struct Target {
     identity: AccessibilityId,
 }
 
+enum PendingCheck {
+    Unchecked,
+    Unavailable,
+    Replaced { observed_ms: u64 },
+    Retired,
+    UncertainDispatch,
+}
+
 pub(crate) struct ButtonPlan {
     pub window: Arc<ButtonWindow>,
     pending: std::vec::IntoIter<Arc<Target>>,
+    requested: usize,
+    check: PendingCheck,
     gap: Duration,
     last: Option<Receipt>,
 }
@@ -190,10 +221,43 @@ impl ButtonPlan {
                 generation,
                 identity,
             }),
+            requested: buttons.len(),
             pending: buttons.into_iter(),
+            check: PendingCheck::Unchecked,
             gap: Duration::from_millis(u64::from(request.then.map_or(0, |(_, ms)| ms))),
             last: None,
         })
+    }
+
+    pub fn progress(&self) -> ButtonProgress {
+        let pending = self.pending.len();
+        ButtonProgress {
+            delivered: self.requested - pending,
+            remaining: (!matches!(self.check, PendingCheck::UncertainDispatch)).then_some(pending),
+            target_change: match self.check {
+                PendingCheck::Unavailable => Some(ButtonTargetChange::Unavailable),
+                PendingCheck::Replaced { .. } => Some(ButtonTargetChange::Replaced),
+                PendingCheck::Retired => Some(ButtonTargetChange::Retired),
+                PendingCheck::Unchecked | PendingCheck::UncertainDispatch => None,
+            },
+        }
+    }
+
+    pub fn reject_target(&mut self, provider: &dyn AccessibilityProvider) -> PlatformError {
+        if let Some(target) = self.pending.as_slice().first()
+            && provider.button_identity_retired(&target.identity)
+        {
+            self.check = PendingCheck::Retired;
+            return PlatformError::ButtonRetired;
+        }
+        if matches!(self.check, PendingCheck::Unchecked) {
+            self.check = PendingCheck::Unavailable;
+        }
+        PlatformError::StaleTarget
+    }
+
+    pub fn dispatch_uncertain(&mut self) {
+        self.check = PendingCheck::UncertainDispatch;
     }
 
     pub fn accepts(
@@ -227,6 +291,7 @@ impl ButtonPlan {
             && generation == self.window.generation
             && decision_ms == Some(capture_ms)
             && Self::fresh(capture_ms)
+            && !matches!(self.check, PendingCheck::Replaced { observed_ms } if capture_ms <= observed_ms)
             && self.last.as_ref().is_none_or(|last| {
                 batch > last.batch
                     && capture_ms > last.applied_ms
@@ -248,7 +313,7 @@ impl ButtonPlan {
     /// Re-hit-test the actual dispatch point after pacing and the fresh capture.
     #[allow(clippy::cast_precision_loss)]
     pub fn check_hit(
-        &self,
+        &mut self,
         provider: &dyn AccessibilityProvider,
         (x, y): (f32, f32),
         generation: u64,
@@ -272,6 +337,11 @@ impl ButtonPlan {
             return Err(PlatformError::WindowChanged);
         }
         if provider.identify_button(&self.window.identity, (x, y), expected)? != target.identity {
+            // Only a later observation can recover the original. Repeated
+            // mismatches alone do not prove it has been destroyed.
+            self.check = PendingCheck::Replaced {
+                observed_ms: crate::current_unix_ms(),
+            };
             return Err(PlatformError::StaleTarget);
         }
         Ok(())
@@ -279,6 +349,7 @@ impl ButtonPlan {
 
     pub fn delivered(&mut self, batch: u64, applied_ms: u64) {
         self.pending.next().expect("click matched a pending button");
+        self.check = PendingCheck::Unchecked;
         self.last = Some(Receipt {
             batch,
             applied_ms,

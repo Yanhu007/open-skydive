@@ -384,6 +384,16 @@ Offline cold/warm labels denote order, not network connections.
   and path by task, with separate failures, cost and clock counts. Pair raw
   samples by scenario, seed and path before comparing; aggregate `summaries`
   alone are not matched cohorts.
+- On successful timed trials, `time_to_action_request` ends at the
+  decision that produced the first correct input, not necessarily the
+  first decision. It includes earlier waits and retries. `action_request_to_ready`
+  ends when the executor receives that mutation; it includes the runner,
+  transport and actor, not just model generation. `ready_to_first_action`
+  includes local preflight through the successful fixture hit.
+  `first_action_to_verification` is the remaining time to verified return.
+  The four intervals sum to `time_to_verified_completion` per sample,
+  not across independently calculated percentiles. Do not fabricate model
+  intervals for zero-model routing or unmatched request origins.
 - `control_to_fence_us` runs from local control submission to observing the cancellation
   watermark. It excludes VAD detection and remote transport. `local_ack` is successful
   executor return from a mutation, not batch settlement or a WebSocket round trip.
@@ -474,6 +484,28 @@ normalization. Retain checks before the last click, after rejected input
 and on scaled screens. Test visible results, pending work, unrelated
 changes and withdrawn receipts separately. Identical-request repeats
 estimate decision variability; they do not establish uncached cost.
+
+### Windows button identity self-test
+
+On an interactive Windows 11 desktop, from the repository root:
+
+```powershell
+cargo test -p skydive-platform --test windows_button_identity -- --ignored --nocapture
+cargo test -p skydive-lab --lib -- button_sequence
+```
+
+The first command opens two disposable Win32 panels in succession. Click
+**Identity marker** when prompted to activate each one, within 30 seconds.
+Keep the test window unobstructed. The probe reads UIA on a separate
+thread, checks the hit HWND and rejects a disabled control. Re-enabling
+must preserve identity. Replacing the child and then its top-level window
+must change the respective identities despite identical metadata. There
+is no model call, screenshot or synthetic desktop input. Require one
+native test to run and pass; a filtered or ignored test is not evidence.
+
+The second command runs isolated executor controls, including a simulated
+reused runtime ID on a different child. Real handle and runtime-ID reuse
+is not guaranteed by the first command. Neither command replaces G2.
 
 ---
 

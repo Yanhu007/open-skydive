@@ -549,11 +549,22 @@ fn finish_sample(
         }
         let origin = clocks.end.unwrap_or(0);
         if let Some(action) = first.checked_sub(origin) {
+            let completion = elapsed.max(confirmed);
             timings.insert("time_to_first_correct_action", action);
-            timings.insert(
-                "time_to_verified_completion",
-                elapsed.max(confirmed) - origin,
-            );
+            timings.insert("time_to_verified_completion", completion - origin);
+            timings.insert("first_action_to_verification", completion - first);
+            if let Some(ready) = state.action_ready
+                && let Some(local) = first.checked_sub(ready.received_us)
+            {
+                timings.insert("ready_to_first_action", local);
+                if let Some(request) = ready.request_us
+                    && let Some(before) = request.checked_sub(origin)
+                    && let Some(in_flight) = ready.received_us.checked_sub(request)
+                {
+                    timings.insert("time_to_action_request", before);
+                    timings.insert("action_request_to_ready", in_flight);
+                }
+            }
         }
     }
     let zero_model =
@@ -1041,6 +1052,7 @@ mod tests {
         assert!(!sample.clocks_us.contains_key("result_request"));
         assert!(!sample.passed);
         assert!(!sample.clocks_us.contains_key("time_to_verified_completion"));
+        assert!(!sample.clocks_us.contains_key("ready_to_first_action"));
         assert_eq!(sample.waits_on_result, 0);
     }
 
@@ -1049,6 +1061,19 @@ mod tests {
         let (sample, timings) = progress_replay(false).await;
         assert!(sample.passed);
         assert_eq!(sample.waits_on_result, 1);
+        let times = &sample.clocks_us;
+        assert_eq!(sample.decisions[2].applied_inputs, ["click"]);
+        assert_eq!(times["time_to_action_request"], sample.decisions[2].at_us);
+        assert_eq!(
+            times["time_to_action_request"]
+                + times["action_request_to_ready"]
+                + times["ready_to_first_action"],
+            times["time_to_first_correct_action"]
+        );
+        assert_eq!(
+            times["time_to_first_correct_action"] + times["first_action_to_verification"],
+            times["time_to_verified_completion"]
+        );
         let waits = sample.passive_waits;
         assert_eq!(timings, waits.iter().map(|w| w.timing).collect::<Vec<_>>());
         let mut counts = WaitCounts::default();
@@ -1239,5 +1264,7 @@ mod tests {
         .await;
         assert!(routed.passed);
         assert_eq!(routed.calls.requests, 0);
+        assert!(!routed.clocks_us.contains_key("action_request_to_ready"));
+        assert!(!routed.clocks_us.contains_key("time_to_action_request"));
     }
 }

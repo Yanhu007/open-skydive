@@ -22,6 +22,7 @@ type CFBooleanRef = *const c_void;
 type CFTypeID = usize;
 
 const K_AX_ERROR_SUCCESS: AXError = 0;
+const K_AX_ERROR_INVALID_UI_ELEMENT: AXError = -25_202;
 const K_AX_VALUE_CGPOINT_TYPE: u32 = 1;
 const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
@@ -105,11 +106,11 @@ impl Drop for OwnedCf {
     }
 }
 
-/// An owned AX reference used only for object equality, never for dispatch.
+/// An owned AX reference used only for identity and liveness, never for dispatch.
 pub struct AxIdentity(OwnedCf);
 
-// SAFETY: These retained AX references are immutable identity tokens. No
-// messaging or mutation is exposed; only CFEqual and CFRelease use them.
+// SAFETY: Retained AX references are immutable. Uses are limited to CFEqual,
+// a read-only AXRole lookup and CFRelease; no action or mutation is exposed.
 unsafe impl Send for AxIdentity {}
 unsafe impl Sync for AxIdentity {}
 
@@ -135,14 +136,20 @@ fn cf_str(s: &CStr) -> Option<OwnedCf> {
 }
 
 fn copy_ax_attr(el: AXUIElementRef, attr: &CStr) -> Option<OwnedCf> {
-    let key = cf_str(attr)?;
+    copy_ax_attr_result(el, attr).ok().flatten()
+}
+
+fn copy_ax_attr_result(el: AXUIElementRef, attr: &CStr) -> Result<Option<OwnedCf>, AXError> {
+    let Some(key) = cf_str(attr) else {
+        return Ok(None);
+    };
     let mut out: CFTypeRef = null();
     // SAFETY: `el` and `key` are valid non-null CF/AX references.
     let err = unsafe { AXUIElementCopyAttributeValue(el, key.as_ptr(), &raw mut out) };
     if err != K_AX_ERROR_SUCCESS {
-        return None;
+        return Err(err);
     }
-    OwnedCf::from_raw(out)
+    Ok(OwnedCf::from_raw(out))
 }
 
 fn cf_to_string(val: CFTypeRef) -> Option<String> {
@@ -415,6 +422,16 @@ impl AccessibilityProvider for MacOsAccessibilityProvider {
         }
         Self::check_focus(window)?;
         Ok(AccessibilityId::Ax(AxIdentity(hit)))
+    }
+
+    fn button_identity_retired(&self, original: &AccessibilityId) -> bool {
+        let AccessibilityId::Ax(AxIdentity(element)) = original else {
+            return false;
+        };
+        matches!(
+            copy_ax_attr_result(element.as_ptr(), c"AXRole"),
+            Err(K_AX_ERROR_INVALID_UI_ELEMENT)
+        )
     }
 
     fn frontmost_app_name(&self) -> Option<String> {
