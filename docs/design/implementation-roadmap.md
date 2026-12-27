@@ -196,21 +196,30 @@ request and a completion withheld by the server. Continue a verifier's read
 without an extra round of routine inference. The [paired live audit](../research/miniskydive-realtime-comparison.md#paired-live-result-audit)
 failed first pass and work per success. In the [frozen decision study](../research/miniskydive-realtime-comparison.md#which-evidence-helps-a-completion-decision)
 the apparent gain from more context did not transfer to the two document
-interfaces. Do not change the prompt, wait budget or image policy.
+interfaces. Keep the default prompt, wait budget and image policy.
 
 **Explicit repeats:** The [browser controls](../research/miniskydive-realtime-comparison.md#explicit-repeats-versus-retries)
 distinguished a retry from an intentional second activation when the host
 supplied the ordered targets. Keep this a separate Rust entry point. Do
 not infer permission from a natural-language keyword, a screenshot or a
-model response. The live single-click image regression prevents promotion.
+model response. [Binding the window and button objects](../research/miniskydive-realtime-comparison.md#button-identity-and-inspection-cost)
+prevented lookalike activations. The same experiment can omit an unscaled
+crop once no click remains. The live work gate still failed on a wide
+document. Do not extend this rule to ordinary `inspect` or scaled screens.
 
-**Next: check observation cost and transfer.** Hold target, gesture and
-post-click pixels fixed. Compare useful inspections with redundant crops
-on completed, ambiguous and still-pending work. Preserve timely user
-takeover and correct recovery. Recheck the final window guard with a live
-model and native AX/UIA before expanding the API, including same-name
-controls and window replacement. Keep the existing focus retest and
-dual-platform release gates open.
+**Next: recover without transferring authority.** Distinguish a temporary
+move from a lost object in the executor's outcome. Exercise fresh decisions
+after restoration, and a new trusted request for only the outstanding
+action when a control has acquired a new identity. Never automatically
+rebind it. Verify real foreground hits, window replacement, cancellation
+and focus on macOS and Windows, including UIA runtime-ID reuse.
+
+**Next performance comparison:** measure pre-input latency separately
+from verification. Interleave identical-request controls with the candidate
+on unseen tasks and require complete usage and both timing gates. Retain
+the [first live failure](../research/miniskydive-realtime-comparison.md#live-cost-and-decision-quality)
+even if a follow-up passes. The moving-surface and release gates below
+remain open.
 
 ### Visual reliability plan
 

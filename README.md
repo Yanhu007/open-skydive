@@ -257,8 +257,10 @@ The default image and prompt policies are unchanged.
 
 Rust hosts can opt into [one or two named button clicks](./docs/design/protocol-and-host-integration.md#explicit-button-sequences)
 when the user explicitly supplies the targets and order. The [browser comparison](./docs/research/miniskydive-realtime-comparison.md#explicit-repeats-versus-retries)
-found better count accuracy, not a general speedup. Free-form tasks do not
-enable repeats automatically.
+found better count accuracy, not a general speedup. [Object binding and
+inspection controls](./docs/research/miniskydive-realtime-comparison.md#button-identity-and-inspection-cost)
+blocked lookalike replacements but did not pass the live cost gate.
+Free-form tasks do not enable repeats or change their image policy.
 
 | Benchmark Suite | Scope | Verified Baseline (`gpt-6.1-terra`) |
 | --- | --- | --- |

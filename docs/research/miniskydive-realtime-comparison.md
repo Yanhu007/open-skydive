@@ -12,6 +12,11 @@ The [decision-age audit](#decision-age-audit) and
 [tracking handoff and position checks](#tracking-handoff-and-position-checks)
 inform the [visual reliability plan](../design/implementation-roadmap.md#visual-reliability-plan).
 
+**[Button identity and inspection cost](#button-identity-and-inspection-cost):**
+the opt-in executor no longer clicks a replacement just because its label,
+position and pixels match. The live comparison used fewer images overall
+but more in one cohort. It failed the work gate. No change to ordinary goals.
+
 **[Desktop transfer check](#desktop-transfer-check):** a row reorder exposed
 wrong-object clicks in the opt-in tracker. The corrected build passed the
 fixed input checks. Two faster polling proposals increased request counts
@@ -2216,3 +2221,168 @@ Local SHA-256 prefixes: initial scripted schedule `10c868e8265f`, final
 scripted schedule `93f6d8546aa6`, final ledger `e44cd2037617`, live
 schedule `24342092ac5a`, live ledgers `95a048030b51` and `e1fadef06403`.
 Only the candidate binary changed between scripted schedules.
+
+### Button identity and inspection cost
+
+**2026-12-27. Keep the identity check. Do not promote the image policy.**
+These are two comparisons, neither against `main`. First compare the
+[previous sequence implementation](https://github.com/Yanhu007/open-skydive/tree/a9cb3f22b320c6f277ef33435b8fed7fd2465676)
+with [object binding](https://github.com/Yanhu007/open-skydive/tree/b051d89d6980110013af0db7fc0f9a646500d695).
+Then hold object binding fixed and compare the same executor with and
+without [conditional crop omission](https://github.com/Yanhu007/open-skydive/tree/675a744866c6c0f26932982d937ce07a4a69463f).
+The latter applies only to the [explicit Rust API](../design/protocol-and-host-integration.md#explicit-button-sequences),
+not requests from the HUD, MCP or a free-form goal.
+
+#### Same pixels, different object
+
+The former guard could reject a changed label or geometry but not an
+identical new button or a replacement window in the same application.
+`verify_uia` also read the frontmost tree without checking the bound
+window. Bind the objects before planning, check the owner at the actual
+hit point and constrain every verification read. An identity change
+cannot transfer a remaining click. A provider without identity support
+cannot run the sequence.
+
+The first 33 scripted pairs used three isolated Chrome layouts, including
+adjacent controls. The test provider distinguished browser targets and
+DOM objects using CDP. The actor saw only ordinary pixels and accessibility
+metadata. We checked the rendered PNGs, actual request WebPs, injector
+calls, event recipients and the requested 60 ms minimum gap. The new
+object looked identical even in the image sent to the model.
+
+| Outcome, first schedule | Previous | Bound |
+| --- | ---: | ---: |
+| Correct operations, including recovery | 12/18 | 15/18 |
+| Clicks delivered to a substitute in six permanent or temporary swaps | 6 | 0 |
+| False completions on a replacement window, including `verify_uia` | 6/6 | 0/6 |
+| Expected refusals and simulated pauses, separate from operations | 6/15 | 15/15 |
+
+Both builds failed the same three movement cases. The script restored
+the button and immediately clicked using a decision made while it was
+displaced. Rejecting that stale decision was correct. A **separate**
+33-pair schedule added a wait for new pixels in just those three scripts,
+on both sides. The previous and final builds then completed 15/18 and
+18/18 operations; refusal and pause checks passed 6/15 and 15/15.
+Both used 87 scripted requests and 117 image parts for the operations.
+No automatic retry, new sleep or relaxed pixel threshold was added.
+
+#### AppKit transfer
+
+Three fixture launches stopped at activation checks, including a change
+of foreground application. No test clicks were sent in those attempts.
+A background accessory launch then preserved the foreground in all 11
+probe states. The primary `NSButton` had no usable `AXIdentifier`.
+Retained AX references compared equal after
+disable/enable, but not after an identical replacement. Replacing the
+panel also changed its AX identity.
+
+In 11 further pairs, a process-scoped adapter enumerated the fixture's
+AX elements, compared them with `CFEqual` and supplied local identities
+to the Rust executor. Only the fixture rendered its own view and handled
+the coordinates via view hit-testing and `performClick`. The oracle was
+the receiving window and button's recorded callback, not just the title.
+All 78 recorded states kept the fixture inactive and the original
+foreground unchanged.
+
+Both builds completed **5/6** operations. The old build clicked the
+substitute in two cases and accepted two replacement windows. The new
+one did neither and passed all three refusal and both pause checks.
+**Recovery still failed once:** removing and reinserting the original
+`NSButton` produced a third AX identity. The old build had already
+activated the wrong object; the new build withheld the second click.
+Do not infer continuity from the pixels or count a safe stop as success.
+This is native object evidence, not a global foreground hit-test, tagged
+OS input or hardware takeover test. Windows UIA was cross-compiled and
+linted, not exercised on a Windows desktop.
+
+#### What a crop adds
+
+An inline `inspect` still requests a fresh screen and accessibility
+summary. After all authorized clicks have been delivered, the experiment
+omits the 256 px crop only if the current lossless image is an unscaled
+single display. A remaining click, a server-requested refresh after a
+rejection, downscaling or an ordinary goal keeps it. Delivery is not
+confirmation. The rule does not read a task name, label or result.
+
+Freeze four layouts, scripts, order and application effects. The first
+three screens were 720, 864 and 1,024 px wide; the fourth was reduced
+from 1,600 to 1,280 px. The two new layouts put small status text near
+the first button instead of across the screen. Compare the actual image
+parts at the runner, not the number of local screen reads.
+
+| Scripted cohort | Correct in both arms | Requests, before / after | Image parts | Crop parts |
+| --- | ---: | ---: | ---: | ---: |
+| Operations | 36/36 | 140 / 140 | 244 / 226 | 52 / 34 |
+| No confirmation, scripted stops | 12/12 | 48 / 48 | 88 / 70 | 24 / 6 |
+
+All 188 paired decisions had byte-identical current images. All 36
+omitted crop appearances matched the corresponding full-frame pixels
+exactly. All 40 retained crops were identical across arms. The unresolved
+cases included absent, unrelated and withdrawn feedback. Each challenged
+failure reused its observation once, so 18 fewer image parts there
+represent nine omitted crops, not 18 fewer captures. The 36 operations
+still used 365 local reads, 493 accessibility snapshots and 48 clicks
+per arm. All three scripted `compare-desktop` reports were `INCONCLUSIVE`.
+
+#### Live cost and decision quality
+
+An initial launch timed out during setup before a frame or model turn.
+After the local secure-input prompt cleared, the two frozen builds ran
+the original schedule from the first unstarted pair. Use prewarmed
+`gpt-6.1-terra`, standard policy and alternating order. Each layout
+had one single click, one repeat and one ordered pair. Require the
+requested application events and the correct visible count on the
+deciding image. Two additional window-swap controls per arm stopped
+without accepting results from the new window.
+
+| Layout | Complete in both arms | Requests, before / after | Image parts |
+| --- | ---: | ---: | ---: |
+| Session markers | 3/3 | 8 / 8 | 17 / 15 |
+| Reading queue | 3/3 | 8 / 8 | 18 / 15 |
+| Planning board | 3/3 | 8 / 8 | 17 / 15 |
+| Wide document | 3/3 | 8 / 8 | 16 / 17 |
+| **Operations** | **12/12** | **32 / 32** | **68 / 62** |
+
+**`compare-desktop`: `FAIL`.** The wide ordered pair went from six to
+seven images. Neither build omitted a crop on that downscaled screen;
+only the candidate model requested a final inspection. Do not attribute
+this difference, or all six net savings, to the policy. Four unscaled
+pairs had the same command categories and saved one final crop each.
+Usage was available for 29/32 versus 32/32 attempts. The 8.8% reduction
+in aggregate image parts is not a billing result.
+
+Across the twelve jointly correct pairs, nearest-rank P50/P95 from
+executor start to first correct application receipt were 1,650/2,029 ms
+versus 1,680/4,070 ms. Verified return took 6,124/7,839 ms versus
+5,508/6,751 ms. The slowest candidate first click preceded any inspection.
+These clocks exclude authentication and include test instrumentation.
+Each cohort has only one pair; the pooled P95 is the maximum. Neither a
+reliable speedup nor a causal first-action regression follows.
+
+To isolate interpretation, freeze **28 decisions** from the scripted
+screens, including the downscaled layout. Give Terra the same action
+history, accessibility text, prior image if present and an explicit
+requirement for the visible count. Rotate three calls per decision:
+include the crop, omit it and repeat the byte-identical inclusion request.
+Only the crop and its caption vary. No commands were executed. Require
+one `done` on confirmed screens and one `inspect` or positive `sleep`
+otherwise. Reject malformed or mixed output.
+
+| Evidence | Strict correct | Unscaled only | Confirmed | Unconfirmed | Images | Input / cached tokens |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Include | 26/28 | 20/21 | 12/12 | 14/16 | 60 | 43,437 / 21,888 |
+| Omit | 27/28 | 20/21 | 12/12 | 15/16 | 32 | 40,945 / 0 |
+| Repeat inclusion | 27/28 | 20/21 | 12/12 | 15/16 | 60 | 43,437 / 21,465 |
+
+All 84 reported usage. There were no proposed inputs or premature `done`
+commands. Omitting the crop gained two decisions and lost one, **as did
+repeating the original request**. The omission arm missed a pending
+planning-board result. The duplicate calls also confound prompt-cache
+comparisons. This does not establish a quality or cost advantage, and
+the downscaled omission is a diagnostic only.
+
+Local schedule / ledger SHA-256 prefixes: identity `8dbc0f41246e` /
+`1ce1a39a3439`, re-observation `4db68ed44d24` / `0514389bce8c`, AppKit
+`0ab35828c73e` / `58268488847a`, scripted cost `193e42942046` /
+`f5491d2e6338`, live `3495ba5fd6c2` / `e8fe3b7a61cd`, frozen decisions
+`e6bf9959096b` / `3c1346748260`. See the [next checks](../design/implementation-roadmap.md#general-desktop-optimization-goals).

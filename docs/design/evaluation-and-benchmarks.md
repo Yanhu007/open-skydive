@@ -460,6 +460,21 @@ separate negative controls, not in the successful-task denominator. Keep
 scripted and live runs separate; the [browser study](../research/miniskydive-realtime-comparison.md#explicit-repeats-versus-retries)
 is diagnostic, not a native comparison against `main`.
 
+For [object and image controls](../research/miniskydive-realtime-comparison.md#button-identity-and-inspection-cost),
+compare two explicit sequences. Replace the button or its window while
+preserving app, label, geometry and pixels. Check the receiving object,
+not just its text. Exercise `verify_uia` as well as `done`. Restore the
+original with and without a new observation; distinguish a retained
+object from a new accessibility identity after reattachment.
+
+Then keep identity checks fixed and count actual `input_image` parts.
+Match each current WebP to the rendered pixels, including downscaling.
+For an omitted crop compare the exact native rectangle after coordinate
+normalization. Retain checks before the last click, after rejected input
+and on scaled screens. Test visible results, pending work, unrelated
+changes and withdrawn receipts separately. Identical-request repeats
+estimate decision variability; they do not establish uncached cost.
+
 ---
 
 ## 4. Local Development & Dual-OS Real-Device Evaluation Workflow
