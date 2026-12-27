@@ -111,6 +111,8 @@ pub enum ReasoningEffort {
     Low,
     /// Deep recovery tier after repeated failures or complex `inspect` trees.
     Medium,
+    /// Opt-in deliberation for planning or independent review.
+    High,
 }
 
 /// Drawing tool style for freehand `ink` strokes.

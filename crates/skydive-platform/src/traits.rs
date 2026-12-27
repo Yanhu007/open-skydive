@@ -1,6 +1,6 @@
 //! Cross-platform OS abstraction traits and deterministic simulated backend.
 
-use skydive_proto::{InteractiveNode, MouseButton, RectPx};
+use skydive_proto::{InteractiveNode, MouseButton, NackReason, RectPx};
 use thiserror::Error;
 
 use crate::capture::CapturedRgbaFrame;
@@ -10,6 +10,9 @@ use crate::magic_tag::SyntheticEventTag;
 /// Errors returned by OS platform backends.
 #[derive(Debug, Error)]
 pub enum PlatformError {
+    /// An in-flight gesture lost its input or display precondition.
+    #[error("input interrupted: {0:?}")]
+    Interrupted(NackReason),
     /// OS rejected or failed an input injection call.
     #[error("input injection failed: {0}")]
     InputInjection(String),
@@ -25,6 +28,15 @@ pub enum PlatformError {
     /// Feature is not supported on the current platform.
     #[error("unsupported on this platform: {0}")]
     Unsupported(&'static str),
+}
+
+/// One phase of a left-button drag in global logical coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DragEvent {
+    Press(f32, f32),
+    Move(f32, f32),
+    /// On cancellation release in place, never jump to the intended destination.
+    Release(Option<(f32, f32)>),
 }
 
 /// Snapshot of frontmost window & interactive accessibility controls.
@@ -52,6 +64,11 @@ pub trait InputInjector: Send + Sync {
 
     /// Performs a mouse click at the current or specified global logical coordinate.
     fn click(&self, button: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError>;
+
+    /// Dispatches a tagged drag phase. Cursor moves alone cannot implement a drag.
+    fn drag_event(&self, _event: DragEvent) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported("left-button drag"))
+    }
 
     /// Scrolls vertically (`dy`) and horizontally (`dx`).
     fn scroll(&self, dy: i32, dx: i32) -> Result<(), PlatformError>;

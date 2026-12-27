@@ -53,6 +53,7 @@ mod tests {
                 steer: true,
                 partial: false,
                 target_os: None,
+                max_steps: None,
             })
             .await
             .unwrap();

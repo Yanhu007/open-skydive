@@ -128,6 +128,7 @@ impl DesktopCommandHandle {
                 steer,
                 partial: false,
                 target_os: Some(std::env::consts::OS.to_owned()),
+                max_steps: None,
             })
             .await
             .map_err(|_| TransportError::Closed)
@@ -250,6 +251,7 @@ impl DesktopSessionController {
                 steer,
                 partial: false,
                 target_os: Some(std::env::consts::OS.to_owned()),
+                max_steps: None,
             })
             .await
     }

@@ -17,8 +17,8 @@ use crate::macos_accessibility::MacOsAccessibilityProvider;
 use crate::macos_capture::{CGPoint, MacOsDesktopCapture, MacOsDisplayTopology};
 use crate::magic_tag::SyntheticEventTag;
 use crate::traits::{
-    AccessibilityProvider, AccessibilitySnapshot, DisplayTopologyProvider, InputInjector,
-    PlatformError, ScreenCaptureProvider,
+    AccessibilityProvider, AccessibilitySnapshot, DisplayTopologyProvider, DragEvent,
+    InputInjector, PlatformError, ScreenCaptureProvider,
 };
 
 type CGEventRef = *mut c_void;
@@ -41,6 +41,7 @@ const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
 const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
 const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
 const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+pub(crate) const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
 const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
 const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
 
@@ -418,6 +419,23 @@ impl InputInjector for MacOsInputInjector {
         let ev = unsafe {
             CGEventCreateMouseEvent(src, K_CG_EVENT_MOUSE_MOVED, pt, K_CG_MOUSE_BUTTON_LEFT)
         };
+        release_source(src);
+        stamp_and_post(ev, self.tag)
+    }
+
+    fn drag_event(&self, event: DragEvent) -> Result<(), PlatformError> {
+        let (kind, at) = match event {
+            DragEvent::Press(x, y) => (K_CG_EVENT_LEFT_MOUSE_DOWN, Some((x, y))),
+            DragEvent::Move(x, y) => (K_CG_EVENT_LEFT_MOUSE_DRAGGED, Some((x, y))),
+            DragEvent::Release(at) => (K_CG_EVENT_LEFT_MOUSE_UP, at),
+        };
+        let pt = at.map_or_else(current_mouse_location, |(x, y)| CGPoint {
+            x: f64::from(x),
+            y: f64::from(y),
+        });
+        let src = create_event_source();
+        // SAFETY: Each phase uses a valid left-button event type and an owned source.
+        let ev = unsafe { CGEventCreateMouseEvent(src, kind, pt, K_CG_MOUSE_BUTTON_LEFT) };
         release_source(src);
         stamp_and_post(ev, self.tag)
     }
@@ -908,6 +926,10 @@ impl InputInjector for MacOsPlatform {
 
     fn click(&self, button: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError> {
         self.injector.click(button, at)
+    }
+
+    fn drag_event(&self, event: DragEvent) -> Result<(), PlatformError> {
+        self.injector.drag_event(event)
     }
 
     fn scroll(&self, dy: i32, dx: i32) -> Result<(), PlatformError> {

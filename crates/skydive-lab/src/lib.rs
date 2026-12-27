@@ -233,6 +233,7 @@ pub async fn run_local_sidecar_ttfa_benchmark() -> Duration {
             steer: false,
             partial: false,
             target_os: None,
+            max_steps: None,
         })
         .await
         .expect("send goal");
@@ -267,6 +268,14 @@ pub fn run_settlement_throughput_benchmark() -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use skydive_platform::{
+        AccessibilityProvider, AccessibilitySnapshot, CapturedRgbaFrame, ClientExecutor, DragEvent,
+        ExecutorConfig, ExecutorOutcome, ExecutorStatus, InputInjector, PlatformError,
+        ScreenCaptureProvider,
+    };
+    use skydive_proto::MouseButton;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     #[test]
     fn acceptance_benchmark_1_multi_dpi_grid_100_percent_hit_rate() {
@@ -419,101 +428,264 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct RecordingInjector {
+        events: Mutex<Vec<String>>,
+        released: Mutex<usize>,
+        drag: Mutex<Vec<DragEvent>>,
+        interrupt_on_move: Option<Arc<AtomicBool>>,
+        pressed: tokio::sync::Notify,
+    }
+    impl InputInjector for RecordingInjector {
+        fn event_tag(&self) -> SyntheticEventTag {
+            SyntheticEventTag::from_nonce(1)
+        }
+        fn move_cursor(&self, x: f32, y: f32) -> Result<(), PlatformError> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("move({x:.0},{y:.0})"));
+            Ok(())
+        }
+        fn click(&self, _b: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError> {
+            self.events.lock().unwrap().push(format!("click({at:?})"));
+            Ok(())
+        }
+        fn drag_event(&self, event: DragEvent) -> Result<(), PlatformError> {
+            self.drag.lock().unwrap().push(event);
+            if matches!(event, DragEvent::Press(..)) {
+                self.pressed.notify_one();
+            }
+            if matches!(event, DragEvent::Move(..))
+                && let Some(flag) = &self.interrupt_on_move
+            {
+                flag.store(true, Ordering::Release);
+            }
+            Ok(())
+        }
+        fn scroll(&self, _dy: i32, _dx: i32) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn inject_unicode_text(&self, text: &str) -> Result<(), PlatformError> {
+            self.events.lock().unwrap().push(format!("text({text})"));
+            Ok(())
+        }
+        fn press_key(&self, key: &str) -> Result<(), PlatformError> {
+            self.events.lock().unwrap().push(format!("press({key})"));
+            Ok(())
+        }
+        fn hotkey(&self, _keys: &[String]) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn release_all(&self) -> Result<(), PlatformError> {
+            *self.released.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct StaticCapture(AtomicU64);
+    impl ScreenCaptureProvider for StaticCapture {
+        fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+            Ok(CapturedRgbaFrame {
+                capture_ntp_ms: self.0.fetch_add(1, Ordering::Relaxed) + 1,
+                display_id,
+                width: 64,
+                height: 64,
+                rgba: vec![120u8; 64 * 64 * 4],
+            })
+        }
+    }
+
+    struct MockA11y {
+        app: String,
+        role: &'static str,
+    }
+    impl AccessibilityProvider for MockA11y {
+        fn element_at_point(
+            &self,
+            _x: f32,
+            _y: f32,
+        ) -> Result<Option<InteractiveNode>, PlatformError> {
+            Ok(Some(InteractiveNode {
+                role: self.role.to_owned(),
+                name: "OK".to_owned(),
+                bounds: RectPx {
+                    x: 956,
+                    y: 536,
+                    width: 10,
+                    height: 10,
+                },
+                enabled: true,
+                is_password: false,
+            }))
+        }
+        fn inspect_frontmost(&self) -> Result<AccessibilitySnapshot, PlatformError> {
+            Ok(AccessibilitySnapshot {
+                frontmost_app: self.app.clone(),
+                interactive_nodes: self.element_at_point(0.0, 0.0)?.into_iter().collect(),
+                ..AccessibilitySnapshot::default()
+            })
+        }
+    }
+
+    async fn run_gesture(
+        injector: Arc<RecordingInjector>,
+        role: &'static str,
+        gesture: CommandBody,
+    ) -> ExecutorOutcome {
+        let runner = ScriptedTurnRunner::new(vec![
+            vec![
+                gesture,
+                CommandBody::Text {
+                    content: "blind".into(),
+                },
+                CommandBody::Press {
+                    key: "Return".into(),
+                },
+            ],
+            vec![CommandBody::Text {
+                content: "confirmed".into(),
+            }],
+            vec![CommandBody::Done {
+                summary: "complete".into(),
+            }],
+        ]);
+        let (mut client, server) = in_memory_pair(32);
+        let task = tokio::spawn(
+            SessionActor::new(
+                SessionConfig::sidecar("gesture").with_instant_router(false),
+                server,
+                Arc::new(runner),
+            )
+            .run(),
+        );
+        let mapper = CoordinateMapper::new(vec![DisplayInfo {
+            id: 0,
+            origin_x: -1001,
+            origin_y: 0,
+            logical_width: 1001,
+            logical_height: 501,
+            scale_factor: 2.0,
+            is_primary: true,
+        }]);
+        let mut executor = ClientExecutor::new(
+            ExecutorConfig {
+                initial_settle_wait_ms: 0,
+                settle_poll_interval_ms: 1,
+                ..ExecutorConfig::default()
+            },
+            mapper,
+            injector.clone(),
+            Some(Arc::new(MockA11y {
+                app: "Editor".into(),
+                role,
+            })),
+            Some(Arc::new(StaticCapture::default())),
+        );
+        if let Some(flag) = &injector.interrupt_on_move {
+            executor = executor.with_human_interrupt_flag(Arc::clone(flag));
+        }
+        let outcome = executor
+            .run_goal(&mut client, "Edit a range", ExecutionMode::Act, 5)
+            .await;
+        client.send_event(ClientEvent::SessionStop).await.unwrap();
+        task.await.unwrap().unwrap();
+        outcome
+    }
+
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
-    async fn stage5_client_executor_multi_step_nack_and_human_yield() {
-        use std::sync::Mutex;
-        use std::sync::atomic::Ordering;
-
-        use skydive_platform::{
-            AccessibilityProvider, AccessibilitySnapshot, CapturedRgbaFrame, ClientExecutor,
-            ExecutorConfig, ExecutorStatus, InputInjector, PlatformError, ScreenCaptureProvider,
+    async fn drag_maps_both_endpoints_and_releases_in_place_on_takeover() {
+        let drag = CommandBody::Drag {
+            from: Point::new(100.0, 200.0),
+            to: Point::new(900.0, 800.0),
         };
-        use skydive_proto::MouseButton;
-
-        #[derive(Default)]
-        struct RecordingInjector {
-            events: Mutex<Vec<String>>,
-            released: Mutex<usize>,
-        }
-        impl InputInjector for RecordingInjector {
-            fn event_tag(&self) -> SyntheticEventTag {
-                SyntheticEventTag::from_nonce(1)
-            }
-            fn move_cursor(&self, x: f32, y: f32) -> Result<(), PlatformError> {
-                self.events
-                    .lock()
-                    .unwrap()
-                    .push(format!("move({x:.0},{y:.0})"));
-                Ok(())
-            }
-            fn click(&self, _b: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError> {
-                self.events.lock().unwrap().push(format!("click({at:?})"));
-                Ok(())
-            }
-            fn scroll(&self, _dy: i32, _dx: i32) -> Result<(), PlatformError> {
-                Ok(())
-            }
-            fn inject_unicode_text(&self, text: &str) -> Result<(), PlatformError> {
-                self.events.lock().unwrap().push(format!("text({text})"));
-                Ok(())
-            }
-            fn press_key(&self, key: &str) -> Result<(), PlatformError> {
-                self.events.lock().unwrap().push(format!("press({key})"));
-                Ok(())
-            }
-            fn hotkey(&self, _keys: &[String]) -> Result<(), PlatformError> {
-                Ok(())
-            }
-            fn release_all(&self) -> Result<(), PlatformError> {
-                *self.released.lock().unwrap() += 1;
-                Ok(())
-            }
+        let recorder = Arc::new(RecordingInjector::default());
+        let outcome = run_gesture(recorder.clone(), "Edit", drag.clone()).await;
+        assert_eq!(outcome.status, ExecutorStatus::Completed);
+        assert_eq!(*recorder.events.lock().unwrap(), ["text(confirmed)"]);
+        {
+            let events = recorder.drag.lock().unwrap();
+            assert_eq!(events.first(), Some(&DragEvent::Press(-901.0, 100.0)));
+            assert!(events.len() > 3);
+            assert_eq!(events[events.len() - 2], DragEvent::Move(-101.0, 400.0));
+            assert_eq!(
+                events.last(),
+                Some(&DragEvent::Release(Some((-101.0, 400.0))))
+            );
         }
 
-        struct StaticCapture;
-        impl ScreenCaptureProvider for StaticCapture {
-            fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
-                Ok(CapturedRgbaFrame {
-                    capture_ntp_ms: 42,
-                    display_id,
-                    width: 64,
-                    height: 64,
-                    rgba: vec![120u8; 64 * 64 * 4],
-                })
-            }
-        }
+        let interrupted = Arc::new(RecordingInjector {
+            interrupt_on_move: Some(Arc::new(AtomicBool::new(false))),
+            ..RecordingInjector::default()
+        });
+        let outcome = run_gesture(interrupted.clone(), "Edit", drag).await;
+        assert_eq!(outcome.status, ExecutorStatus::PausedByUser);
+        assert!(interrupted.events.lock().unwrap().is_empty());
+        assert!(matches!(
+            interrupted.drag.lock().unwrap().as_slice(),
+            [
+                DragEvent::Press(..),
+                DragEvent::Move(..),
+                DragEvent::Release(None)
+            ]
+        ));
+    }
 
-        struct MockA11y {
-            app: String,
+    #[tokio::test]
+    async fn cancelling_the_executor_during_a_drag_releases_the_button() {
+        let recorder = Arc::new(RecordingInjector::default());
+        let drag = CommandBody::Drag {
+            from: Point::new(50.0, 150.0),
+            to: Point::new(950.0, 850.0),
+        };
+        tokio::select! {
+            biased;
+            () = recorder.pressed.notified() => {}
+            _ = run_gesture(recorder.clone(), "Edit", drag) => panic!("drag never pressed"),
         }
-        impl AccessibilityProvider for MockA11y {
-            fn element_at_point(
-                &self,
-                _x: f32,
-                _y: f32,
-            ) -> Result<Option<InteractiveNode>, PlatformError> {
-                Ok(Some(InteractiveNode {
-                    role: "Button".to_owned(),
-                    name: "OK".to_owned(),
-                    bounds: RectPx {
-                        x: 956,
-                        y: 536,
-                        width: 10,
-                        height: 10,
-                    },
-                    enabled: true,
-                    is_password: false,
-                }))
-            }
-            fn inspect_frontmost(&self) -> Result<AccessibilitySnapshot, PlatformError> {
-                Ok(AccessibilitySnapshot {
-                    frontmost_app: self.app.clone(),
-                    ..AccessibilitySnapshot::default()
-                })
-            }
-        }
+        assert!(matches!(
+            recorder.drag.lock().unwrap().as_slice(),
+            [DragEvent::Press(..), DragEvent::Release(None)]
+        ));
+        assert!(recorder.events.lock().unwrap().is_empty());
+    }
 
+    #[tokio::test]
+    async fn native_menu_hit_holds_blind_input_and_its_tail_until_reobserved() {
+        for (role, click) in [
+            (
+                "AXMenuItem",
+                CommandBody::Click {
+                    button: MouseButton::Left,
+                    point: Some(Point::new(500.0, 500.0)),
+                },
+            ),
+            (
+                "MenuItem",
+                CommandBody::ClickElement {
+                    button: MouseButton::Left,
+                    element_id: 1,
+                },
+            ),
+        ] {
+            let recorder = Arc::new(RecordingInjector::default());
+            let outcome = run_gesture(recorder.clone(), role, click).await;
+            assert_eq!(outcome.status, ExecutorStatus::Completed);
+            let events = recorder.events.lock().unwrap();
+            assert!(events[0].starts_with("click("));
+            assert_eq!(&events[1..], ["text(confirmed)"]);
+            assert!(
+                outcome
+                    .trace
+                    .iter()
+                    .any(|line| line.contains("menu selection"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stage5_client_executor_multi_step_nack_and_human_yield() {
         let mapper = CoordinateMapper::new(vec![DisplayInfo {
             id: 0,
             origin_x: 0,
@@ -560,8 +732,9 @@ mod tests {
             Arc::clone(&injector) as Arc<dyn InputInjector>,
             Some(Arc::new(MockA11y {
                 app: "Excel".to_owned(),
+                role: "Button",
             })),
-            Some(Arc::new(StaticCapture)),
+            Some(Arc::new(StaticCapture::default())),
         );
         let outcome = executor
             .run_goal(&mut client, "Fill Q4", ExecutionMode::Act, 10)
@@ -604,13 +777,6 @@ mod tests {
 
     #[tokio::test]
     async fn out_of_range_normalized_coordinate_aborts_same_batch_text_injection() {
-        use std::sync::Mutex;
-
-        use skydive_platform::{
-            ClientExecutor, ExecutorConfig, ExecutorStatus, InputInjector, PlatformError,
-        };
-        use skydive_proto::MouseButton;
-
         #[derive(Default)]
         struct SpyInjector {
             typed: Mutex<Vec<String>>,

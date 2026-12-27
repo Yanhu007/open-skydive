@@ -21,7 +21,25 @@ use crate::capture::{
 use crate::coordinates::{CoordinateMapper, DisplayFrameFence, magnetic_snap_logical};
 use crate::settlement::SettlementDetector;
 use crate::trace_log::{SessionTraceLogger, TraceRecord, sanitize_command_for_log};
-use crate::traits::{AccessibilityProvider, InputInjector, PlatformError, ScreenCaptureProvider};
+use crate::traits::{
+    AccessibilityProvider, DragEvent, InputInjector, PlatformError, ScreenCaptureProvider,
+};
+
+// Dropping the executor future between drag samples must also release the button.
+struct HeldDrag<'a> {
+    injector: &'a dyn InputInjector,
+    active: bool,
+}
+
+impl Drop for HeldDrag<'_> {
+    fn drop(&mut self) {
+        if self.active
+            && let Err(error) = self.injector.drag_event(DragEvent::Release(None))
+        {
+            tracing::error!(%error, "Failed to release interrupted drag");
+        }
+    }
+}
 
 /// Terminal status returned by [`ClientExecutor::run_goal`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +158,7 @@ pub struct ClientExecutor {
     human_interrupted: Arc<AtomicBool>,
     ax_wakeup: Arc<Notify>,
     last_cursor_logical: (f32, f32),
+    menu_from_ms: Option<u64>,
     last_capture_ms: u32,
     last_encode_ms: u32,
     last_compacted_nodes: Vec<skydive_proto::InteractiveNode>,
@@ -182,6 +201,7 @@ impl ClientExecutor {
             human_interrupted: Arc::new(AtomicBool::new(false)),
             ax_wakeup: Arc::new(Notify::new()),
             last_cursor_logical: (0.0, 0.0),
+            menu_from_ms: None,
             last_capture_ms: 0,
             last_encode_ms: 0,
             last_compacted_nodes: Vec::new(),
@@ -295,6 +315,7 @@ impl ClientExecutor {
                 steer: false,
                 partial: false,
                 target_os: Some(std::env::consts::OS.to_owned()),
+                max_steps: Some(max_steps),
             })
             .await
         {
@@ -362,45 +383,79 @@ impl ClientExecutor {
                             );
                         }
 
-                        if let Err(stale_reason) = self.frame_fence.validate(upd.frame_generation) {
-                            nacked_current_batch = true;
-                            let _ = self.injector.release_all();
-                            if let Some(logger) = &self.trace_logger {
-                                logger.write_record(TraceRecord {
-                                    ts_unix_ms: current_unix_ms(),
-                                    session_id: String::new(),
-                                    turn: turns,
-                                    step: total_steps,
-                                    event: "nack".to_owned(),
-                                    dsl: Some(format!(
-                                        "stale_frame cmd_gen={} current_gen={}",
-                                        upd.frame_generation,
-                                        self.frame_fence.current_generation()
-                                    )),
-                                    frontmost_app: self.observe_frontmost_app(),
-                                    normalized_point: None,
-                                    mapped_logical: None,
-                                    snapped_logical: None,
-                                    ok: Some(false),
-                                    error: Some("stale display frame generation".to_owned()),
-                                    exec_ms: None,
-                                    stage_timings: None,
-                                });
+                        let exec_start = Instant::now();
+                        let mut frontmost_app = None;
+                        let mut focused_pw = false;
+                        let res = if let Err(error) =
+                            self.check_speculative_guards(upd.frame_generation)
+                        {
+                            Err(error)
+                        } else {
+                            if let Some(observer) = &self.command_observer {
+                                observer(&cmd);
                             }
-                            latest_webp = self.capture_and_push_frame(transport);
-                            let _ = transport
-                                .send_event(ClientEvent::ComputerInputNack {
-                                    batch_seq,
-                                    aborted_from_command_id: upd.id.clone(),
-                                    reason: stale_reason,
-                                })
-                                .await;
-                            break;
-                        }
-
-                        if let Some(nack_reason) = self.check_speculative_guards() {
+                            frontmost_app = self.observe_frontmost_app();
+                            focused_pw = self.is_focused_password();
+                            if mode == ExecutionMode::DryRun
+                                || (mode == ExecutionMode::Guide
+                                    && matches!(cmd, CommandBody::Drag { .. }))
+                            {
+                                match &cmd {
+                                    CommandBody::Inspect => {
+                                        self.send_inspect_result(&upd.id, transport).await;
+                                    }
+                                    CommandBody::Label { .. }
+                                    | CommandBody::Box { .. }
+                                    | CommandBody::Circle { .. }
+                                    | CommandBody::Line { .. }
+                                    | CommandBody::Arrow { .. }
+                                    | CommandBody::Platter { .. }
+                                    | CommandBody::Ink { .. }
+                                    | CommandBody::Clear => overlay_commands.push(cmd.clone()),
+                                    _ => {}
+                                }
+                                Ok(None)
+                            } else {
+                                self.execute_single_command(
+                                    &upd.id,
+                                    &cmd,
+                                    upd.input_video_capture_ntp_ms,
+                                    upd.frame_generation,
+                                    transport,
+                                    &mut overlay_commands,
+                                )
+                                .await
+                            }
+                        };
+                        if let Err(PlatformError::Interrupted(nack_reason)) = res {
                             nacked_current_batch = true;
+                            failed_batch_seq = Some(batch_seq);
                             let _ = self.injector.release_all();
+                            if nack_reason == NackReason::StaleFrame {
+                                if let Some(logger) = &self.trace_logger {
+                                    logger.write_record(TraceRecord {
+                                        ts_unix_ms: current_unix_ms(),
+                                        session_id: String::new(),
+                                        turn: turns,
+                                        step: total_steps,
+                                        event: "nack".to_owned(),
+                                        dsl: Some(format!(
+                                            "stale_frame cmd_gen={} current_gen={}",
+                                            upd.frame_generation,
+                                            self.frame_fence.current_generation()
+                                        )),
+                                        frontmost_app: self.observe_frontmost_app(),
+                                        normalized_point: None,
+                                        mapped_logical: None,
+                                        snapped_logical: None,
+                                        ok: Some(false),
+                                        error: Some("stale display frame generation".to_owned()),
+                                        exec_ms: None,
+                                        stage_timings: None,
+                                    });
+                                }
+                                latest_webp = self.capture_and_push_frame(transport);
+                            }
                             let _ = transport
                                 .send_event(ClientEvent::ComputerInputNack {
                                     batch_seq,
@@ -422,41 +477,7 @@ impl ClientExecutor {
                             break;
                         }
 
-                        let exec_start = Instant::now();
-                        if let Some(observer) = &self.command_observer {
-                            observer(&cmd);
-                        }
-                        let frontmost_app = self.observe_frontmost_app();
-                        let focused_pw = self.is_focused_password();
                         let dsl_line = sanitize_command_for_log(&cmd, focused_pw);
-                        let res = if mode == ExecutionMode::DryRun {
-                            match &cmd {
-                                CommandBody::Inspect => {
-                                    self.send_inspect_result(&upd.id, transport).await;
-                                    Ok(None)
-                                }
-                                CommandBody::Label { .. }
-                                | CommandBody::Box { .. }
-                                | CommandBody::Circle { .. }
-                                | CommandBody::Line { .. }
-                                | CommandBody::Arrow { .. }
-                                | CommandBody::Platter { .. }
-                                | CommandBody::Ink { .. }
-                                | CommandBody::Clear => {
-                                    overlay_commands.push(cmd.clone());
-                                    Ok(None)
-                                }
-                                _ => Ok(None),
-                            }
-                        } else {
-                            self.execute_single_command(
-                                &upd.id,
-                                &cmd,
-                                transport,
-                                &mut overlay_commands,
-                            )
-                            .await
-                        };
                         let exec_ms =
                             u32::try_from(exec_start.elapsed().as_millis()).unwrap_or(u32::MAX);
                         total_steps += 1;
@@ -593,46 +614,25 @@ impl ClientExecutor {
                     }
                     failed_batch_seq = None;
                     if batch_results.is_empty() {
-                        if consecutive_empty_turns < 2 {
-                            consecutive_empty_turns += 1;
-                            if let Some(frame) = self.capture_and_push_frame(transport) {
-                                latest_webp = Some(frame);
-                            }
-                            let reminder_id = format!("nudge-{turns}-{consecutive_empty_turns}");
-                            let reminder = "No action or `done` was emitted on the previous turn. \
-                                Inspect the current desktop screenshot: if any sub-goal of the user's request \
-                                is still incomplete, emit the next atomic DSL actions now; otherwise emit \
-                                `done \"<concise verified summary of all observed outcomes>\"`."
-                                .to_owned();
-                            if transport
-                                .send_event(ClientEvent::InputTextAppend {
-                                    client_event_id: reminder_id.clone(),
-                                    submission_id: reminder_id,
-                                    text: reminder,
-                                    mode,
-                                    steer: true,
-                                    partial: false,
-                                    target_os: None,
-                                })
-                                .await
-                                .is_ok()
-                            {
-                                continue;
-                            }
+                        // An empty settlement is not user steering. Steering
+                        // clears the goal's inventory and rejected claims.
+                        consecutive_empty_turns += 1;
+                        if consecutive_empty_turns > 2 {
+                            let _ = self.injector.release_all();
+                            return self.finish_outcome(
+                                ExecutorStatus::Failed,
+                                "Model stopped without emitting actions or an explicit done verification."
+                                    .to_owned(),
+                                total_steps,
+                                started,
+                                latest_webp,
+                                overlay_commands,
+                                trace,
+                            );
                         }
-                        let _ = self.injector.release_all();
-                        return self.finish_outcome(
-                            ExecutorStatus::Failed,
-                            "Model stopped without emitting actions or an explicit done verification."
-                                .to_owned(),
-                            total_steps,
-                            started,
-                            latest_webp,
-                            overlay_commands,
-                            trace,
-                        );
+                    } else {
+                        consecutive_empty_turns = 0;
                     }
-                    consecutive_empty_turns = 0;
                     let batch_exec_ms: u32 = batch_results
                         .iter()
                         .fold(0u32, |acc, r| acc.saturating_add(r.timing.exec_ms));
@@ -665,6 +665,9 @@ impl ClientExecutor {
                         });
                     }
                     if webp.is_some() {
+                        if self.menu_from_ms == Some(0) {
+                            self.menu_from_ms = None;
+                        }
                         latest_webp = webp;
                     }
                     let results = std::mem::take(&mut batch_results);
@@ -731,17 +734,24 @@ impl ClientExecutor {
         )
     }
 
-    fn check_speculative_guards(&self) -> Option<NackReason> {
+    fn check_input_frame(&self, generation: u64) -> Result<(), PlatformError> {
         if self.human_interrupted.load(Ordering::Acquire) {
-            return Some(NackReason::HumanTakeover);
+            return Err(PlatformError::Interrupted(NackReason::HumanTakeover));
         }
+        self.frame_fence
+            .validate(generation)
+            .map_err(PlatformError::Interrupted)
+    }
+
+    fn check_speculative_guards(&self, generation: u64) -> Result<(), PlatformError> {
+        self.check_input_frame(generation)?;
         if let (Some(expected), Some(a11y)) = (&self.config.expected_app, &self.accessibility)
             && let Some(app) = a11y.frontmost_app_name()
             && !app.eq_ignore_ascii_case(expected)
         {
-            return Some(NackReason::WindowChanged);
+            return Err(PlatformError::Interrupted(NackReason::WindowChanged));
         }
-        None
+        Ok(())
     }
 
     #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
@@ -749,9 +759,21 @@ impl ClientExecutor {
         &mut self,
         cmd_id: &str,
         cmd: &CommandBody,
+        capture_ms: u64,
+        generation: u64,
         transport: &ClientTransport,
         overlay_commands: &mut Vec<CommandBody>,
     ) -> Result<Option<Point>, PlatformError> {
+        // Only the native hit test knows what a coordinate click actually hit.
+        if let Some(before) = self.menu_from_ms {
+            if capture_ms > before {
+                self.menu_from_ms = None;
+            } else if cmd.replaces_selection() {
+                return Err(PlatformError::InputInjection(
+                    "input withheld after menu selection; check the selection on a fresh screen before editing".into(),
+                ));
+            }
+        }
         match cmd {
             CommandBody::Move { point } => {
                 if let Some((gx, gy)) = self.handle_composed_switch_or_map(*point)? {
@@ -844,6 +866,11 @@ impl ClientExecutor {
                     }
                 }
 
+                if *button == skydive_proto::MouseButton::Left
+                    && let Some(node) = &hit_node
+                {
+                    self.note_menu_item(node, capture_ms);
+                }
                 if self.config.background_first_dispatch
                     && *button == skydive_proto::MouseButton::Left
                     && let Some((gx, gy)) = final_logical
@@ -858,6 +885,9 @@ impl ClientExecutor {
             }
             CommandBody::ClickElement { button, element_id } => {
                 let node = self.resolve_indexed_element(*element_id)?;
+                if *button == skydive_proto::MouseButton::Left {
+                    self.note_menu_item(&node, capture_ms);
+                }
                 let cx = (node.bounds.x as f32) + (node.bounds.width as f32) * 0.5;
                 let cy = (node.bounds.y as f32) + (node.bounds.height as f32) * 0.5;
                 self.last_cursor_logical = (cx, cy);
@@ -876,6 +906,7 @@ impl ClientExecutor {
             }
             CommandBody::FocusElement { element_id } => {
                 let node = self.resolve_indexed_element(*element_id)?;
+                self.note_menu_item(&node, capture_ms);
                 let cx = (node.bounds.x as f32) + (node.bounds.width as f32) * 0.5;
                 let cy = (node.bounds.y as f32) + (node.bounds.height as f32) * 0.5;
                 self.last_cursor_logical = (cx, cy);
@@ -912,11 +943,7 @@ impl ClientExecutor {
                 Ok(None)
             }
             CommandBody::Drag { from, to } => {
-                let (fx, fy) = self.map_point(*from)?;
-                let (tx, ty) = self.map_point(*to)?;
-                self.injector.move_cursor(fx, fy)?;
-                self.injector.move_cursor(tx, ty)?;
-                self.last_cursor_logical = (tx, ty);
+                self.execute_drag(*from, *to, generation).await?;
                 Ok(None)
             }
             CommandBody::Scroll { dy, dx } => {
@@ -1111,6 +1138,58 @@ impl ClientExecutor {
             return Ok(Some(mapped));
         }
         Ok(Some(self.map_point(point)?))
+    }
+
+    fn note_menu_item(&mut self, node: &skydive_proto::InteractiveNode, capture_ms: u64) {
+        if matches!(node.role.as_str(), "AXMenuItem" | "MenuItem") {
+            self.menu_from_ms = Some(capture_ms.max(self.menu_from_ms.unwrap_or_default()));
+        }
+    }
+
+    async fn execute_drag(
+        &mut self,
+        from: Point,
+        to: Point,
+        generation: u64,
+    ) -> Result<(), PlatformError> {
+        const STEPS: u8 = 32;
+        if self.config.coord_mode == CoordMode::Normalized1000
+            && let Some(layout) = &self.multi_display_layout
+            && (from.x >= layout.active_norm_x1 || to.x >= layout.active_norm_x1)
+        {
+            return Err(PlatformError::InputInjection(
+                "drag endpoints must be on the active display, not the thumbnail strip".into(),
+            ));
+        }
+        let start = self.map_point(from)?;
+        let end = self.map_point(to)?;
+        let generation = if generation == 0 {
+            self.frame_fence.current_generation()
+        } else {
+            generation
+        };
+        self.check_input_frame(generation)?;
+        self.injector
+            .drag_event(DragEvent::Press(start.0, start.1))?;
+        let mut held = HeldDrag {
+            injector: self.injector.as_ref(),
+            active: true,
+        };
+        self.last_cursor_logical = start;
+        for step in 1..=STEPS {
+            self.check_input_frame(generation)?;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            self.check_input_frame(generation)?;
+            let t = f32::from(step) / f32::from(STEPS);
+            let x = start.0 + (end.0 - start.0) * t;
+            let y = start.1 + (end.1 - start.1) * t;
+            self.injector.drag_event(DragEvent::Move(x, y))?;
+            self.last_cursor_logical = (x, y);
+        }
+        self.check_input_frame(generation)?;
+        self.injector.drag_event(DragEvent::Release(Some(end)))?;
+        held.active = false;
+        Ok(())
     }
 
     fn map_point(&self, point: Point) -> Result<(f32, f32), PlatformError> {

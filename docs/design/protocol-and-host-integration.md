@@ -6,6 +6,58 @@
 
 To minimize Time-to-First-Action (TTFA) on Copilot `ws:/responses` (and HTTP/2 `POST /responses` fallback), `gpt-6.1-terra` outputs one atomic command per line. Every DSL command (**25 commands total**) has a 1-to-1 lossless bidirectional mapping to the structured JSON `CommandBody` AST transmitted over `SkyLink v1`.
 
+The model may precede actions with a single non-executable `#progress` JSON
+comment (`remaining`, `observed`, `barrier`, optional `outputs` count pair).
+It is consumed in the server, never dispatched to an executor. It is an
+untrusted report, not an instruction, an evaluator signal or proof of success.
+`outputs` means `[required, verified]` in consistent units (files, objects or
+entries). The required count must be positive and the verified count cannot
+exceed it. A later omission or smaller actor estimate does not erase an
+earlier scope. A scope change requests an independent count within the existing
+check budget. A smaller count alone cannot reduce a wider estimate. An
+explicit revised tally or an independent itemized shortfall can reconcile
+an actor estimate; an established inventory still takes precedence.
+A retry cannot retract outstanding work on the same observation. Steering
+resets the inventory without replenishing the advertised step budget.
+
+During a read-only delivery check, `done "inventory R V"` records a positive
+requested count and a visible count between zero and the request, both
+canonical decimal integers. This is internal to the reviewer, not a client
+command. Neither an inventory nor `done "on_track"` can complete the goal.
+A shortfall redirects the actor; a conflicting later count cannot silently
+redefine the required set. The reviewer receives no proposed count or action
+history. Only the original actor command, checked by Guardian, can be dispatched.
+
+The existing completion review uses `done "readback R V"` after an acknowledged
+save shortcut, substantial non-URL input (at least 32 trimmed UTF-8 bytes),
+an unresolved batch or a report of missing objects or outputs. The reviewer
+independently counts the requested results and the distinct results visible
+at the intended destination, in the same units
+as an inventory. For a single outcome both counts must be 1. A partial result
+updates the inventory without authorizing completion. A bare `verified` is
+insufficient. Other completion checks retain `done "verified N"` for a counted
+set and `done "verified"` for a directly visible, uncounted goal.
+
+For acknowledged substantial input followed immediately by Enter or Return,
+the submission screen is not an independent destination view. A full tally
+there is provisional, even during a progress check. A premature completion
+yields `unverified` and `terminal_held`, not `verified`. A provisional
+multi-item count survives an omitted actor report. The same input and its
+dependent tail are withheld on that view. Reveal the actual object or a
+read-only listing and check distinct results against the whole request. A
+replayed frame or a cursor blink cannot release the hold. The existing
+completion pass checks the new view; no new wire command is introduced.
+
+For an ordered list of at most 64 requested items, a partial inventory or
+read-back may specify the gaps, for example `done "inventory 4 2 missing 1,3"`
+or `done "readback 4 2 missing 1,3"`. The positions are 1-based in the user's
+list, **not** screen order. Use exactly `R - V` strictly increasing canonical
+decimal positions in range. A counted completion check may also report this
+partial read-back, never use it to complete a goal. Omit the suffix if the
+order or any position is uncertain; larger sets still use counts. Invalid
+lists cannot update the inventory or approve completion. A new inventory
+replaces the earlier positions, even if the new report is count-only.
+
 ### 1.1 Pointer, Keyboard, Native OS Fast-Path & Control Grammar
 
 | DSL Line Syntax | Semantics | Execution Notes |
@@ -83,13 +135,19 @@ Over HTTP/2 WebSocket (`/v1/skylink`) or local IPC stream, each binary frame use
 - `computer.label.updated`: `{ label_id, title }`
 - `computer.safety.started` / `computer.safety.finished`: `{ check_id, tier: 1 | 2, outcome: "allowed" | "blocked" | "confirm_required" | "cancelled", explanation }` *(Stage 10 planned: lightweight `click_pacing` advisory metadata for medium-risk targets)*
 - `computer.inspect.started`: `{ id, scope: "focused" | "frontmost_window" | "point" }`
-- `telemetry.frame`: `{ frame_id, capture_to_first_action_ms, ttft_ms, cached_input_tokens, input_tokens, output_tokens, stage_timings? }` *(Stage 10 planned `stage_timings`: 12-stage `AVASTiming`-style span breakdown anchored to `capture_ntp_ms`)*
+- `telemetry.frame`: `{ frame_id, capture_to_first_action_ms, ttft_ms, cached_input_tokens, input_tokens, output_tokens, stage_timings?, outcome_signals?, model_calls? }`. `outcome_signals` is an optional list of categorical observations (checkpoint, intervention, verification verdict, held terminal or recovery dispatch). It contains no file paths, screen contents or free-form model output. A dispatch is not a receipt, and a verification verdict is not a benchmark score.
+  - `model_calls` lists logical requests in order, including in-turn retries, for example `[{"role":"actor","effort":"low"},{"role":"completion","effort":"high"},{"role":"actor","effort":"medium"}]`. Roles are `actor`, `delivery`, `destination` and `completion`. Transport retries are not new logical requests. Missing metadata does not imply any particular model or effort.
+  - `input_held` indicates that the server withheld the proposed input and its dependent tail, not that earlier commands were undone. Selection shortcuts, drags, double-clicks and context-menu activation can all precede a replacement. The actor must check a new nonempty screen frame with a later `capture_ntp_ms` if the original frame was timestamped. A successful gesture receipt alone is insufficient. Only dispatched commands receive command IDs. A scope check about a separate file cannot produce terminal `verified` evidence.
+  - A read-only progress check can report `wrong_target` or `incomplete` without any terminal proposal. It cannot emit `verified` to clients. For completion checks, a displaced in-place edit or missing deliverable maps to `incomplete`; an unconfirmed count maps to `unverified`. These are not instructions to overwrite files or repeat mutations.
 - `memory.history.request` / `memory.attachment.request` *(Stage 11 planned)*: On-demand paginated local SQLite VFS history & chunked attachment (`<= 8 MiB`) retrieval for 100–500 step L3 workflows.
 - `error` / `session.closed`: `{ code, reason, message }`
 
 #### Client -> Server (`ClientEvent`)
-- `input.text.append`: `{ client_event_id, submission_id, text, mode: "act" | "guide", steer: bool }` (supports both initial goals and mid-flight steering!)
+- `input.text.append`: `{ client_event_id, submission_id, text, mode: "act" | "guide", steer: bool, max_steps?: u32 }`. The initial optional limit informs planning; clients enforce it and steering does not reset it.
 - `computer.command.results`: `{ batch_seq, settled_in_ms, results: [{ command_id, ok, snapped_point?, error?, timing }] }`
+  - Match the current batch and command IDs. A missing action receipt is unknown, or skipped after a preceding failure. Neither counts as success. Recheck the observed outcome before accepting completion; do not replay uncertain input automatically.
+  - A native menu item may only be identifiable at execution time. In that case an attempted replacement before the next observation gets a failed receipt, not `input_held`. A native drag remains one command; a physical interruption or display change aborts it with `computer.input.nack`.
+  - When an observation produces no commands, send an empty results list with the next observation, not a synthetic steering instruction. The native executor stops after three consecutive empty observations. A retry must not clear prior rejections, original references or output counts.
 - `computer.input.nack`: `{ batch_seq, aborted_from_command_id, reason: "human_takeover" | "window_changed" | "modal_detected" | "guardian_denied" | "stale_frame" }` *(used by `DisplayFrameFence` on cross-display generation mismatch)*
 - `computer.inspect.result`: `{ id, frontmost_app, window_bounds, focused_element, interactive_nodes[], ax_diff? }`
 - `computer.safety.decision`: `{ check_id, approved: bool, scope: "once" | "session" }`

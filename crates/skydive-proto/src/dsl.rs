@@ -190,6 +190,55 @@ pub enum CommandBody {
     Clear,
 }
 
+/// Primary editing modifier as spelled in the cross-platform DSL.
+pub fn primary_modifier(key: &str) -> bool {
+    matches!(
+        key,
+        "ctrl" | "control" | "cmd" | "command" | "cmdorctrl" | "meta"
+    )
+}
+
+impl CommandBody {
+    /// `press Ctrl+A` and `hotkey Ctrl+A` reach the same keyboard backend.
+    pub fn key_chord(&self) -> Option<String> {
+        match self {
+            Self::Press { key } => Some(key.to_ascii_lowercase()),
+            Self::Hotkey { keys } => Some(keys.join("+").to_ascii_lowercase()),
+            _ => None,
+        }
+    }
+
+    /// Input which can replace or delete a selection, as opposed to copying it.
+    pub fn replaces_selection(&self) -> bool {
+        let Some(chord) = self.key_chord() else {
+            return matches!(self, Self::Text { .. } | Self::TextElement { .. });
+        };
+        let (mods, key) = chord.rsplit_once('+').unwrap_or(("", &chord));
+        matches!(
+            key,
+            "backspace" | "delete" | "forwarddelete" | "del" | "enter" | "return" | "space"
+        ) || chord == "+"
+            || (matches!(mods, "" | "shift")
+                && (key.chars().count() == 1
+                    || matches!(
+                        key,
+                        "plus"
+                            | "minus"
+                            | "equal"
+                            | "slash"
+                            | "period"
+                            | "comma"
+                            | "decimal"
+                            | "add"
+                            | "subtract"
+                            | "multiply"
+                            | "divide"
+                    )))
+            || (matches!(key, "x" | "v") && mods.split('+').any(primary_modifier))
+            || (mods == "shift" && key == "insert")
+    }
+}
+
 /// Errors produced when parsing a DSL line.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum DslParseError {
@@ -426,14 +475,21 @@ impl DslLineStream {
 
     /// Appends a text delta chunk and returns all newly completed commands.
     pub fn push_chunk(&mut self, delta: &str) -> Vec<Result<CommandBody, DslParseError>> {
+        self.push_lines(delta, |line| parse_dsl_line(line).transpose())
+    }
+
+    /// Processes complete lines in order, including optional model-only comments.
+    pub fn push_lines<T>(
+        &mut self,
+        delta: &str,
+        mut parse: impl FnMut(&str) -> Option<T>,
+    ) -> Vec<T> {
         self.buffer.push_str(delta);
         let mut results = Vec::new();
         while let Some(newline_idx) = self.buffer.find('\n') {
             let line: String = self.buffer.drain(..=newline_idx).collect();
-            match parse_dsl_line(&line) {
-                Ok(Some(cmd)) => results.push(Ok(cmd)),
-                Ok(None) => {}
-                Err(err) => results.push(Err(err)),
+            if let Some(item) = parse(line.trim_end()) {
+                results.push(item);
             }
         }
         results

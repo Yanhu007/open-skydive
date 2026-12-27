@@ -17,7 +17,7 @@ use skydive_proto::{
 };
 use skydive_transport::{DEFAULT_CONTROL_CAPACITY, in_memory_pair};
 
-use crate::session::{SessionActor, SessionConfig};
+use crate::session::{SessionActor, SessionConfig, TurnPolicy};
 use crate::turn_runner::TurnRunner;
 
 /// Shared Axum router state.
@@ -25,13 +25,30 @@ use crate::turn_runner::TurnRunner;
 pub struct AppState {
     runner: Arc<dyn TurnRunner>,
     next_session_id: Arc<AtomicU64>,
+    model: String,
+    policy: TurnPolicy,
 }
 
 /// Builds the Axum router with `/healthz` and `/v1/skylink`.
 pub fn build_router(runner: Arc<dyn TurnRunner>) -> Router {
+    build_router_with_policy(
+        runner,
+        DEFAULT_COPILOT_MODEL.to_owned(),
+        TurnPolicy::default(),
+    )
+}
+
+/// Build a remote service with a single, operator-selected inference policy.
+pub fn build_router_with_policy(
+    runner: Arc<dyn TurnRunner>,
+    model: String,
+    policy: TurnPolicy,
+) -> Router {
     let state = AppState {
         runner,
         next_session_id: Arc::new(AtomicU64::new(1)),
+        model,
+        policy,
     };
     Router::new()
         .route("/healthz", get(healthz))
@@ -55,7 +72,8 @@ async fn handle_skylink_socket(socket: WebSocket, state: AppState) {
     let config = SessionConfig {
         session_id: format!("remote-{session_num}"),
         server_mode: ServerMode::Remote,
-        model: DEFAULT_COPILOT_MODEL.to_owned(),
+        model: state.model,
+        policy: state.policy,
         capabilities: SessionCapabilities::default(),
         enable_instant_router: false,
     };
