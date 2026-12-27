@@ -15,8 +15,9 @@ pub use auth::{
     StaticTokenProvider, TokenProvider,
 };
 pub use client::{
-    COPILOT_VISION_HEADER, CopilotClientError, CopilotResponsesClient, StreamedTurnItem,
-    WS_IDLE_KEEPALIVE_SECS, WS_MAX_IDLE_SECS,
+    COPILOT_VISION_HEADER, CopilotClientError, CopilotResponsesClient, InputTiming,
+    InputTimingObserver, InputTransport, StreamedTurnItem, WS_IDLE_KEEPALIVE_SECS,
+    WS_MAX_IDLE_SECS,
 };
 pub use device_auth::{
     DeviceCodePrompt, DevicePollStatus, GitHubDeviceAuthClient, HostLeaseFetcher,
@@ -429,11 +430,16 @@ mod tests {
         let accepts_srv = Arc::clone(&accepts);
 
         let srv = tokio::spawn(async move {
-            // Connection 1: accepts prewarm, then immediately closes on first request to simulate expiration.
+            // A partial delta from the expired socket must not time the replacement command.
             if let Ok((stream, _)) = listener.accept().await {
                 accepts_srv.fetch_add(1, Ordering::SeqCst);
                 let mut ws = accept_async(stream).await.unwrap();
                 let _ = ws.next().await;
+                ws.send(Message::Text(
+                    r#"{"type":"response.output_text.delta","delta":"press "}"#.into(),
+                ))
+                .await
+                .unwrap();
                 let _ = ws.close(None).await;
             }
             // Connection 2: serves the retried turn cleanly with DSL delta + completed usage.
@@ -442,7 +448,7 @@ mod tests {
                 let mut ws = accept_async(stream).await.unwrap();
                 let _ = ws.next().await;
                 ws.send(Message::Text(
-                    r#"{"type":"response.output_text.delta","delta":"move 100,200\n"}"#.into(),
+                    r#"{"type":"response.output_text.delta","delta":"move 100,200\npress Tab\npress Return\n"}"#.into(),
                 ))
                 .await
                 .unwrap();
@@ -460,7 +466,10 @@ mod tests {
             expires_at_unix_ms: u64::MAX,
             endpoint: Some(format!("http://{addr}")),
         }));
-        let client = CopilotResponsesClient::new(provider).unwrap();
+        let (observed, mut inputs) = tokio::sync::mpsc::unbounded_channel();
+        let client = CopilotResponsesClient::new(provider)
+            .unwrap()
+            .with_input_observer(Arc::new(move |t| observed.send(t).unwrap()));
         assert!(client.prewarm_ws().await.unwrap());
         assert!(client.is_ws_warm().await);
 
@@ -489,6 +498,12 @@ mod tests {
         assert!(saw_cmd);
         assert!(saw_completed);
         assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        let t = inputs.try_recv().unwrap();
+        assert_eq!(t.transport, InputTransport::NewWs);
+        assert_eq!(t.attempts, 2);
+        assert!(t.first_attempt < t.attempt && t.attempt <= t.first_text);
+        assert!(!t.from_tail);
+        assert!(inputs.try_recv().is_err());
         let _ = srv.await;
     }
 
@@ -577,14 +592,18 @@ mod tests {
             expires_at_unix_ms: u64::MAX,
             endpoint: Some(format!("http://{}", listener.local_addr().unwrap())),
         }));
-        let client = CopilotResponsesClient::new(provider).unwrap();
+        let (observed, mut inputs) = tokio::sync::mpsc::unbounded_channel();
+        let client = CopilotResponsesClient::new(provider)
+            .unwrap()
+            .with_input_observer(Arc::new(move |t| observed.send(t).unwrap()));
         let server = tokio::spawn(async move {
             let (first, _) = listener.accept().await.unwrap();
             let mut first = accept_async(first).await.unwrap();
             first.next().await.unwrap().unwrap();
             first
                 .send(Message::Text(
-                    r#"{"type":"response.output_text.delta","delta":"move 100,100\n"}"#.into(),
+                    r#"{"type":"response.output_text.delta","delta":"click left 100,100\n"}"#
+                        .into(),
                 ))
                 .await
                 .unwrap();
@@ -606,11 +625,13 @@ mod tests {
         let prefix = ConversationPrefix::new(DEFAULT_COPILOT_MODEL, "Move", ExecutionMode::Act);
         let bundle = TemporalVisionBundle::default();
         tokio::time::timeout(Duration::from_secs(3), async {
+            assert!(client.prewarm_ws().await.unwrap());
             let (tx, mut rx) = tokio::sync::mpsc::channel(4);
             tokio::select! {
                 result = client.stream_turn(&prefix, &bundle, tx) => panic!("unexpected end: {result:?}"),
                 item = rx.recv() => assert!(matches!(item, Some(StreamedTurnItem::Command(_)))),
             }
+            assert_eq!(inputs.try_recv().unwrap().transport, InputTransport::ReusedWs);
             assert!(!client.is_ws_warm().await);
             let (tx, mut rx) = tokio::sync::mpsc::channel(4);
             client.stream_turn(&prefix, &bundle, tx).await.unwrap();
@@ -624,6 +645,7 @@ mod tests {
                 Some(StreamedTurnItem::Completed { .. })
             ));
             assert!(client.is_ws_warm().await);
+            assert!(inputs.try_recv().is_err(), "a hover is not an input");
             server.await.unwrap();
         })
         .await

@@ -202,10 +202,22 @@ pub enum TurnPolicy {
     Adaptive,
 }
 
+/// Local actor boundaries for the first parsed mutation of a model attempt.
+/// A withheld proposal has no entry, even if a later command is allowed.
+#[derive(Debug, Clone, Copy)]
+pub struct InputDispatch {
+    pub batch_seq: u64,
+    pub received: Instant,
+    pub approved: Instant,
+}
+
 /// Counts model attempts, including retries that do not produce a client telemetry frame.
 /// An interrupted attempt can have no reported usage, even if it was billable.
 #[derive(Debug, Default, Serialize)]
 pub struct SessionMetrics {
+    /// Opt-in, same-process replay diagnostics. Never transmit monotonic instants.
+    #[serde(skip)]
+    pub input_dispatches: Option<Vec<InputDispatch>>,
     pub requests: usize,
     pub retries: usize,
     pub motion_refreshes: usize,
@@ -1302,6 +1314,7 @@ impl SessionActor {
             let mut saw_inspect = false;
             let mut saw_non_inspect = false;
             let mut saw_mutating_action = false;
+            let mut observe_first_input = metrics.input_dispatches.is_some();
             let mut passive_wait_sent = false;
             let mut awaiting_cue_followup = false;
             let mut saw_local_verify = false;
@@ -1397,6 +1410,12 @@ impl SessionActor {
                 };
                 match item {
                     StreamedTurnItem::Command(mut cmd) => {
+                        let received = if observe_first_input && cmd.mutates_desktop() {
+                            observe_first_input = false;
+                            Some(Instant::now())
+                        } else {
+                            None
+                        };
                         if observation_deadline.is_some() && saw_inspect {
                             continue;
                         }
@@ -1721,6 +1740,15 @@ impl SessionActor {
                                 }
                                 awaiting_cue_followup =
                                     matches!(cmd, CommandBody::KeyOnCue { hold_ms: None, .. });
+                                if let (Some(received), Some(dispatches)) =
+                                    (received, &mut metrics.input_dispatches)
+                                {
+                                    dispatches.push(InputDispatch {
+                                        batch_seq: self.batch_seq,
+                                        received,
+                                        approved: Instant::now(),
+                                    });
+                                }
                                 self.emit_ready_command(cmd, capture_ntp_ms, frame_generation)
                                     .await?;
                                 if awaiting_cue_followup {

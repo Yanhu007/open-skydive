@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use skydive_copilot::{
-    ConversationPrefix, CopilotResponsesClient, StreamedTurnItem, TemporalVisionBundle, standalone,
+    ConversationPrefix, CopilotResponsesClient, InputTransport, StreamedTurnItem,
+    TemporalVisionBundle, standalone,
 };
 use skydive_platform::speech::{
     FRAME_MS, RecognitionQueue, SpeechEvent, SpeechStream, Transcript, is_stop_directive,
@@ -273,6 +274,13 @@ impl WaitCounts {
 }
 
 #[derive(Debug, Serialize)]
+struct ActionSource {
+    transport: InputTransport,
+    attempts: usize,
+    from_tail: bool,
+}
+
+#[derive(Debug, Serialize)]
 pub struct Sample {
     platform: &'static str,
     input: &'static str,
@@ -291,6 +299,8 @@ pub struct Sample {
     decisions: Vec<Decision>,
     waits_on_result: usize,
     clocks_us: BTreeMap<&'static str, u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action_source: Option<ActionSource>,
     control_to_fence_us: Vec<u64>,
     passive_waits: Vec<ObservedWait>,
 }
@@ -342,7 +352,10 @@ fn start_actor(
         SessionConfig::sidecar("replay").with_instant_router(profile == Profile::InstantRouter);
     let actor = SessionActor::new(config, server, runner).with_turn_policy(profile.policy());
     tokio::spawn(async move {
-        let mut metrics = SessionMetrics::default();
+        let mut metrics = SessionMetrics {
+            input_dispatches: Some(Vec::new()),
+            ..SessionMetrics::default()
+        };
         let result = actor.run_with_metrics(&mut metrics).await;
         (result, metrics)
     })
@@ -360,7 +373,16 @@ async fn replay(
     let (mut transport, server) = in_memory_pair(32);
     let mut fence = transport.cancellation_watch();
     let world = Arc::new(World::new(case, seed, fence.clone()));
-    let upstream = client.map(|c| Arc::new(CopilotTurnRunner::new(c)) as Arc<dyn TurnRunner>);
+    let upstream = client.map(|client| {
+        let decisions = world.decisions.clone();
+        let started = world.started;
+        let client = client.with_input_observer(Arc::new(move |timing| {
+            if let Some(decision) = decisions.lock().expect("replay decisions").last_mut() {
+                decision.record_input(started, timing);
+            }
+        }));
+        Arc::new(CopilotTurnRunner::new(client)) as Arc<dyn TurnRunner>
+    });
     let actor_task = start_actor(&world, server, profile, upstream);
     let mut executor = isolated_executor(&world);
     let controls = TaskControls::default();
@@ -499,6 +521,56 @@ fn replay_clocks(
     timings
 }
 
+fn action_breakdown(
+    started: Instant,
+    ready: fixture::ActionReady,
+    calls: &SessionMetrics,
+    clocks: &mut BTreeMap<&'static str, u64>,
+) -> Option<ActionSource> {
+    let request = ready.request_us?;
+    let input = ready.input?;
+    let dispatch = calls
+        .input_dispatches
+        .as_ref()?
+        .iter()
+        .find(|d| d.batch_seq == ready.batch_seq)?;
+    // Subtract absolute readings on one clock, not rounded durations from
+    // completion telemetry. Cutoffs need not deliver a telemetry frame.
+    let at = |t: Instant| micros(t.duration_since(started));
+    let send = match input.transport {
+        InputTransport::HttpSse => "action_http_to_headers",
+        InputTransport::NewWs | InputTransport::ReusedWs => "action_ws_write",
+    };
+    let ends = [
+        ("action_prepare", at(input.first_attempt)),
+        ("action_prior_attempts", at(input.attempt)),
+        ("action_auth", at(input.authorized)),
+        ("action_transport_setup", at(input.sending)),
+        (send, at(input.sent)),
+        ("action_response_wait", at(input.response)),
+        ("action_response_to_text", at(input.first_text)),
+        ("action_text_to_input_delta", at(input.last_text)),
+        ("action_tail_wait", at(input.parsing)),
+        ("action_parse", at(input.parsed)),
+        ("action_actor_queue", at(dispatch.received)),
+        ("action_actor_checks", at(dispatch.approved)),
+        ("action_delivery", ready.received_us),
+    ];
+    if request > ends[0].1 || !ends.windows(2).all(|pair| pair[0].1 <= pair[1].1) {
+        return None;
+    }
+    let mut previous = request;
+    for (name, end) in ends {
+        clocks.insert(name, end - previous);
+        previous = end;
+    }
+    Some(ActionSource {
+        transport: input.transport,
+        attempts: input.attempts,
+        from_tail: input.from_tail,
+    })
+}
+
 fn finish_sample(
     world: &World,
     (profile, path): (Profile, &'static str),
@@ -512,6 +584,7 @@ fn finish_sample(
     let seed = world.seed;
     let state = world.snapshot();
     let mut timings = replay_clocks(world, &state, &clocks, elapsed);
+    let mut action_source = None;
     let decisions = std::mem::take(&mut *world.decisions.lock().expect("replay decisions"));
     let waits_on_result = state
         .passive_waits
@@ -563,6 +636,7 @@ fn finish_sample(
                 {
                     timings.insert("time_to_action_request", before);
                     timings.insert("action_request_to_ready", in_flight);
+                    action_source = action_breakdown(world.started, ready, &calls, &mut timings);
                 }
             }
         }
@@ -587,6 +661,7 @@ fn finish_sample(
         decisions,
         waits_on_result,
         clocks_us: timings,
+        action_source,
         control_to_fence_us: clocks.fences,
         passive_waits: state.passive_waits,
     }
@@ -854,6 +929,74 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[tokio::test]
+    async fn first_input_follows_the_serving_attempt_through_sse_fallback_and_tail_flush() {
+        use axum::http::{HeaderMap, StatusCode};
+        use skydive_copilot::{COPILOT_VISION_HEADER, StaticTokenProvider};
+        use skydive_proto::HostAuthLease;
+        use std::sync::atomic::AtomicUsize;
+
+        // Refuse the WS upgrade. An empty model reply retries on the same
+        // frame; a 503 retries inside the client, not in a third decision.
+        let posts = Arc::new(AtomicUsize::default());
+        let app = axum::Router::new().route(
+            "/responses",
+            axum::routing::post(move |headers: HeaderMap| {
+                let n = posts.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    assert_eq!(headers[COPILOT_VISION_HEADER], "true");
+                    let text = match n {
+                        0 => "",
+                        1 => return (StatusCode::SERVICE_UNAVAILABLE, String::new()),
+                        2 => "sleep 10\nclick left 250,500",
+                        _ => "done \"Checked\"",
+                    };
+                    let event =
+                        serde_json::json!({"type":"response.output_text.delta","delta":text});
+                    let body =
+                        format!("data: {event}\n\ndata: {{\"type\":\"response.completed\"}}\n\n");
+                    (StatusCode::OK, body)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = StaticTokenProvider::from_lease(HostAuthLease {
+            bearer_token: "test-lease".into(),
+            endpoint: Some(format!("http://{}", listener.local_addr().unwrap())),
+            expires_at_unix_ms: u64::MAX,
+            profile_generation: 1,
+        });
+        let client = CopilotResponsesClient::new(Arc::new(provider)).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let sample = replay(
+            Case::Ready,
+            42,
+            Profile::Standard,
+            Some(client),
+            "cold",
+            &Track::reference(Case::Ready, 42),
+        )
+        .await;
+        server.abort();
+        assert!(sample.passed, "{sample:?}");
+        assert_eq!((sample.calls.requests, sample.calls.retries), (3, 1));
+        let source = sample.action_source.as_ref().unwrap();
+        assert_eq!(source.transport, InputTransport::HttpSse);
+        assert_eq!(source.attempts, 3);
+        assert!(source.from_tail);
+        assert_eq!(sample.decisions[1].applied_inputs, ["click"]);
+        let t = &sample.clocks_us;
+        assert_eq!(t["time_to_action_request"], sample.decisions[1].at_us);
+        assert!(t["action_prior_attempts"] > 0);
+        assert!(t.contains_key("action_http_to_headers") && !t.contains_key("action_ws_write"));
+        let parts: u64 = t
+            .iter()
+            .filter(|(k, _)| k.starts_with("action_") && **k != "action_request_to_ready")
+            .map(|(_, us)| *us)
+            .sum();
+        assert_eq!(parts, t["action_request_to_ready"]);
+    }
+
+    #[tokio::test]
     async fn intermediate_feedback_is_not_an_actionable_cue() {
         let case = Case::Intermediate;
         let seed = 42;
@@ -1060,6 +1203,8 @@ mod tests {
     async fn repeated_waits_distinguish_a_stable_intermediate_screen_from_a_deadline() {
         let (sample, timings) = progress_replay(false).await;
         assert!(sample.passed);
+        assert!(sample.action_source.is_none());
+        assert!(!sample.clocks_us.contains_key("action_response_wait"));
         assert_eq!(sample.waits_on_result, 1);
         let times = &sample.clocks_us;
         assert_eq!(sample.decisions[2].applied_inputs, ["click"]);
@@ -1264,6 +1409,7 @@ mod tests {
         .await;
         assert!(routed.passed);
         assert_eq!(routed.calls.requests, 0);
+        assert!(routed.action_source.is_none());
         assert!(!routed.clocks_us.contains_key("action_request_to_ready"));
         assert!(!routed.clocks_us.contains_key("time_to_action_request"));
     }

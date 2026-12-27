@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use serde::Serialize;
-use skydive_copilot::{ConversationPrefix, CopilotClientError, TemporalVisionBundle};
+use skydive_copilot::{ConversationPrefix, CopilotClientError, InputTiming, TemporalVisionBundle};
 use skydive_platform::{
     CapturedRgbaFrame, DisplayInfo, ExecutorEvent, InputInjector, PlatformError,
     ScreenCaptureProvider, SyntheticEventTag, current_unix_ms,
@@ -151,6 +151,8 @@ pub(super) struct Decision {
     pub applied_inputs: Vec<&'static str>,
     #[serde(skip)]
     capture_ms: u64,
+    #[serde(skip)]
+    first_input: Option<InputTiming>,
 }
 
 impl Decision {
@@ -174,6 +176,17 @@ impl Decision {
             dispatched_inputs: Vec::new(),
             applied_inputs: Vec::new(),
             capture_ms: tail.capture_ntp_ms,
+            first_input: None,
+        }
+    }
+
+    pub fn record_input(&mut self, started: Instant, timing: InputTiming) {
+        // A cancelled worker can finish parsing after another attempt
+        // started on the same screen. Do not charge it to the replacement.
+        if timing.capture_ntp_ms == self.capture_ms
+            && micros(timing.started.duration_since(started)) >= self.at_us
+        {
+            self.first_input = Some(timing);
         }
     }
 }
@@ -195,8 +208,10 @@ fn mutation_kind(command: &CommandBody) -> Option<&'static str> {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ActionReady {
+    pub batch_seq: u64,
     pub request_us: Option<u64>,
     pub received_us: u64,
+    pub input: Option<InputTiming>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -270,7 +285,7 @@ impl World {
                     // The actor runs one request at a time. A retry may use the
                     // same screen; only the last attempt dispatched the command.
                     let mut decisions = self.decisions.lock().expect("replay decisions");
-                    let decision = decisions
+                    let mut decision = decisions
                         .last_mut()
                         .filter(|d| d.capture_ms == state.capture_ms);
                     let kind = update.command.as_ref().and_then(mutation_kind);
@@ -278,8 +293,10 @@ impl World {
                     // the fixture actually receives the first correct input.
                     if kind.is_some() && state.first_correct.is_none() {
                         state.action_ready = Some(ActionReady {
+                            batch_seq: *batch_seq,
                             request_us: decision.as_ref().map(|d| d.at_us),
                             received_us,
+                            input: decision.as_mut().and_then(|d| d.first_input.take()),
                         });
                     }
                     if let Some(decision) = decision {

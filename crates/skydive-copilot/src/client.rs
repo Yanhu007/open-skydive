@@ -1,5 +1,7 @@
 //! Warm HTTP/2 GitHub Copilot `/responses` streaming client.
 
+mod timing;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,6 +18,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_conf
 use crate::auth::{AuthError, CopilotAuthToken, TokenProvider};
 use crate::kv_cache::{ConversationPrefix, TemporalVisionBundle};
 use crate::sse::{ResponseUsage, SseEventParser, SseResponseEvent};
+pub use timing::{InputTiming, InputTimingObserver, InputTransport};
+use timing::{Probe, SendTiming, record_input};
 
 /// Required GitHub Copilot header whenever `/responses` payloads include `input_image` items.
 pub const COPILOT_VISION_HEADER: &str = "Copilot-Vision-Request";
@@ -91,6 +95,7 @@ pub struct CopilotResponsesClient {
     token_provider: Arc<dyn TokenProvider>,
     ws: Arc<Mutex<Option<PersistentWs>>>,
     prefer_ws: bool,
+    input_observer: Option<InputTimingObserver>,
 }
 
 impl std::fmt::Debug for CopilotResponsesClient {
@@ -117,7 +122,16 @@ impl CopilotResponsesClient {
             token_provider,
             ws: Arc::new(Mutex::new(None)),
             prefer_ws,
+            input_observer: None,
         })
+    }
+
+    /// Observe the first parsed mutation before enqueueing it, even if the
+    /// stream is later interrupted. The observer must not block.
+    #[must_use]
+    pub fn with_input_observer(mut self, observer: InputTimingObserver) -> Self {
+        self.input_observer = Some(observer);
+        self
     }
 
     /// Share request-scoped auth and the HTTP pool, but not a socket whose
@@ -225,6 +239,10 @@ impl CopilotResponsesClient {
         tail: &TemporalVisionBundle,
         tx: mpsc::Sender<StreamedTurnItem>,
     ) -> Result<(), CopilotClientError> {
+        let mut probe = self
+            .input_observer
+            .as_ref()
+            .map(|observer| Probe::new(observer, tail.capture_ntp_ms));
         let (mut payload, has_vision) = prefix.build_responses_payload(tail);
         let mut emitted_any = false;
 
@@ -233,7 +251,7 @@ impl CopilotResponsesClient {
             let had_warm = self.ws.lock().await.is_some();
             for ws_attempt in 0..=usize::from(had_warm) {
                 match self
-                    .stream_via_ws(&create, has_vision, &tx, &mut emitted_any)
+                    .stream_via_ws(&create, has_vision, &tx, &mut emitted_any, probe.as_mut())
                     .await
                 {
                     Ok(()) => return Ok(()),
@@ -251,7 +269,7 @@ impl CopilotResponsesClient {
 
         for attempt in 0..2 {
             match self
-                .stream_once(&payload, has_vision, &tx, &mut emitted_any)
+                .stream_once(&payload, has_vision, &tx, &mut emitted_any, probe.as_mut())
                 .await
             {
                 Ok(()) => return Ok(()),
@@ -324,13 +342,21 @@ impl CopilotResponsesClient {
         has_vision: bool,
         tx: &mpsc::Sender<StreamedTurnItem>,
         emitted_any: &mut bool,
+        probe: Option<&mut Probe<'_>>,
     ) -> Result<(), CopilotClientError> {
+        let mut timing = probe.map(Probe::attempt);
         let auth = self.token_provider.acquire_for_request().await?;
+        let authorized = Instant::now();
         let mut guard = self.ws.lock().await;
         let need_reconnect = guard
             .as_ref()
             .is_none_or(|c| !c.reusable(&auth, has_vision));
         let connect_start = Instant::now();
+        let transport = if need_reconnect {
+            InputTransport::NewWs
+        } else {
+            InputTransport::ReusedWs
+        };
         let transport_connect_ms = if need_reconnect {
             *guard = Some(Self::connect_ws(&auth, has_vision).await?);
             u32::try_from(connect_start.elapsed().as_millis()).unwrap_or(u32::MAX)
@@ -357,6 +383,12 @@ impl CopilotResponsesClient {
             }
         }
         conn.last_activity = Instant::now();
+        let send = SendTiming {
+            transport,
+            authorized,
+            sending: started,
+            sent: conn.last_activity,
+        };
 
         let mut dsl = DslLineStream::new();
         let mut ttft_ms: Option<u64> = None;
@@ -388,6 +420,9 @@ impl CopilotResponsesClient {
             conn.last_activity = Instant::now();
             match msg {
                 WsMessage::Text(txt) => {
+                    if let Some(timing) = &mut timing {
+                        timing.response();
+                    }
                     let Ok(val) = serde_json::from_str::<serde_json::Value>(txt.as_str()) else {
                         continue;
                     };
@@ -407,7 +442,12 @@ impl CopilotResponsesClient {
                                     );
                                     first_token_at = Some(Instant::now());
                                 }
-                                for parsed in dsl.push_chunk(delta) {
+                                if let Some(timing) = &mut timing {
+                                    timing.text(delta);
+                                }
+                                let lines = dsl.push_chunk(delta);
+                                record_input(&mut timing, &lines, &send, None);
+                                for parsed in lines {
                                     if first_line_ms.is_none() {
                                         first_line_ms = Some(
                                             u32::try_from(started.elapsed().as_millis())
@@ -483,7 +523,9 @@ impl CopilotResponsesClient {
         *guard = Some(conn);
         drop(guard);
 
+        let flush = timing.as_ref().map(|_| Instant::now());
         if let Some(tail_cmd) = dsl.finish() {
+            record_input(&mut timing, std::slice::from_ref(&tail_cmd), &send, flush);
             if first_line_ms.is_none() {
                 first_line_ms =
                     Some(u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX));
@@ -527,8 +569,11 @@ impl CopilotResponsesClient {
         has_vision: bool,
         tx: &mpsc::Sender<StreamedTurnItem>,
         emitted_any: &mut bool,
+        probe: Option<&mut Probe<'_>>,
     ) -> Result<(), CopilotClientError> {
+        let mut timing = probe.map(Probe::attempt);
         let auth = self.token_provider.acquire_for_request().await?;
+        let authorized = Instant::now();
         let url = format!("{}/responses", auth.endpoint().trim_end_matches('/'));
 
         let mut headers = HeaderMap::new();
@@ -557,13 +602,15 @@ impl CopilotResponsesClient {
         }
 
         let started = Instant::now();
-        let resp = self
-            .http
-            .post(&url)
-            .headers(headers)
-            .json(payload)
-            .send()
-            .await?;
+        let request = self.http.post(&url).headers(headers).json(payload);
+        let sending = Instant::now();
+        let resp = request.send().await?;
+        let send = SendTiming {
+            transport: InputTransport::HttpSse,
+            authorized,
+            sending,
+            sent: Instant::now(),
+        };
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
@@ -587,6 +634,11 @@ impl CopilotResponsesClient {
             })?
         {
             let chunk = chunk_res?;
+            if !chunk.is_empty()
+                && let Some(timing) = &mut timing
+            {
+                timing.response();
+            }
             let text = String::from_utf8_lossy(&chunk);
             for ev in sse.push_chunk(&text) {
                 match ev {
@@ -597,7 +649,12 @@ impl CopilotResponsesClient {
                             );
                             first_token_at = Some(Instant::now());
                         }
-                        for parsed in dsl.push_chunk(&delta) {
+                        if let Some(timing) = &mut timing {
+                            timing.text(&delta);
+                        }
+                        let lines = dsl.push_chunk(&delta);
+                        record_input(&mut timing, &lines, &send, None);
+                        for parsed in lines {
                             if first_line_ms.is_none() {
                                 first_line_ms = Some(
                                     u32::try_from(started.elapsed().as_millis())
@@ -624,7 +681,9 @@ impl CopilotResponsesClient {
             }
         }
 
+        let flush = timing.as_ref().map(|_| Instant::now());
         if let Some(tail_cmd) = dsl.finish() {
+            record_input(&mut timing, std::slice::from_ref(&tail_cmd), &send, flush);
             if first_line_ms.is_none() {
                 first_line_ms =
                     Some(u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX));
