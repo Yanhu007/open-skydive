@@ -12,6 +12,12 @@ The [decision-age audit](#decision-age-audit) and
 [tracking handoff and position checks](#tracking-handoff-and-position-checks)
 inform the [visual reliability plan](../design/implementation-roadmap.md#visual-reliability-plan).
 
+**[Recovery and late completion](#recovery-and-late-completion):**
+both builds completed 11/12 live tasks, but not the same eleven. The
+comparison failed first pass and work per success. A subsequent scripted
+fix rechecks an expired result without repeating the input. It has not
+demonstrated a live speedup.
+
 **[Button identity and inspection cost](#button-identity-and-inspection-cost):**
 the opt-in executor no longer clicks a replacement just because its label,
 position and pixels match. The live comparison used fewer images overall
@@ -2386,3 +2392,166 @@ Local schedule / ledger SHA-256 prefixes: identity `8dbc0f41246e` /
 `0ab35828c73e` / `58268488847a`, scripted cost `193e42942046` /
 `f5491d2e6338`, live `3495ba5fd6c2` / `e8fe3b7a61cd`, frozen decisions
 `e6bf9959096b` / `3c1346748260`. See the [next checks](../design/implementation-roadmap.md#general-desktop-optimization-goals).
+
+### Recovery and late completion
+
+**2026-12-27. Keep the safety changes opt-in. The live verdict is `FAIL`.**
+Compare [the previous executor](https://github.com/Yanhu007/open-skydive/tree/239d10f5203dd3e7503f73ba43d71ea564b74804)
+with the development build of [the identity and progress changes](https://github.com/Yanhu007/open-skydive/tree/b037660bc56ccaae571b6839996d0f20b53d41c8).
+The [subsequent completion fix](https://github.com/Yanhu007/open-skydive/tree/fd21b8f228cbd81259662cb878c70705d258c311)
+was tested separately, **not** in the live comparison. Neither comparison
+is against `main`. No policy keys off the fixture, task, label or score.
+
+#### When can the original action resume?
+
+Stopping after two conflicting hits lowered scripted requests from 42 to
+33 on six operations. It also lost **all three** late restorations: 3/3
+to 0/3 across the sound desk, reading queue and adjacent controls. All six
+expected refusals still passed. `compare-desktop` rejected the change.
+A conflict count says nothing about whether the original object can return.
+
+Instead, require a decision on newer pixels and the original object. Stop
+early only on positive evidence that the original reference is invalid.
+The [local receipt](../design/protocol-and-host-integration.md#explicit-button-sequences)
+counts successful injector returns, not application effects. A lost return
+leaves the remaining count unknown. Neither a count nor a new object grants
+permission to click. A caller can check prior effects and obtain a fresh
+authorization for just the outstanding step.
+
+The first browser run stopped after seven pairs: the fixture could mistake
+a newly authorized object for the retired one. Keep those records separate.
+Track retirement by the removed object's CDP ID, not by a page-wide flag.
+Repeat the same frozen schedule from the beginning. Check application
+callbacks, receiving objects, the 60 ms minimum gap and actual request
+images independently of the executor's progress report.
+
+| Isolated browser, three layouts | Previous | Candidate |
+| --- | ---: | ---: |
+| Completed operations, including three ordinary goals | 24/24 | 24/24 |
+| Requests / image parts on operations | 129 / 171 | 129 / 171 |
+| Expected refusals | 18/21 | 21/21 |
+| Simulated takeover or steering stops | 6/6 | 6/6 |
+| Separate one-step authorizations | 3/3 | 3/3 |
+
+The three missed refusals were clicks on a different host with a simulated
+reused runtime ID. Binding the hit HWND as well as the UIA ID blocked all
+three. This does not cover simultaneous reuse of both identifiers. On all
+three lost-receipt controls the fixture received one click; the candidate
+reported zero confirmed deliveries, unknown remaining steps and did not
+retry. Across the 51 primary trials the baseline used 243 requests and
+315 image parts, the candidate 213 and 270. Three separate one-step grants
+added 12 decisions and 18 image parts per arm. The operation-only
+verdict was `INCONCLUSIVE`; negative controls are not successful tasks.
+
+In a separate 12-state AppKit probe the retained AX object's role remained
+readable during movement, disablement and label ambiguity. Removal produced
+`kAXErrorInvalidUIElement` (-25202), even after the same `NSButton` was
+reattached. A timeout is not this error. In 12 paired scripts both builds
+completed **5/7** operations and correctly stopped in all five negative
+controls. Both reattachments lost their original identity. The candidate
+stopped after three requests instead of six in each case. Two separate
+one-step grants per arm then completed the intended callbacks, not the
+original attempts. Primary requests / images were 49 / 63 versus 42 / 51;
+the new grants added 8 / 12 per arm. All 88 distinct recorded panel states
+kept the fixture inactive and the foreground unchanged. These were AX
+reads of the fixture and panel callbacks, not global injection or physical
+takeover. The [Windows probe](../design/evaluation-and-benchmarks.md#windows-button-identity-self-test)
+was type-checked and linted for `x86_64-pc-windows-gnu`, **not run on a
+Windows desktop**.
+
+#### Where the first correct action waited
+
+Freeze three new layouts (print studio, track notes, catalog), each with
+a single click, repeat, ordered pair and reversed pair. Rotate six orders
+of baseline, candidate and a repeat of the baseline executable. Use
+prewarmed Terra, standard policy and isolated Chrome. First request hashes
+matched within each group; subsequent histories could differ. One repeat
+timed out at 150 seconds before a frame or decision. Preserve that row and
+continue from the next group, without rerunning the first two arms.
+
+| Live arm | Completed / scheduled | Requests | Images | Usage reports | Application clicks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Previous | 11/12 | 34 | 68 | 30/34 | 21 |
+| Candidate | 11/12 | 33 | 66 | 31/33 | 21 |
+| Repeat previous | 11/12 (11 started) | 31 | 63 | 29/31 | 20 |
+
+All 35 started tasks delivered the requested events in order, with the
+correct visible count on the deciding screen. Neither failure was a missed
+click. The candidate lost the print studio single click; the baseline lost
+the reversed pair there. Their `done` commands arrived **8.664 s** and
+**8.154 s** after the respective requests, already beyond the eight-second
+frame limit. The gain cannot offset the loss. Catalog's ordered pair used
+6, 7 and 7 images respectively: both the candidate and the repeat requested
+a final inspection. This fails the work gate despite fewer images in total.
+Missing usage precludes a billing comparison.
+
+Nearest-rank P50 / P95 in ms, **ten common successes**. Start at the
+executor, excluding login and prewarm. Associate the action with the last
+matching request that actually produced the first application receipt.
+Earlier rejected proposals belong in the first interval.
+
+| Interval | Previous | Candidate | Repeat previous |
+| --- | ---: | ---: | ---: |
+| Start to relevant request | 176 / 12,541 | 184 / 191 | 177 / 195 |
+| Request to ready command | 2,340 / 6,953 | 2,557 / 3,910 | 2,127 / 3,339 |
+| Ready to application receipt | 94 / 121 | 92 / 105 | 100 / 108 |
+| **Start to first correct action** | **2,622 / 19,596** | **2,774 / 4,190** | **2,414 / 3,614** |
+| First action to verified return | 5,831 / 11,209 | 5,397 / 10,365 | 5,777 / 8,224 |
+| **Start to verified return** | **8,667 / 30,805** | **9,010 / 14,446** | **8,191 / 11,366** |
+
+The candidate's request-to-ready interval accounts for **91%** of total
+time to first action on these ten trials. It includes transport, inference
+and actor work, not just model generation. Local checks and dispatch account
+for 3%. One baseline track-notes repeat lost its first proposed click to
+expiry; the repeated baseline did not. Here P95 is the maximum and each
+cohort has one trial. Neither the shorter tail nor the slower medians
+establish a causal change. Do not shorten local safety checks to chase it.
+
+The [four replay intervals](../design/evaluation-and-benchmarks.md#matched-realtime-replay)
+also reconcile per sample in 30 text readiness and 29 standard timed
+model-path replays. Do not add percentiles. All 30 readiness and 36 standard
+trials passed in both builds with identical per-case work (100 requests /
+146 images and 110 / 199). Six stop controls and one zero-model route have
+no model intervals. Both offline comparisons were `INCONCLUSIVE`.
+
+#### Verify an expired result, never replay the action
+
+Once all authorized clicks have returned successfully, reject an otherwise
+valid but expired `done` and request a fresh inspection **once**. Require
+a new decision on a newly captured frame from the bound window. Keep the
+original deadline, step budget, final capture and cancellation checks.
+This changes neither ordinary tasks nor pending clicks.
+
+Use the same scripted decisions on three layouts, delaying selected
+terminals by 8,120 ms in real time. Count the first schedule as recorded:
+
+| Scripted outcome | Before | With recheck |
+| --- | ---: | ---: |
+| Timely completions | 3/3 | 3/3 |
+| Late terminal after one or two clicks | 0/6 | 5/6 |
+| Completion despite a proposed extra click | 0/1 | 1/1 |
+| **All intended operations** | **3/10** | **9/10** |
+| Requests / images on operations | 22 / 33 | 33 / 53 |
+| Expected stops, separately | 4/4 | 4/4 |
+| Requests / images on stops | 8 / 12 | 11 / 20 |
+
+The extra click was rejected, not dispatched. That rejection triggered
+its normal inspection, distinct from the one allowed for terminal expiry.
+A second expiry, an outstanding step and a window swap did not complete.
+On withdrawn feedback the scripted runner failed after reinspection; this
+does not prove a live model would interpret the screen correctly.
+
+On the last pair the candidate had two receipts but no new decision after
+requesting inspection. The baseline had no initial frame. Secure input was
+active at the subsequent check. A **separate** repeat of that pair with the
+same plan, binaries and order delivered exactly two events on each side.
+The baseline failed at expiry (4 requests / 6 images); the candidate
+finished on a new frame (5 / 8). Do not replace the original failures or
+call this a live recovery rate. `compare-desktop` was `INCONCLUSIVE`.
+
+Local schedule / ledger SHA-256 prefixes: rejected cutoff `0331baac444a` /
+`6c2a0b2a62d1`, interrupted fixture `ba1a4dacc071` / `8b153bd4f573`,
+corrected fixture `44f8c170b4f1` / `c7288f39b233`, AppKit `39858987905e` /
+`d7fa75cbe0c1`, live `4bae1dee517a` / `594eac316a9c` + `3592cea6df8e`,
+expiry `6992893c742f` / `c4732274714c`, separate repeat `9f24ff775372`.
+See the [next comparison](../design/implementation-roadmap.md#general-desktop-optimization-goals).

@@ -485,6 +485,20 @@ and on scaled screens. Test visible results, pending work, unrelated
 changes and withdrawn receipts separately. Identical-request repeats
 estimate decision variability; they do not establish uncached cost.
 
+For [recovery controls](../research/miniskydive-realtime-comparison.md#recovery-and-late-completion),
+keep successful operations, expected stops and new authorizations separate.
+Restore the original after several mismatches; separately invalidate its
+identity and offer the same label on a new object. Simulate an injector
+error **after** the callback. Check the event log even when the executor
+reports no confirmed delivery.
+
+Delay a scripted `done` beyond `MAX_TRACK_AGE_MS` after one and two clicks.
+Require a later capture from the bound window and a new decision. Challenge
+the refresh with another expiry, an extra click, an outstanding step, a
+window swap and withdrawn feedback. Count every request and image, not
+just the successful final decision. Keep interrupted attempts in the
+original ledger; a separate diagnostic repeat never replaces them.
+
 ### Windows button identity self-test
 
 On an interactive Windows 11 desktop, from the repository root:

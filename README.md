@@ -260,6 +260,10 @@ when the user explicitly supplies the targets and order. The [browser comparison
 found better count accuracy, not a general speedup. [Object binding and
 inspection controls](./docs/research/miniskydive-realtime-comparison.md#button-identity-and-inspection-cost)
 blocked lookalike replacements but did not pass the live cost gate.
+The [recovery study](./docs/research/miniskydive-realtime-comparison.md#recovery-and-late-completion)
+separates delivery from verification. An expired final decision can request
+one fresh observation, never another click. The live comparison before this
+fix lost one task and gained another; it did not establish a speedup.
 Free-form tasks do not enable repeats or change their image policy.
 
 | Benchmark Suite | Scope | Verified Baseline (`gpt-6.1-terra`) |

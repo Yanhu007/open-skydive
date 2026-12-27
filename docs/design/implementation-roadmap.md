@@ -207,19 +207,22 @@ prevented lookalike activations. The same experiment can omit an unscaled
 crop once no click remains. The live work gate still failed on a wide
 document. Do not extend this rule to ordinary `inspect` or scaled screens.
 
-**Next: recover without transferring authority.** Distinguish a temporary
-move from a lost object in the executor's outcome. Exercise fresh decisions
-after restoration, and a new trusted request for only the outstanding
-action when a control has acquired a new identity. Never automatically
-rebind it. Verify real foreground hits, window replacement, cancellation
-and focus on macOS and Windows, including UIA runtime-ID reuse.
+**Recovery without transferring authority.** The [recovery study](../research/miniskydive-realtime-comparison.md#recovery-and-late-completion)
+ruled out stopping after two mismatches. Report delivery and confirmed
+identity loss separately. Require a new trusted request for a new object.
+An expired final decision can request a new observation once, not a replay
+of the inputs. Verify foreground hits, cancellation, focus and restoration
+on macOS and Windows, including [UIA identity reuse](evaluation-and-benchmarks.md#windows-button-identity-self-test).
 
-**Next performance comparison:** measure pre-input latency separately
-from verification. Interleave identical-request controls with the candidate
-on unseen tasks and require complete usage and both timing gates. Retain
-the [first live failure](../research/miniskydive-realtime-comparison.md#live-cost-and-decision-quality)
-even if a follow-up passes. The moving-surface and release gates below
-remain open.
+**Next performance comparison:** the live candidate spent 91% of aggregate
+time to first correct action between the relevant request and the ready
+command on ten common successes. Split that interval into client, transport
+and generation time before changing any local wait. Compare the expiry fix
+with its parent and pinned `main` on new layouts, including timely responses,
+delayed results and corrections. Rotate a repeated baseline, count extra
+inspections and require complete usage and both timing gates. Neither the
+[previous work regression](../research/miniskydive-realtime-comparison.md#live-cost-and-decision-quality)
+nor the later first-pass failure is cleared by scripted recovery.
 
 ### Visual reliability plan
 
