@@ -18,8 +18,11 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_conf
 use crate::auth::{AuthError, CopilotAuthToken, TokenProvider};
 use crate::kv_cache::{ConversationPrefix, TemporalVisionBundle};
 use crate::sse::{ResponseUsage, SseEventParser, SseResponseEvent};
-pub use timing::{InputTiming, InputTimingObserver, InputTransport};
-use timing::{Probe, SendTiming, record_input};
+pub use timing::{
+    AttemptTiming, InputTiming, InputTimingObserver, InputTransport, RequestEnd, RequestTiming,
+    RequestTimingObserver,
+};
+use timing::{Probe, SendTiming, record_lines};
 
 /// Required GitHub Copilot header whenever `/responses` payloads include `input_image` items.
 pub const COPILOT_VISION_HEADER: &str = "Copilot-Vision-Request";
@@ -58,6 +61,9 @@ pub enum CopilotClientError {
     /// The provider sent `error` or `response.failed`, not a transport failure.
     #[error("upstream error event on the {0:?} response stream")]
     Upstream(ResponseTransport),
+    /// The consumer left before the response could be delivered. Never retry.
+    #[error("response receiver closed")]
+    ReceiverClosed,
     /// The response stream could not be established or ended unexpectedly.
     #[error("upstream stream error: {0}")]
     StreamError(String),
@@ -104,6 +110,7 @@ struct PersistentWs {
     profile_generation: u64,
     vision: bool,
     last_activity: Instant,
+    responses: u32,
 }
 
 impl PersistentWs {
@@ -123,6 +130,7 @@ pub struct CopilotResponsesClient {
     ws: Arc<Mutex<Option<PersistentWs>>>,
     prefer_ws: bool,
     input_observer: Option<InputTimingObserver>,
+    request_observer: Option<RequestTimingObserver>,
 }
 
 impl std::fmt::Debug for CopilotResponsesClient {
@@ -150,6 +158,7 @@ impl CopilotResponsesClient {
             ws: Arc::new(Mutex::new(None)),
             prefer_ws,
             input_observer: None,
+            request_observer: None,
         })
     }
 
@@ -158,6 +167,14 @@ impl CopilotResponsesClient {
     #[must_use]
     pub fn with_input_observer(mut self, observer: InputTimingObserver) -> Self {
         self.input_observer = Some(observer);
+        self
+    }
+
+    /// Observe call boundaries, including cancellation. The callback runs on
+    /// drop and must neither block nor panic. No payload or credential is retained.
+    #[must_use]
+    pub fn with_request_observer(mut self, observer: RequestTimingObserver) -> Self {
+        self.request_observer = Some(observer);
         self
     }
 
@@ -278,10 +295,31 @@ impl CopilotResponsesClient {
         tail: &TemporalVisionBundle,
         tx: mpsc::Sender<StreamedTurnItem>,
     ) -> Result<ResponseTransport, CopilotClientError> {
-        let mut probe = self
-            .input_observer
-            .as_ref()
-            .map(|observer| Probe::new(observer, tail.capture_ntp_ms));
+        let mut probe = Probe::new(self, tail.capture_ntp_ms);
+        // A silent upstream cannot notice a failed channel send. Drop the
+        // in-flight socket (and its pool guard) as soon as the receiver leaves.
+        let result = tokio::select! {
+            biased;
+            () = tx.closed() => Err(CopilotClientError::ReceiverClosed),
+            response = self.stream_request(prefix, tail, &tx, probe.as_mut()) => response,
+        };
+        if let Some(timing) = &mut probe {
+            timing.end = match &result {
+                Ok(_) => RequestEnd::Response,
+                Err(CopilotClientError::ReceiverClosed) => RequestEnd::ReceiverClosed,
+                Err(_) => RequestEnd::Error,
+            };
+        }
+        result
+    }
+
+    async fn stream_request(
+        &self,
+        prefix: &ConversationPrefix,
+        tail: &TemporalVisionBundle,
+        tx: &mpsc::Sender<StreamedTurnItem>,
+        mut probe: Option<&mut Probe<'_>>,
+    ) -> Result<ResponseTransport, CopilotClientError> {
         let (mut payload, has_vision) = prefix.build_responses_payload(tail);
         let mut emitted_any = false;
 
@@ -290,10 +328,19 @@ impl CopilotResponsesClient {
             let had_warm = self.ws.lock().await.is_some();
             for ws_attempt in 0..=usize::from(had_warm) {
                 match self
-                    .stream_via_ws(&create, has_vision, &tx, &mut emitted_any, probe.as_mut())
+                    .stream_via_ws(
+                        &create,
+                        has_vision,
+                        tx,
+                        &mut emitted_any,
+                        probe.as_deref_mut(),
+                    )
                     .await
                 {
                     Ok(()) => return Ok(ResponseTransport::WebSocket),
+                    Err(CopilotClientError::ReceiverClosed) => {
+                        return Err(CopilotClientError::ReceiverClosed);
+                    }
                     Err(err) if !emitted_any && ws_attempt == 0 && had_warm => {
                         tracing::debug!(error = %err, "pooled ws:/responses expired; retrying once with fresh socket");
                     }
@@ -308,7 +355,13 @@ impl CopilotResponsesClient {
 
         for attempt in 0..2 {
             match self
-                .stream_once(&payload, has_vision, &tx, &mut emitted_any, probe.as_mut())
+                .stream_once(
+                    &payload,
+                    has_vision,
+                    tx,
+                    &mut emitted_any,
+                    probe.as_deref_mut(),
+                )
                 .await
             {
                 Ok(()) => break,
@@ -371,6 +424,7 @@ impl CopilotResponsesClient {
             profile_generation: auth.profile_generation(),
             vision: has_vision,
             last_activity: Instant::now(),
+            responses: 0,
         })
     }
 
@@ -386,6 +440,9 @@ impl CopilotResponsesClient {
         let mut timing = probe.map(Probe::attempt);
         let auth = self.token_provider.acquire_for_request().await?;
         let authorized = Instant::now();
+        if let Some(timing) = &mut timing {
+            timing.authorized(authorized);
+        }
         let mut guard = self.ws.lock().await;
         let need_reconnect = guard
             .as_ref()
@@ -407,6 +464,10 @@ impl CopilotResponsesClient {
         // A dropped turn must drop its socket too. Only pool it again after the response
         // boundary, or a late delta could become the first command of the next turn.
         let mut conn = guard.take().expect("ws connection initialized");
+        let prior_ws_responses = Some(conn.responses);
+        if let Some(timing) = &mut timing {
+            timing.sending(transport, prior_ws_responses, started);
+        }
         match tokio::time::timeout(Duration::from_secs(30), conn.stream.send(create.clone())).await
         {
             Ok(Ok(())) => {}
@@ -422,8 +483,12 @@ impl CopilotResponsesClient {
             }
         }
         conn.last_activity = Instant::now();
+        if let Some(timing) = &mut timing {
+            timing.sent(conn.last_activity);
+        }
         let send = SendTiming {
             transport,
+            prior_ws_responses,
             authorized,
             sending: started,
             sent: conn.last_activity,
@@ -485,24 +550,18 @@ impl CopilotResponsesClient {
                                     timing.text(delta);
                                 }
                                 let lines = dsl.push_lines(delta, parse_turn_line);
-                                record_input(&mut timing, &lines, &send, None);
+                                record_lines(&mut timing, &lines, &send, None);
                                 for item in lines {
-                                    if matches!(item, StreamedTurnItem::Progress(_)) {
-                                        if tx.send(item).await.is_err() {
-                                            return Ok(());
-                                        }
-                                        continue;
-                                    }
-                                    if first_line_ms.is_none() {
-                                        first_line_ms = Some(
+                                    if !matches!(item, StreamedTurnItem::Progress(_)) {
+                                        first_line_ms.get_or_insert_with(|| {
                                             u32::try_from(started.elapsed().as_millis())
-                                                .unwrap_or(u32::MAX),
-                                        );
+                                                .unwrap_or(u32::MAX)
+                                        });
+                                        *emitted_any = true;
                                     }
-                                    *emitted_any = true;
-                                    if tx.send(item).await.is_err() {
-                                        return Ok(());
-                                    }
+                                    tx.send(item)
+                                        .await
+                                        .map_err(|_| CopilotClientError::ReceiverClosed)?;
                                 }
                             }
                         }
@@ -555,9 +614,13 @@ impl CopilotResponsesClient {
                 "ws stream ended before response.completed".to_owned(),
             ));
         }
+        conn.responses = conn.responses.saturating_add(1);
         *guard = Some(conn);
         drop(guard);
 
+        if let Some(timing) = &mut timing {
+            timing.usage(usage);
+        }
         let flush = timing.as_ref().map(|_| Instant::now());
         if let Some(tail_cmd) = dsl.finish() {
             if first_line_ms.is_none() {
@@ -569,8 +632,10 @@ impl CopilotResponsesClient {
                 Ok(cmd) => StreamedTurnItem::Command(cmd),
                 Err(e) => StreamedTurnItem::ParseError(e),
             };
-            record_input(&mut timing, std::slice::from_ref(&item), &send, flush);
-            let _ = tx.send(item).await;
+            record_lines(&mut timing, std::slice::from_ref(&item), &send, flush);
+            tx.send(item)
+                .await
+                .map_err(|_| CopilotClientError::ReceiverClosed)?;
         }
 
         let ttft_val = ttft_ms.unwrap_or(0);
@@ -586,15 +651,13 @@ impl CopilotResponsesClient {
             ..StageTimings::default()
         };
 
-        let _ = tx
-            .send(StreamedTurnItem::Completed {
-                ttft_ms: ttft_val,
-                usage,
-                stage_timings,
-            })
-            .await;
-
-        Ok(())
+        tx.send(StreamedTurnItem::Completed {
+            ttft_ms: ttft_val,
+            usage,
+            stage_timings,
+        })
+        .await
+        .map_err(|_| CopilotClientError::ReceiverClosed)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -609,6 +672,9 @@ impl CopilotResponsesClient {
         let mut timing = probe.map(Probe::attempt);
         let auth = self.token_provider.acquire_for_request().await?;
         let authorized = Instant::now();
+        if let Some(timing) = &mut timing {
+            timing.authorized(authorized);
+        }
         let url = format!("{}/responses", auth.endpoint().trim_end_matches('/'));
 
         let mut headers = HeaderMap::new();
@@ -639,13 +705,20 @@ impl CopilotResponsesClient {
         let started = Instant::now();
         let request = self.http.post(&url).headers(headers).json(payload);
         let sending = Instant::now();
+        if let Some(timing) = &mut timing {
+            timing.sending(InputTransport::HttpSse, None, sending);
+        }
         let resp = request.send().await?;
         let send = SendTiming {
             transport: InputTransport::HttpSse,
+            prior_ws_responses: None,
             authorized,
             sending,
             sent: Instant::now(),
         };
+        if let Some(timing) = &mut timing {
+            timing.sent(send.sent);
+        }
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
@@ -691,24 +764,17 @@ impl CopilotResponsesClient {
                             timing.text(&delta);
                         }
                         let lines = dsl.push_lines(&delta, parse_turn_line);
-                        record_input(&mut timing, &lines, &send, None);
+                        record_lines(&mut timing, &lines, &send, None);
                         for item in lines {
-                            if matches!(item, StreamedTurnItem::Progress(_)) {
-                                if tx.send(item).await.is_err() {
-                                    return Ok(());
-                                }
-                                continue;
+                            if !matches!(item, StreamedTurnItem::Progress(_)) {
+                                first_line_ms.get_or_insert_with(|| {
+                                    u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX)
+                                });
+                                *emitted_any = true;
                             }
-                            if first_line_ms.is_none() {
-                                first_line_ms = Some(
-                                    u32::try_from(started.elapsed().as_millis())
-                                        .unwrap_or(u32::MAX),
-                                );
-                            }
-                            *emitted_any = true;
-                            if tx.send(item).await.is_err() {
-                                return Ok(());
-                            }
+                            tx.send(item)
+                                .await
+                                .map_err(|_| CopilotClientError::ReceiverClosed)?;
                         }
                     }
                     SseResponseEvent::Completed(u) => {
@@ -727,6 +793,9 @@ impl CopilotResponsesClient {
         let usage = usage.ok_or_else(|| {
             CopilotClientError::StreamError("sse stream ended before response.completed".to_owned())
         })?;
+        if let Some(timing) = &mut timing {
+            timing.usage(usage);
+        }
         let flush = timing.as_ref().map(|_| Instant::now());
         if let Some(tail_cmd) = dsl.finish() {
             if first_line_ms.is_none() {
@@ -738,8 +807,10 @@ impl CopilotResponsesClient {
                 Ok(cmd) => StreamedTurnItem::Command(cmd),
                 Err(e) => StreamedTurnItem::ParseError(e),
             };
-            record_input(&mut timing, std::slice::from_ref(&item), &send, flush);
-            let _ = tx.send(item).await;
+            record_lines(&mut timing, std::slice::from_ref(&item), &send, flush);
+            tx.send(item)
+                .await
+                .map_err(|_| CopilotClientError::ReceiverClosed)?;
         }
 
         let ttft_val = ttft_ms.unwrap_or(0);
@@ -754,15 +825,13 @@ impl CopilotResponsesClient {
             ..StageTimings::default()
         };
 
-        let _ = tx
-            .send(StreamedTurnItem::Completed {
-                ttft_ms: ttft_val,
-                usage,
-                stage_timings,
-            })
-            .await;
-
-        Ok(())
+        tx.send(StreamedTurnItem::Completed {
+            ttft_ms: ttft_val,
+            usage,
+            stage_timings,
+        })
+        .await
+        .map_err(|_| CopilotClientError::ReceiverClosed)
     }
 }
 
@@ -791,6 +860,88 @@ fn is_retryable(err: &CopilotClientError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn losing_the_receiver_releases_a_silent_socket_without_retry_or_replay() {
+        use skydive_proto::{ExecutionMode, HostAuthLease};
+        use tokio_tungstenite::accept_async;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = crate::StaticTokenProvider::from_lease(HostAuthLease {
+            bearer_token: "test-lease".into(),
+            endpoint: Some(format!("http://{}", listener.local_addr().unwrap())),
+            expires_at_unix_ms: u64::MAX,
+            profile_generation: 1,
+        });
+        let (reports, mut timings) = mpsc::unbounded_channel();
+        let mut client = CopilotResponsesClient::new(Arc::new(provider))
+            .unwrap()
+            .with_request_observer(Arc::new(move |t| {
+                let _ = reports.send(t);
+            }));
+        client.prefer_ws = true;
+        let prefix = ConversationPrefix::new("test", "Press Tab", ExecutionMode::Act);
+        let tail = TemporalVisionBundle::default();
+        let receive = async || {
+            let (stream, _) = listener.accept().await.unwrap();
+            accept_async(stream).await.unwrap()
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (ready, mut socket) = tokio::join!(client.prewarm_ws(), receive());
+            assert!(ready.unwrap());
+            for prior in 0..=1 {
+                let (tx, _rx) = mpsc::channel(4);
+                let (result, ()) = tokio::join!(client.stream_turn(&prefix, &tail, tx), async {
+                    socket.next().await.unwrap().unwrap();
+                    socket
+                        .send(WsMessage::Text(r#"{"type":"response.completed"}"#.into()))
+                        .await
+                        .unwrap();
+                });
+                result.unwrap();
+                let call = timings.try_recv().unwrap();
+                assert_eq!(call.end, RequestEnd::Response);
+                assert_eq!(call.attempts[0].prior_ws_responses, Some(prior));
+                assert!(call.attempts[0].first_command_us.is_none());
+            }
+            for after_input in [true, false] {
+                if !after_input {
+                    let (ready, replacement) = tokio::join!(client.prewarm_ws(), receive());
+                    assert!(ready.unwrap());
+                    socket = replacement;
+                }
+                let (tx, mut rx) = mpsc::channel(4);
+                let (result, ()) =
+                    tokio::join!(client.stream_turn(&prefix, &tail, tx), async {
+                        socket.next().await.unwrap().unwrap();
+                        if after_input {
+                            socket.send(WsMessage::Text(
+                            r#"{"type":"response.output_text.delta","delta":"press Tab\n"}"#.into()
+                        )).await.unwrap();
+                            assert!(matches!(
+                                rx.recv().await,
+                                Some(StreamedTurnItem::Command(_))
+                            ));
+                        }
+                        drop(rx);
+                    });
+                assert!(matches!(result, Err(CopilotClientError::ReceiverClosed)));
+                assert!(!client.is_ws_warm().await);
+                let call = timings.try_recv().unwrap();
+                assert_eq!(call.end, RequestEnd::ReceiverClosed);
+                assert_eq!(call.attempts.len(), 1);
+                let attempt = &call.attempts[0];
+                assert_eq!(
+                    attempt.prior_ws_responses,
+                    Some(if after_input { 2 } else { 0 })
+                );
+                assert_eq!(attempt.first_mutation_us.is_some(), after_input);
+                assert!(call.usage.is_none());
+            }
+        })
+        .await
+        .expect("a closed receiver must not wait for the upstream deadline");
+    }
 
     #[tokio::test]
     async fn sse_completion_flushes_only_its_own_tail_without_waiting_for_eof() {

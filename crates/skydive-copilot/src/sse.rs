@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 /// Usage metrics extracted from a `response.completed` SSE event.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ResponseUsage {
     /// Total input tokens billed.
     pub input_tokens: u64,

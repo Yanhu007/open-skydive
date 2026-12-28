@@ -282,6 +282,7 @@ impl WaitCounts {
 #[derive(Debug, Serialize)]
 struct ActionSource {
     transport: InputTransport,
+    prior_ws_responses: Option<u32>,
     attempts: usize,
     from_tail: bool,
 }
@@ -382,6 +383,13 @@ async fn replay(
     let upstream = client.map(|client| {
         let decisions = world.decisions.clone();
         let started = world.started;
+        let client = client.with_request_observer(Arc::new(move |timing| {
+            let mut log = decisions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Decision::record_request(&mut log, started, timing);
+        }));
+        let decisions = world.decisions.clone();
         let client = client.with_input_observer(Arc::new(move |timing| {
             if let Some(decision) = decisions.lock().expect("replay decisions").last_mut() {
                 decision.record_input(started, timing);
@@ -572,6 +580,7 @@ fn action_breakdown(
     }
     Some(ActionSource {
         transport: input.transport,
+        prior_ws_responses: input.prior_ws_responses,
         attempts: input.attempts,
         from_tail: input.from_tail,
     })
@@ -1000,8 +1009,26 @@ mod tests {
         );
         let source = sample.action_source.as_ref().unwrap();
         assert_eq!(source.transport, InputTransport::HttpSse);
+        assert_eq!(source.prior_ws_responses, None);
         assert_eq!(source.attempts, 3);
         assert!(source.from_tail);
+        let request = sample.decisions[1].request.as_ref().unwrap();
+        assert_eq!(request.attempts.len(), 3);
+        assert!(
+            request.attempts[..2]
+                .iter()
+                .all(|a| a.first_mutation_us.is_none())
+        );
+        let last_attempt = &request.attempts[2];
+        assert_eq!(last_attempt.transport, Some(InputTransport::HttpSse));
+        assert!(last_attempt.first_command_us.unwrap() <= last_attempt.first_mutation_us.unwrap());
+        assert_eq!(last_attempt.first_mutation_us, last_attempt.last_command_us);
+        assert!(last_attempt.ended_us <= request.elapsed_us);
+        assert!(
+            sample.decisions[3].request.as_ref().unwrap().attempts[0]
+                .first_mutation_us
+                .is_none()
+        );
         assert_eq!(sample.decisions[1].applied_inputs, ["click"]);
         let t = &sample.clocks_us;
         assert_eq!(t["time_to_action_request"], sample.decisions[1].at_us);

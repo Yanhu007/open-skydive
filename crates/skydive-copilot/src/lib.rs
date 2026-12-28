@@ -17,8 +17,8 @@ pub use auth::{
 };
 pub use client::{
     COPILOT_VISION_HEADER, CopilotClientError, CopilotResponsesClient, InputTiming,
-    InputTimingObserver, InputTransport, StreamedTurnItem, WS_IDLE_KEEPALIVE_SECS,
-    WS_MAX_IDLE_SECS,
+    InputTimingObserver, InputTransport, RequestEnd, RequestTiming, RequestTimingObserver,
+    StreamedTurnItem, WS_IDLE_KEEPALIVE_SECS, WS_MAX_IDLE_SECS,
 };
 pub use device_auth::{
     DeviceCodePrompt, DevicePollStatus, GitHubDeviceAuthClient, HostLeaseFetcher,
@@ -805,8 +805,12 @@ mod tests {
             endpoint: Some(format!("http://{}", listener.local_addr().unwrap())),
         }));
         let (observed, mut inputs) = tokio::sync::mpsc::unbounded_channel();
+        let (reports, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let client = CopilotResponsesClient::new(provider)
             .unwrap()
+            .with_request_observer(Arc::new(move |t| {
+                let _ = reports.send(t);
+            }))
             .with_input_observer(Arc::new(move |t| observed.send(t).unwrap()));
         let server = tokio::spawn(async move {
             let (first, _) = listener.accept().await.unwrap();
@@ -844,6 +848,10 @@ mod tests {
                 item = rx.recv() => assert!(matches!(item, Some(StreamedTurnItem::Command(_)))),
             }
             assert_eq!(inputs.try_recv().unwrap().transport, InputTransport::ReusedWs);
+            let cancelled = requests.try_recv().unwrap();
+            assert_eq!(cancelled.end, RequestEnd::Dropped);
+            assert!(cancelled.attempts[0].first_mutation_us.is_some());
+            assert!(cancelled.usage.is_none());
             assert!(!client.is_ws_warm().await);
             let (tx, mut rx) = tokio::sync::mpsc::channel(4);
             client.stream_turn(&prefix, &bundle, tx).await.unwrap();
@@ -858,6 +866,10 @@ mod tests {
             ));
             assert!(client.is_ws_warm().await);
             assert!(inputs.try_recv().is_err(), "a hover is not an input");
+            let replacement = requests.try_recv().unwrap();
+            assert_eq!(replacement.end, RequestEnd::Response);
+            assert_eq!(replacement.attempts[0].prior_ws_responses, Some(0));
+            assert!(replacement.attempts[0].first_mutation_us.is_none());
             server.await.unwrap();
         })
         .await

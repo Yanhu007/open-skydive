@@ -73,6 +73,7 @@ fn category(err: &CopilotClientError) -> &'static str {
     match err {
         CopilotClientError::Auth(_) => "auth",
         CopilotClientError::Http(_) => "transport",
+        CopilotClientError::ReceiverClosed => "receiver_closed",
         CopilotClientError::ApiStatus { .. } => "api",
         CopilotClientError::Upstream(ResponseTransport::WebSocket) => "ws_upstream",
         CopilotClientError::Upstream(ResponseTransport::Sse) => "sse_upstream",

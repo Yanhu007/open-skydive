@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use serde::Serialize;
-use skydive_copilot::{ConversationPrefix, CopilotClientError, InputTiming, TemporalVisionBundle};
+use skydive_copilot::{
+    ConversationPrefix, CopilotClientError, InputTiming, RequestTiming, TemporalVisionBundle,
+};
 use skydive_platform::{
     CapturedRgbaFrame, DisplayInfo, ExecutorEvent, InputInjector, PlatformError,
     ScreenCaptureProvider, SyntheticEventTag, current_unix_ms,
@@ -158,6 +160,8 @@ pub(super) struct Decision {
     pub done: bool,
     pub dispatched_inputs: Vec<&'static str>,
     pub applied_inputs: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request: Option<RequestTiming>,
     #[serde(skip)]
     capture_ms: u64,
     #[serde(skip)]
@@ -191,6 +195,7 @@ impl Decision {
             done: false,
             dispatched_inputs: Vec::new(),
             applied_inputs: Vec::new(),
+            request: None,
             capture_ms: tail.capture_ntp_ms,
             first_input: None,
         }
@@ -203,6 +208,17 @@ impl Decision {
             && micros(timing.started.duration_since(started)) >= self.at_us
         {
             self.first_input = Some(timing);
+        }
+    }
+
+    pub fn record_request(decisions: &mut [Self], started: Instant, timing: RequestTiming) {
+        // A cancelled worker can drop after a newer decision on the same frame.
+        let at = micros(timing.started.duration_since(started));
+        if let Some(decision) = decisions.iter_mut().rfind(|d| d.at_us <= at)
+            && decision.capture_ms == timing.capture_ntp_ms
+            && decision.request.is_none()
+        {
+            decision.request = Some(timing);
         }
     }
 }
