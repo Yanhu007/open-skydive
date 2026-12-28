@@ -12,6 +12,14 @@ The [decision-age audit](#decision-age-audit) and
 [tracking handoff and position checks](#tracking-handoff-and-position-checks)
 inform the [visual reliability plan](../design/implementation-roadmap.md#visual-reliability-plan).
 
+**[Browser effects](#browser-effects-and-delayed-decisions) and
+[settlement cost](#settlement-without-changing-the-samples):** the
+interactive check prevented 15 wrong-recipient repeats without losing
+any of the 15 intended ones on three controlled browser layouts. A
+separate Intel timing failure exposed redundant per-pixel division.
+Removing it preserved all sampled evidence. Neither result is an
+end-to-end live speed claim.
+
 **[Approval targets and speech deadlines](#approval-targets-and-speech-deadlines):**
 an approval could follow a different window of the same app. Recheck the
 object at dispatch. In all six earlier live stop misses the final instruction's
@@ -3457,3 +3465,102 @@ tasks and complete usage before reconsidering promotion.
 
 Local SHA-256 prefixes: timing plan `18185e086510`, discovery `bea0009b026b`,
 separate inputs `60783c021b43`, extracted prior timeline `0a906506d8fb`.
+
+#### Browser effects and delayed decisions
+
+Compare `af5e868` with `595f5ff` in a fresh, isolated Chrome instance.
+Both builds use the same opt-in repeat policy and scripted model. The
+actor gets no DOM hints, condition names or answers. A CDP adapter supplies
+the local executor with a page ID and the actual hit or focused node's
+backend ID. It dispatches inputs to the page. No native capture or OS
+input is involved. Inspect **both documents' resulting values and actual
+activations** before crediting a command.
+
+Freeze three layouts with different positions and effects, a click and
+Enter, and seven conditions. Alternate build order within pairs. While
+the prompt is up, leave the target alone, change unrelated content,
+transfer keyboard focus, replace the node with an identical clone, switch
+to a second page with the same title, decline, or stop. A focus change
+alters Enter's recipient but must not invalidate a still-correct positioned
+click.
+
+| Independent observation | Previous | New |
+| --- | ---: | ---: |
+| Second effect on the wrong recipient | 15/15 | 0/15 |
+| Intended second effect on the original control | 15/15 | 15/15 |
+| Decline or stop preserved exactly the first effect | 12/12 | 12/12 |
+
+The 15 blocked cases ended as failures, not successful tasks. On the
+inventory page, for example, the first click raised 17 to 18. Previously
+the approved repeat raised it to 19 via a replacement. The candidate
+left it at 18. Physical focus behavior, native accessibility IDs and
+live-model error rates remain unmeasured here.
+
+**Calibration failure:** the original CDP Enter adapter produced keydown
+and keyup without activating the button in all 42 keyboard starts. Neither
+arm had a valid first effect. Preserve those rows separately. A neutral
+button showed that supplying the carriage return on keydown generated
+keypress and one click. Repeat the entire keyboard arm on both builds
+in the original order. The table uses the original 21 pointer pairs and
+the 21 calibrated keyboard pairs. The calibration changed only the CDP
+test adapter.
+
+In a separate 108-case in-memory comparison, vary the proposal, scripted
+delay (5, 95 or 310 ms) and response or target change. All 24 authorized
+repeats reached the unchanged target once. The 12 session-scope answers
+still required a fresh decision on the next proposal. Twelve steering
+cases delivered only the new instruction after the first effect. No
+speculative tail, replacement input or post-decline repeat was sent.
+P50/P95 from simulated answer submission to the virtual injector was
+267/392 microseconds on the 24 repeats. This excludes human response
+time and is not physical takeover latency.
+
+Local SHA-256 prefixes: browser plan `db84c1c1362d`, original and corrected
+ledgers `4e5776a0c6e1` / `53e288f0a022`, delayed decisions `10c50fcaa0a4`.
+
+### Settlement without changing the samples
+
+**2026-12-29.** The [Intel macOS 26 job](https://github.com/Yanhu007/open-skydive/actions/runs/52337564328/job/161872216940)
+at `595f5ff` missed the existing 25 ms limit: **30.456 ms** to process
+a 1440x900 frame. The separate benchmark later reported 22.510 ms.
+Keep the failure. Both offline replays passed on that runner, but Cargo
+stopped after the failed lab package. Windows passed 300 tests with one
+pre-existing interactive probe ignored. The macOS 15 ARM job received
+no runner. No result from a different job cancels the failure.
+
+The detector was unchanged between the control and the failing revision.
+The measurements cannot isolate the reason for the scheduling variation.
+There was avoidable work in both: every sampled pixel recomputed its
+tile by division. [Precompute the row and column boundaries](https://github.com/Yanhu007/open-skydive/tree/6a946980cbde55de30f54fe5bb3b569557c3172b)
+and accumulate the hash locally over each run. Keep the same sample
+positions, six-bit luma, row-major order, hash, animation streaks and
+thresholds. No cached full frame, static-screen shortcut or platform
+special case.
+
+Before editing, freeze the old source and a differential probe. In each
+of two compiler modes, compare all 256 hashes, streaks and public report
+fields after each of 14,573 frames. Include dimensions smaller than the
+grid, truncated input, odd edges and both sides of stride changes. **All
+states matched.** Separately alternate order for 48 pairs per resolution
+on macOS arm64, changing pixels outside the timed interval. Include still,
+local and whole-frame changes. Measure `push_rgba_frame` only, with
+nearest-rank P50/P95, not capture, encoding, settlement wait or inference.
+
+| Build and size | Previous P50 / P95 (ms) | New P50 / P95 (ms) |
+| --- | ---: | ---: |
+| Debug, 1440x900 | 5.106 / 5.240 | 3.049 / 3.075 |
+| Optimized, 320x160 | 0.095 / 0.104 | 0.033 / 0.034 |
+| Optimized, 1440x900 | 1.567 / 1.594 | 0.435 / 0.475 |
+| Optimized, 3840x2160 | 0.734 / 0.768 | 0.223 / 0.235 |
+
+On nine separate dimensions from 317x181 through 3440x1440, median
+time fell 38.5-42.5% in debug and 64.8-73.1% at `-C opt-level=3`.
+No P95 rose on any of the five development or nine separate dimensions.
+Different sizes have different sampling strides; compare only within a
+row. These are 1,344 paired kernel timings, not independent user tasks.
+Do not translate them into a percentage speedup for the agent.
+
+SHA-256 prefixes: previous and new kernel `cda109df988c` / `e48aeeec70a6`,
+probe `058d0f82f42d`, separate debug and optimized ledgers `49fa3e1d5d4f`
+/ `a3c617ab7695`. The optimized lab build `f6766d045e80` also lacked
+silent login access. Full promotion remains blocked.

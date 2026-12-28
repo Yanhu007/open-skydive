@@ -31,7 +31,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
         if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
-      - run: cargo test --locked --workspace
+      - run: cargo test --locked --workspace --no-fail-fast
         if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
       - name: System benchmark report
         if: ${{ !cancelled() && steps.rust.outcome == 'success' }}

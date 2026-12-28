@@ -319,6 +319,14 @@ prompting and recheck it before input. In replay, compare posted inputs
 with the deciding request's acknowledged batch. Keep the next speech
 onset fixed; detector latency is not additional time to act. Earlier
 handshakes improved scripted readiness but increased actual writes.
+The [browser comparison](../research/miniskydive-realtime-comparison.md#browser-effects-and-delayed-decisions)
+kept all 15 intended second activations and withheld all 15 transfers.
+Its CDP identities are not native AX or UIA evidence.
+
+**Local processing:** keep the [settlement optimization](../research/miniskydive-realtime-comparison.md#settlement-without-changing-the-samples)
+separate from changes to polling, sampling or inference. Compare the full
+state and dirty mask before interpreting any faster measurements. Recheck
+the unchanged time budget on the platform that missed it.
 
 **Next safety comparison:** on new tasks, measure legitimate repeats,
 incorrect dispatches, approval latency, native focus changes, retired
