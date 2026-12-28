@@ -2244,12 +2244,12 @@ mod tests {
         mod button_sequence {
             use skydive_platform::{
                 AccessibilityId, ButtonProgress, ButtonSequence, ButtonTargetChange, ExecutorEvent,
-                ExecutorOutcome,
+                ExecutorGoal, ExecutorOutcome,
             };
 
             use super::*;
 
-            #[derive(Clone, Copy, PartialEq, Eq)]
+            #[derive(Debug, Clone, Copy, PartialEq, Eq)]
             enum AfterClick {
                 Stay,
                 Pause,
@@ -2263,13 +2263,37 @@ mod tests {
                 ReuseRuntimeId,
                 MoveButton,
                 Uncertain,
+                Feedback(&'static [(u8, u8)]),
+                WindowBusy(&'static [Option<bool>]),
             }
 
             struct Panel {
                 nodes: Vec<InteractiveNode>,
                 clicked: std::sync::atomic::AtomicBool,
                 replacement_checks: AtomicUsize,
+                completions: AtomicUsize,
                 after: AfterClick,
+            }
+
+            impl ScreenCaptureProvider for Panel {
+                fn capture_display(
+                    &self,
+                    display_id: u16,
+                ) -> Result<CapturedRgbaFrame, PlatformError> {
+                    let mut frame = StaticCapture.capture_display(display_id)?;
+                    if self.clicked.load(Ordering::Acquire)
+                        && let AfterClick::Feedback(states) = self.after
+                    {
+                        let n = self
+                            .completions
+                            .load(Ordering::Acquire)
+                            .min(states.len() - 1);
+                        let (receipt, ticker) = states[n];
+                        frame.rgba[..64 * 8 * 4].fill(receipt);
+                        frame.rgba[64 * 56 * 4..].fill(ticker);
+                    }
+                    Ok(frame)
+                }
             }
 
             impl AccessibilityProvider for Panel {
@@ -2360,6 +2384,29 @@ mod tests {
                     self.after == AfterClick::RetireButton
                         && matches!(original, AccessibilityId::Hosted { runtime_id, .. } if runtime_id.last() == Some(&0))
                 }
+
+                fn button_window_busy(
+                    &self,
+                    window: &AccessibilityId,
+                ) -> Result<Option<bool>, PlatformError> {
+                    if let AfterClick::WindowBusy(states) = self.after
+                        && self.clicked.load(Ordering::Acquire)
+                    {
+                        assert!(matches!(
+                            window,
+                            AccessibilityId::Window {
+                                handle: 1,
+                                process_id: 7
+                            }
+                        ));
+                        let n = self
+                            .completions
+                            .load(Ordering::Acquire)
+                            .min(states.len() - 1);
+                        return Ok(states[n]);
+                    }
+                    Ok(None)
+                }
             }
 
             fn button(name: &str, x: i32, width: u32) -> InteractiveNode {
@@ -2394,8 +2441,8 @@ mod tests {
                 (result, events)
             }
 
-            async fn measure(
-                request: ButtonSequence<'_>,
+            async fn measure<'a>(
+                request: impl Into<ExecutorGoal<'a>>,
                 nodes: Vec<InteractiveNode>,
                 batches: &[&[&str]],
                 after: AfterClick,
@@ -2433,6 +2480,7 @@ mod tests {
                     nodes,
                     clicked: std::sync::atomic::AtomicBool::new(false),
                     replacement_checks: AtomicUsize::default(),
+                    completions: AtomicUsize::default(),
                     after,
                 });
                 let mut executor = ClientExecutor::new(
@@ -2443,10 +2491,19 @@ mod tests {
                     mapper(),
                     injector.clone(),
                     Some(panel.clone()),
-                    Some(Arc::new(StaticCapture)),
+                    Some(panel.clone()),
                 )
                 .with_isolated_desktop()
                 .with_event_observer(Arc::new(move |event| {
+                    if let ExecutorEvent::Received(ServerEvent::ComputerCommands {
+                        updates, ..
+                    }) = event
+                        && updates
+                            .iter()
+                            .any(|u| matches!(u.command, Some(CommandBody::Done { .. })))
+                    {
+                        panel.completions.fetch_add(1, Ordering::Release);
+                    }
                     if after == AfterClick::SwitchOnVerification {
                         if let ExecutorEvent::Received(ServerEvent::ComputerCommands {
                             updates,
@@ -2467,7 +2524,7 @@ mod tests {
                 }));
                 let result = tokio::time::timeout(
                     Duration::from_secs(4),
-                    executor.run_button_sequence(&mut client, request, 10),
+                    executor.run_goal(&mut client, request, ExecutionMode::Act, 10),
                 )
                 .await
                 .unwrap();
@@ -2480,6 +2537,141 @@ mod tests {
                 ));
                 let events = injector.events.lock().unwrap().clone();
                 (result, events, stats)
+            }
+
+            #[tokio::test]
+            async fn the_same_goal_text_cannot_grant_a_second_activation() {
+                let twice = ButtonSequence {
+                    then: Some(("Advance", 10)),
+                    ..ONCE
+                };
+                let text = twice.instruction();
+                let click = ["click left 500,500"];
+                for (request, count, scoped) in [
+                    (ExecutorGoal::Text(&text), 1, false),
+                    (ONCE.into(), 1, true),
+                    (twice.into(), 2, true),
+                ] {
+                    let (result, events, _) = measure(
+                        request,
+                        vec![button("Advance", 800, 320)],
+                        &[&click, &["sleep 50"], &click, &click, &["done \"Checked\""]],
+                        AfterClick::Stay,
+                        ExecutorConfig::default(),
+                    )
+                    .await;
+                    assert_eq!(events.len(), count, "{result:?}");
+                    assert_eq!(
+                        result.button_progress.map(|p| p.delivered),
+                        scoped.then_some(count)
+                    );
+                }
+            }
+
+            #[tokio::test]
+            async fn a_busy_decision_needs_a_new_idle_observation_even_on_static_pixels() {
+                let done = ["done \"Checked\""];
+                for (activity, expected) in [
+                    (
+                        AfterClick::WindowBusy(&[Some(true)]),
+                        ExecutorStatus::Failed,
+                    ),
+                    (
+                        AfterClick::WindowBusy(&[Some(true), None]),
+                        ExecutorStatus::Failed,
+                    ),
+                    (
+                        AfterClick::WindowBusy(&[Some(true), Some(false)]),
+                        ExecutorStatus::Completed,
+                    ),
+                    (
+                        AfterClick::WindowBusy(&[Some(false), Some(true)]),
+                        ExecutorStatus::Failed,
+                    ),
+                ] {
+                    let (result, events, stats) = measure(
+                        ONCE,
+                        vec![button("Advance", 800, 320)],
+                        &[&["click left 500,500"], &done, &done, &done],
+                        activity,
+                        ExecutorConfig::default(),
+                    )
+                    .await;
+                    assert_eq!(events.len(), 1);
+                    assert_eq!(result.status, expected, "{activity:?}: {result:?}");
+                    assert_eq!(stats.requests, 3);
+                }
+            }
+
+            #[tokio::test]
+            async fn non_act_requests_never_fall_back_to_live_button_input() {
+                let injector = Arc::new(RecordingInjector::default());
+                let mut executor = ClientExecutor::new(
+                    ExecutorConfig::default(),
+                    mapper(),
+                    injector.clone(),
+                    None,
+                    None,
+                )
+                .with_isolated_desktop();
+                for mode in [ExecutionMode::DryRun, ExecutionMode::Guide] {
+                    let (mut client, _server) = in_memory_pair(4);
+                    let outcome = executor
+                        .run_goal_with_start(&mut client, ONCE, mode, 8, |_| {
+                            panic!("submitted a non-Act button request")
+                        })
+                        .await;
+                    assert_eq!(outcome.status, ExecutorStatus::Failed);
+                    assert!(outcome.summary.contains("Act mode"));
+                    assert!(outcome.button_progress.is_none());
+                }
+                assert!(injector.events.lock().unwrap().is_empty());
+            }
+
+            #[tokio::test]
+            async fn recheck_changed_receipts_once_without_replaying_the_click() {
+                let done = ["done \"Checked\""];
+                let checks = [
+                    (
+                        AfterClick::Feedback(&[(40, 120), (240, 120)]),
+                        ExecutorStatus::Completed,
+                        3,
+                    ),
+                    (
+                        AfterClick::Feedback(&[(40, 120), (120, 120)]),
+                        ExecutorStatus::Failed,
+                        3,
+                    ),
+                    (
+                        AfterClick::Feedback(&[(40, 120), (240, 120), (80, 120)]),
+                        ExecutorStatus::Failed,
+                        3,
+                    ),
+                    (
+                        AfterClick::Feedback(&[(40, 120), (40, 240)]),
+                        ExecutorStatus::Completed,
+                        2,
+                    ),
+                    (
+                        AfterClick::Feedback(&[(40, 120)]),
+                        ExecutorStatus::Completed,
+                        2,
+                    ),
+                ];
+                for (states, status, requests) in checks {
+                    let (result, events, stats) = measure(
+                        ONCE,
+                        vec![button("Advance", 800, 320)],
+                        &[&["click left 500,500"], &done, &done, &done],
+                        states,
+                        ExecutorConfig::default(),
+                    )
+                    .await;
+                    assert_eq!(events.len(), 1);
+                    assert_eq!(result.button_progress.unwrap().remaining, Some(0));
+                    assert_eq!(result.status, status, "{states:?}: {result:?}");
+                    assert_eq!(stats.requests, requests, "{states:?}");
+                }
             }
 
             #[tokio::test]

@@ -48,6 +48,25 @@ pub enum ExecutorStatus {
     Failed,
 }
 
+/// A local request. Converting a sequence to text discards its click authority.
+#[derive(Debug, Clone, Copy)]
+pub enum ExecutorGoal<'a> {
+    Text(&'a str),
+    Buttons(ButtonSequence<'a>),
+}
+
+impl<'a, T: AsRef<str> + ?Sized> From<&'a T> for ExecutorGoal<'a> {
+    fn from(text: &'a T) -> Self {
+        Self::Text(text.as_ref())
+    }
+}
+
+impl<'a> From<ButtonSequence<'a>> for ExecutorGoal<'a> {
+    fn from(request: ButtonSequence<'a>) -> Self {
+        Self::Buttons(request)
+    }
+}
+
 /// Summary returned after [`ClientExecutor::run_goal`] finishes.
 #[derive(Debug, Clone)]
 pub struct ExecutorOutcome {
@@ -213,6 +232,7 @@ pub struct ClientExecutor {
     decision_generation: u64,
     decision_app: Option<String>,
     button_window: Option<Arc<ButtonWindow>>,
+    button_busy: bool,
     crop_for: Option<Inspection>,
     onset: Option<ContextFrame>,
     unconfirmed: Option<Activation>,
@@ -266,6 +286,7 @@ impl ClientExecutor {
             decision_generation: 0,
             decision_app: None,
             button_window: None,
+            button_busy: false,
             crop_for: None,
             onset: None,
             unconfirmed: None,
@@ -384,10 +405,10 @@ impl ClientExecutor {
 
     /// Runs a multi-step goal loop over `transport` until `done`, safety gate, human yield,
     /// or `max_steps` is reached.
-    pub async fn run_goal(
+    pub async fn run_goal<'a>(
         &mut self,
         transport: &mut ClientTransport,
-        goal: &str,
+        goal: impl Into<ExecutorGoal<'a>>,
         mode: ExecutionMode,
         max_steps: u32,
     ) -> ExecutorOutcome {
@@ -405,7 +426,48 @@ impl ClientExecutor {
         request: ButtonSequence<'_>,
         max_steps: u32,
     ) -> ExecutorOutcome {
+        self.run_goal(transport, request, ExecutionMode::Act, max_steps)
+            .await
+    }
+
+    /// Expose a control-only handle to the host after submission. This future remains
+    /// the sole receiver for the original goal and all its steering revisions.
+    pub async fn run_goal_with_start<'a>(
+        &mut self,
+        transport: &mut ClientTransport,
+        goal: impl Into<ExecutorGoal<'a>>,
+        mode: ExecutionMode,
+        max_steps: u32,
+        started_task: impl FnOnce(tokio::sync::mpsc::Sender<ClientEvent>),
+    ) -> ExecutorOutcome {
         let started = Instant::now();
+        let request = match goal.into() {
+            ExecutorGoal::Text(text) => {
+                return self
+                    .run_inner(
+                        transport,
+                        text,
+                        mode,
+                        max_steps,
+                        started_task,
+                        None,
+                        started,
+                    )
+                    .await;
+            }
+            ExecutorGoal::Buttons(request) if mode == ExecutionMode::Act => request,
+            ExecutorGoal::Buttons(_) => {
+                return self.finish_outcome(
+                    ExecutorStatus::Failed,
+                    "Button sequences require Act mode.".into(),
+                    0,
+                    started,
+                    None,
+                    vec![],
+                    vec![],
+                );
+            }
+        };
         let mut plan = match self.bind_buttons(request) {
             Ok(plan) => plan,
             Err((status, reason)) => {
@@ -418,7 +480,7 @@ impl ClientExecutor {
                 &request.instruction(),
                 ExecutionMode::Act,
                 max_steps,
-                |_| {},
+                started_task,
                 Some(&mut plan),
                 started,
             )
@@ -458,28 +520,6 @@ impl ClientExecutor {
         ButtonPlan::bind(request, provider, self.frame_fence.current_generation())
     }
 
-    /// Expose a control-only handle to the host after submission. This future remains
-    /// the sole receiver for the original goal and all its steering revisions.
-    pub async fn run_goal_with_start(
-        &mut self,
-        transport: &mut ClientTransport,
-        goal: &str,
-        mode: ExecutionMode,
-        max_steps: u32,
-        started_task: impl FnOnce(tokio::sync::mpsc::Sender<ClientEvent>),
-    ) -> ExecutorOutcome {
-        self.run_inner(
-            transport,
-            goal,
-            mode,
-            max_steps,
-            started_task,
-            None,
-            Instant::now(),
-        )
-        .await
-    }
-
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     async fn run_inner(
         &mut self,
@@ -495,6 +535,7 @@ impl ClientExecutor {
         const SUBMISSION_ID: &str = "exec-sub-1";
 
         self.button_window = buttons.as_ref().map(|plan| plan.window.clone());
+        self.button_busy = false;
         if let Some(logger) = &self.trace_logger {
             logger.write_record(TraceRecord {
                 ts_unix_ms: current_unix_ms(),
@@ -821,7 +862,7 @@ impl ClientExecutor {
                         let Some(cmd) = upd.command else {
                             continue;
                         };
-                        let decision = match buttons.as_deref_mut() {
+                        let mut decision = match buttons.as_deref_mut() {
                             None => ButtonDecision::Allow,
                             Some(_)
                                 if !accepted
@@ -838,7 +879,6 @@ impl ClientExecutor {
                                 self.decision_frame.as_ref().map(|f| f.capture_ntp_ms),
                             ),
                         };
-                        let outside_sequence = decision != ButtonDecision::Allow;
                         if feedback.as_ref().is_some_and(|f| !f.sequence.accepts(&cmd)) {
                             tracing::warn!(batch_seq, "discarding input past visual boundary");
                             break;
@@ -866,18 +906,19 @@ impl ClientExecutor {
                             // timeout. Never shorten an observation already tracking an edit.
                             observation = self.observe(ObserveUntil::IdleWait(sleep_budget(*ms)));
                         }
-                        // Route only an expired, otherwise valid completion through the
-                        // stale-frame nack. No delivered step becomes available again.
+                        // Age and changed evidence share one read-only recovery.
                         if decision != ButtonDecision::RefreshCompletion
-                            && let CommandBody::Done { summary } = cmd
+                            && let CommandBody::Done { summary } = &cmd
                         {
-                            if outside_sequence
+                            if decision == ButtonDecision::Reject
                                 || (buttons.is_some() && human.load(Ordering::Acquire))
                             {
                                 break 'events Some(PlatformError::InputInjection(
                                     "Cannot finish without a new observation after all requested clicks.".into()
                                 ));
                             }
+                            let basis = buttons.as_ref().and_then(|_| self.decision_frame.clone());
+                            let decision_busy = self.button_busy;
                             // An instant route or local verification can end the turn
                             // before the usual telemetry / command-results exchange.
                             if let Some(job) = observation.take() {
@@ -907,16 +948,8 @@ impl ClientExecutor {
                             if batch_seq <= transport.cancelled_through() {
                                 break;
                             }
-                            if buttons.is_some()
-                                && (human.load(Ordering::Acquire)
-                                    || !ButtonPlan::fresh(upd.input_video_capture_ntp_ms)
-                                    || self.frame_fence.current_generation()
-                                        != upd.frame_generation)
-                            {
-                                break 'events Some(PlatformError::StaleTarget);
-                            }
-                            let _ = self.injector.release_all();
                             if self.capture.is_some() && latest_webp.is_none() {
+                                let _ = self.injector.release_all();
                                 return self.finish_outcome(
                                     ExecutorStatus::Failed,
                                     "No authorized final screen observation".into(),
@@ -927,16 +960,43 @@ impl ClientExecutor {
                                     trace,
                                 );
                             }
-                            return self.finish_outcome(
-                                ExecutorStatus::Completed,
-                                summary,
-                                total_steps,
-                                started,
-                                latest_webp,
-                                overlay_commands,
-                                trace,
-                            );
+                            if let Some(plan) = buttons.as_deref_mut() {
+                                let (Some(basis), Some(latest)) =
+                                    (basis, self.decision_frame.as_ref())
+                                else {
+                                    break 'events Some(PlatformError::StaleTarget);
+                                };
+                                decision = plan.check_completion(
+                                    &basis,
+                                    latest,
+                                    decision_busy || self.button_busy,
+                                );
+                                if decision == ButtonDecision::Reject
+                                    || human.load(Ordering::Acquire)
+                                    || !ButtonPlan::fresh(upd.input_video_capture_ntp_ms)
+                                    || !ButtonPlan::fresh(latest.capture_ntp_ms)
+                                    || self.frame_fence.current_generation() != upd.frame_generation
+                                {
+                                    break 'events Some(PlatformError::StaleTarget);
+                                }
+                                if batch_seq <= transport.cancelled_through() {
+                                    break;
+                                }
+                            }
+                            if decision == ButtonDecision::Allow {
+                                let _ = self.injector.release_all();
+                                return self.finish_outcome(
+                                    ExecutorStatus::Completed,
+                                    summary.clone(),
+                                    total_steps,
+                                    started,
+                                    latest_webp,
+                                    overlay_commands,
+                                    trace,
+                                );
+                            }
                         }
+                        let outside_sequence = decision != ButtonDecision::Allow;
                         if let CommandBody::Fail { reason } = cmd {
                             latest_webp = self.capture_and_push_frame(transport);
                             if batch_seq <= transport.cancelled_through() {
@@ -1224,11 +1284,6 @@ impl ClientExecutor {
                                         }
                                     }
                                     let applied_ms = current_unix_ms();
-                                    if let Some(plan) = buttons.as_deref_mut()
-                                        && matches!(cmd, CommandBody::Click { .. })
-                                    {
-                                        plan.delivered(batch_seq, applied_ms);
-                                    }
                                     if let Some(observer) = &self.event_observer {
                                         observer(ExecutorEvent::Applied(&cmd));
                                     }
@@ -1320,7 +1375,7 @@ impl ClientExecutor {
                                     _ => None,
                                 };
                                 let log_command = if decision == ButtonDecision::RefreshCompletion {
-                                    "expired completion requires a fresh observation"
+                                    "stale completion evidence requires a fresh observation"
                                 } else if outside_sequence {
                                     "command outside requested button sequence"
                                 } else if buttons.is_some()
@@ -1891,7 +1946,7 @@ impl ClientExecutor {
                 let current = self
                     .check_target(point_to_check, buttons.is_none().then_some(*button))
                     .await?;
-                if let Some(plan) = buttons.as_deref_mut() {
+                let proof = if let Some(plan) = buttons.as_deref_mut() {
                     plan.check_hit(
                         self.accessibility
                             .as_deref()
@@ -1899,20 +1954,23 @@ impl ClientExecutor {
                         point_to_check,
                         self.decision_generation,
                     )?;
+                    let source = self
+                        .decision_frame
+                        .as_ref()
+                        .ok_or(PlatformError::StaleTarget)?;
+                    let checked = current.as_ref().ok_or(PlatformError::StaleTarget)?;
                     if self.frame_fence.current_generation() != self.decision_generation
-                        || self
-                            .decision_frame
-                            .as_ref()
-                            .is_none_or(|source| !ButtonPlan::fresh(source.capture_ntp_ms))
-                        || current.as_ref().is_none_or(|frame| {
-                            current_unix_ms()
-                                .checked_sub(frame.capture_ntp_ms)
-                                .is_none_or(|age| age > MAX_POINTER_AGE_MS)
-                        })
+                        || !ButtonPlan::fresh(source.capture_ntp_ms)
+                        || current_unix_ms()
+                            .checked_sub(checked.capture_ntp_ms)
+                            .is_none_or(|age| age > MAX_POINTER_AGE_MS)
                     {
                         return Err(PlatformError::StaleTarget);
                     }
-                }
+                    Some((self.mapper.displays()[0], source, checked))
+                } else {
+                    None
+                };
                 if let Some(mut track) = motion.and_then(|window| window.target.take()) {
                     self.check_visual_scope(track.measured.frame_generation)?;
                     let current = current.as_ref().ok_or(PlatformError::StaleTarget)?;
@@ -1950,6 +2008,9 @@ impl ClientExecutor {
                         )));
                     }
                     return Err(err);
+                }
+                if let (Some(plan), Some((display, source, checked))) = (buttons, proof) {
+                    plan.delivered(batch_seq, display, source, checked);
                 }
                 Ok(snapped_out)
             }
@@ -2550,7 +2611,7 @@ impl ClientExecutor {
         let scope = self.capture_scope(self.config.display_id)?;
         let cap_start = Instant::now();
         let mut raw = scope
-            .read(false)
+            .read(self.button_window.is_some())
             .inspect_err(|err| tracing::warn!(%err, "screen unavailable"))
             .ok()?;
         // A cold privacy check can take longer than the entire tracking gap.
@@ -2590,6 +2651,12 @@ impl ClientExecutor {
             self.config.max_frame_width,
             generation,
         )?;
+        // A missing optional signal does not cancel a positive busy report.
+        if let Some(window) = &self.button_window
+            && let Some(busy) = window.busy(self.accessibility.as_deref())?
+        {
+            self.button_busy = busy;
+        }
         if self.frame_fence.current_generation() != generation
             || raw.display_id != self.config.display_id
         {

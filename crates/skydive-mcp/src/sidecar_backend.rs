@@ -9,8 +9,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde_json::{Value, json};
 use skydive_platform::{
-    AccessibilityProvider, ClientExecutor, CoordinateMapper, ExecutorConfig, ExecutorStatus,
-    InputInjector, ScreenCaptureProvider, SettlementDetector, build_screen_frame_payload,
+    AccessibilityProvider, ButtonSequence, ClientExecutor, CoordinateMapper, ExecutorConfig,
+    ExecutorGoal, ExecutorOutcome, ExecutorStatus, InputInjector, ScreenCaptureProvider,
+    SettlementDetector, build_screen_frame_payload,
 };
 use skydive_proto::{ClientEvent, ExecutionMode, HostRpcNotification, ServerEvent};
 use skydive_server::{SessionActor, SessionConfig, TurnRunner};
@@ -355,26 +356,34 @@ impl SidecarMcpBackend {
             }
         }))
     }
-}
 
-impl McpBackend for SidecarMcpBackend {
-    fn run_task(&self, args: ComputerTaskArgs) -> Value {
-        self.run_task_with_start(args, &|_| {})
+    /// Trusted local callers only. This is not a tool or a field in MCP arguments.
+    pub fn run_local_buttons(&self, request: ButtonSequence<'_>, max_steps: u32) -> Value {
+        self.execute_task(request.into(), ExecutionMode::Act, None, max_steps, &|_| {})
     }
 
-    fn run_task_with_start(&self, args: ComputerTaskArgs, started: &dyn Fn(&str)) -> Value {
+    fn execute_task(
+        &self,
+        goal: ExecutorGoal<'_>,
+        mode: ExecutionMode,
+        target_app: Option<String>,
+        max_steps: u32,
+        started: &dyn Fn(&str),
+    ) -> Value {
         let task_id = self.next_id("task");
-        let lease = match self.controls.claim(task_id.clone(), args.mode) {
+        let lease = match self.controls.claim(task_id.clone(), mode) {
             Ok(lease) => lease,
             Err(error) => return json!({ "status": "busy", "error": error }),
         };
         let mut client = self.spawn_task_actor(&task_id);
         // Clear any physical-input interrupt latched while the pooled MCP server was idle
         // (e.g. the user typing/sending the next chat prompt in PM Studio).
-        self.human_interrupted.store(false, Ordering::Release);
+        if matches!(goal, ExecutorGoal::Text(_)) {
+            self.human_interrupted.store(false, Ordering::Release);
+        }
         if let (Some(injector), Some(mapper)) = (&self.injector, &self.mapper) {
             let config = ExecutorConfig {
-                expected_app: args.target_app,
+                expected_app: target_app,
                 ..ExecutorConfig::default()
             };
             let mut executor = ClientExecutor::new(
@@ -389,7 +398,10 @@ impl McpBackend for SidecarMcpBackend {
                 executor = executor.with_trace_logger(Arc::new(logger));
             }
             let overlay_udp = OverlayUdpForwarder::new();
-            overlay_udp.send_start(&args.goal);
+            match goal {
+                ExecutorGoal::Text(text) => overlay_udp.send_start(text),
+                ExecutorGoal::Buttons(_) => overlay_udp.send_start("Button sequence"),
+            }
             let overlay_for_cmd = overlay_udp.clone();
             let sink_for_cmd = self.activity_frame_sink.clone();
             let tid = task_id.clone();
@@ -409,18 +421,14 @@ impl McpBackend for SidecarMcpBackend {
             let outcome = self.rt.block_on(async {
                 let mut pip_handle = None;
                 let res = executor
-                    .run_goal_with_start(
-                        &mut client,
-                        &args.goal,
-                        args.mode,
-                        args.max_steps,
-                        |sender| {
-                            lease.connect(sender);
-                            started(&task_id);
+                    .run_goal_with_start(&mut client, goal, mode, max_steps, |sender| {
+                        lease.connect(sender);
+                        started(&task_id);
+                        if matches!(goal, ExecutorGoal::Text(_)) {
                             pip_handle = self
                                 .spawn_pip_frame_streamer(task_id.clone(), Arc::clone(&pip_stop));
-                        },
-                    )
+                        }
+                    })
                     .await;
                 drop(client);
                 pip_stop.store(true, Ordering::Release);
@@ -430,34 +438,59 @@ impl McpBackend for SidecarMcpBackend {
                 res
             });
             overlay_udp.send_end();
-            let status_str = match outcome.status {
-                ExecutorStatus::Completed => "completed",
-                ExecutorStatus::NeedsConfirmation => "needs_confirmation",
-                ExecutorStatus::Blocked => "blocked",
-                ExecutorStatus::PausedByUser => "paused_by_user",
-                ExecutorStatus::MaxStepsReached => "max_steps_reached",
-                ExecutorStatus::Failed => "failed",
-            };
-            return json!({
-                "status": status_str,
-                "task_id": task_id,
-                "summary": outcome.summary,
-                "steps_executed": outcome.steps_executed,
-                "duration_ms": outcome.duration_ms,
-                "trace": outcome.trace,
-                "trace_log_path": outcome.trace_log_path,
-                "verification_webp_base64": outcome
-                    .final_frame_webp
-                    .map(|b| BASE64_STANDARD.encode(&b)),
-            });
+            return task_result(&task_id, outcome);
         }
+        let ExecutorGoal::Text(text) = goal else {
+            return json!({"status": "failed", "error": "Button sequences require a live executor."});
+        };
         self.rt.block_on(self.dispatch_and_collect_turn(
             &mut client,
-            args.goal,
-            args.mode,
+            text.to_owned(),
+            mode,
             &lease,
             started,
         ))
+    }
+}
+
+fn task_result(task_id: &str, outcome: ExecutorOutcome) -> Value {
+    let status = match outcome.status {
+        ExecutorStatus::Completed => "completed",
+        ExecutorStatus::NeedsConfirmation => "needs_confirmation",
+        ExecutorStatus::Blocked => "blocked",
+        ExecutorStatus::PausedByUser => "paused_by_user",
+        ExecutorStatus::MaxStepsReached => "max_steps_reached",
+        ExecutorStatus::Failed => "failed",
+    };
+    let mut result = json!({
+        "status": status,
+        "task_id": task_id,
+        "summary": outcome.summary,
+        "steps_executed": outcome.steps_executed,
+        "duration_ms": outcome.duration_ms,
+        "trace": outcome.trace,
+        "trace_log_path": outcome.trace_log_path,
+        "verification_webp_base64": outcome.final_frame_webp.map(|b| BASE64_STANDARD.encode(&b)),
+    });
+    if let Some(progress) = outcome.button_progress {
+        result["button_progress"] = json!(progress);
+    }
+    result
+}
+
+impl McpBackend for SidecarMcpBackend {
+    fn run_task(&self, args: ComputerTaskArgs) -> Value {
+        self.run_task_with_start(args, &|_| {})
+    }
+
+    fn run_task_with_start(&self, args: ComputerTaskArgs, started: &dyn Fn(&str)) -> Value {
+        self.execute_task(
+            ExecutorGoal::Text(&args.goal),
+            args.mode,
+            args.target_app,
+            args.max_steps,
+            started,
+        )
     }
 
     fn steer_task(&self, args: ComputerSteerArgs) -> Value {

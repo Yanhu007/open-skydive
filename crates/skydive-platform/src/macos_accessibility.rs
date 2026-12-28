@@ -23,6 +23,8 @@ type CFTypeID = usize;
 
 const K_AX_ERROR_SUCCESS: AXError = 0;
 const K_AX_ERROR_INVALID_UI_ELEMENT: AXError = -25_202;
+const K_AX_ERROR_ATTRIBUTE_UNSUPPORTED: AXError = -25_205;
+const K_AX_ERROR_NO_VALUE: AXError = -25_212;
 const K_AX_VALUE_CGPOINT_TYPE: u32 = 1;
 const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
@@ -110,7 +112,7 @@ impl Drop for OwnedCf {
 pub struct AxIdentity(OwnedCf);
 
 // SAFETY: Retained AX references are immutable. Uses are limited to CFEqual,
-// a read-only AXRole lookup and CFRelease; no action or mutation is exposed.
+// read-only AXRole / AXElementBusy lookups and CFRelease; no action is exposed.
 unsafe impl Send for AxIdentity {}
 unsafe impl Sync for AxIdentity {}
 
@@ -186,6 +188,10 @@ fn copy_ax_string(el: AXUIElementRef, attr: &CStr) -> Option<String> {
 
 fn copy_ax_bool(el: AXUIElementRef, attr: &CStr) -> Option<bool> {
     let val = copy_ax_attr(el, attr)?;
+    cf_bool(&val)
+}
+
+fn cf_bool(val: &OwnedCf) -> Option<bool> {
     // SAFETY: Verify `CFBoolean` type ID before calling `CFBooleanGetValue`.
     let is_bool = unsafe { CFGetTypeID(val.as_ptr()) == CFBooleanGetTypeID() };
     if !is_bool {
@@ -432,6 +438,28 @@ impl AccessibilityProvider for MacOsAccessibilityProvider {
             copy_ax_attr_result(element.as_ptr(), c"AXRole"),
             Err(K_AX_ERROR_INVALID_UI_ELEMENT)
         )
+    }
+
+    fn button_window_busy(&self, window: &AccessibilityId) -> Result<Option<bool>, PlatformError> {
+        let AccessibilityId::Ax(AxIdentity(element)) = window else {
+            return Err(PlatformError::WindowChanged);
+        };
+        let busy = match copy_ax_attr_result(element.as_ptr(), c"AXElementBusy") {
+            Ok(Some(value)) => cf_bool(&value).ok_or_else(|| {
+                PlatformError::Accessibility("Invalid AXElementBusy value".into())
+            })?,
+            Ok(None) | Err(K_AX_ERROR_ATTRIBUTE_UNSUPPORTED | K_AX_ERROR_NO_VALUE) => {
+                return Ok(None);
+            }
+            Err(K_AX_ERROR_INVALID_UI_ELEMENT) => return Err(PlatformError::WindowChanged),
+            Err(code) => {
+                return Err(PlatformError::Accessibility(format!(
+                    "AXElementBusy query failed ({code})"
+                )));
+            }
+        };
+        Self::check_focus(window)?;
+        Ok(Some(busy))
     }
 
     fn frontmost_app_name(&self) -> Option<String> {

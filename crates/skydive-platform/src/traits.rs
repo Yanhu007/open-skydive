@@ -159,6 +159,12 @@ pub trait AccessibilityProvider: Send + Sync {
         false
     }
 
+    /// Optional activity signal on the bound window, not a search of its
+    /// descendants. Missing evidence cannot clear a previously reported busy state.
+    fn button_window_busy(&self, _window: &AccessibilityId) -> Result<Option<bool>, PlatformError> {
+        Ok(None)
+    }
+
     /// Fast `< 0.2 ms` query returning only the frontmost application name without traversing the UI tree.
     fn frontmost_app_name(&self) -> Option<String> {
         self.inspect_frontmost()

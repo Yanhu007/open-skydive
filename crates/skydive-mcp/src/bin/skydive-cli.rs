@@ -2,6 +2,7 @@
 //! - `skydive-cli login [--client-id <id>]` / `logout` (OS-protected standalone login)
 //! - `skydive-cli inspect` (live multi-DPI topology + desktop WebP capture + frontmost inspect)
 //! - `skydive-cli run "<goal>" [--dry-run] [--max-steps 30]` (live multi-step desktop execution)
+//! - `skydive-cli run --button <app> <label> [--repeat-after-ms <n>]`
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -9,7 +10,7 @@ use std::sync::atomic::Ordering;
 use skydive_copilot::{AuthError, CopilotResponsesClient, standalone};
 use skydive_mcp::{ComputerTaskArgs, McpBackend as _, SidecarMcpBackend};
 use skydive_platform::{
-    AccessibilityProvider, CoordinateMapper, InputInjector, ScreenCaptureProvider,
+    AccessibilityProvider, ButtonSequence, CoordinateMapper, InputInjector, ScreenCaptureProvider,
     SettlementDetector, SyntheticEventTag, build_screen_frame_payload,
 };
 use skydive_proto::{CursorSpeed, ExecutionMode};
@@ -64,6 +65,7 @@ fn print_usage() {
     println!("  skydive-cli doctor [--write-readiness <path>]");
     println!("  skydive-cli notes [list | add <app> <note> | remove <app>]");
     println!("  skydive-cli run \"<goal>\" [--dry-run] [--max-steps <n>]");
+    println!("  skydive-cli run --button <app> <label> [--repeat-after-ms <n>] [--max-steps <n>]");
 }
 
 #[allow(clippy::too_many_lines)]
@@ -371,7 +373,102 @@ fn cmd_inspect() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn button_request(args: &[String]) -> Result<Option<(ButtonSequence<'_>, u32)>, &'static str> {
+    if !args
+        .iter()
+        .any(|s| matches!(s.as_str(), "--button" | "--repeat-after-ms"))
+    {
+        return Ok(None);
+    }
+    let [flag, app, first, rest @ ..] = args else {
+        return Err("Expected --button <app> <label>.");
+    };
+    if flag != "--button"
+        || [app, first]
+            .iter()
+            .any(|s| s.trim().is_empty() || s.starts_with("--"))
+    {
+        return Err("Use --button <app> <label> without a free-form goal or --dry-run.");
+    }
+    let mut then = None;
+    let mut max_steps = None;
+    for option in rest.chunks(2) {
+        let [key, value] = option else {
+            return Err("Missing button request option value.");
+        };
+        match key.as_str() {
+            "--repeat-after-ms" if then.is_none() => {
+                let ms = value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|ms| (1..=skydive_proto::dsl::MAX_SLEEP_MS).contains(ms))
+                    .ok_or("Expected --repeat-after-ms between 1 and 5000.")?;
+                then = Some((first.as_str(), ms));
+            }
+            "--max-steps" if max_steps.is_none() => {
+                max_steps = Some(
+                    value
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|n| (1..=200).contains(n))
+                        .ok_or("Expected --max-steps between 1 and 200.")?,
+                );
+            }
+            _ => return Err("Unexpected or repeated option in button request."),
+        }
+    }
+    Ok(Some((
+        ButtonSequence { app, first, then },
+        max_steps.unwrap_or(50),
+    )))
+}
+
 fn cmd_run(rt: &tokio::runtime::Handle, args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let buttons = button_request(args)?;
+    let (goal, dry_run, max_steps) = match buttons {
+        Some((_, steps)) => ("Explicit button sequence".to_owned(), false, steps),
+        None => text_request(args)?,
+    };
+    let runner: Arc<dyn TurnRunner> = match rt.block_on(standalone::provider()) {
+        Ok(provider) => Arc::new(CopilotTurnRunner::new(CopilotResponsesClient::new(
+            provider,
+        )?)),
+        Err(AuthError::NotSignedIn) if buttons.is_none() => {
+            println!("No standalone login; running offline scripted dry runner.");
+            Arc::new(ScriptedTurnRunner::default())
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    let tag = SyntheticEventTag::for_current_process();
+    let (capture, accessibility, injector, mapper) = build_native_providers(tag, dry_run);
+    let mut backend =
+        SidecarMcpBackend::spawn(rt.clone(), "cli-live-1", runner, capture, accessibility);
+    if let (Some(inj), Some(map)) = (injector, mapper) {
+        backend = backend.with_live_executor(inj, map);
+    }
+    let yield_monitor = start_yield_monitor(tag, backend.human_interrupt_flag(), dry_run);
+    if buttons.is_some() && yield_monitor.is_none() {
+        return Err("Button requests require the physical input monitor.".into());
+    }
+
+    println!("Running goal (move mouse/press key to pause, double-Esc to stop): {goal}");
+    let result = if let Some((request, _)) = buttons {
+        backend.run_local_buttons(request, max_steps)
+    } else {
+        backend.run_task(ComputerTaskArgs {
+            goal,
+            mode: ExecutionMode::Act,
+            speed: CursorSpeed::Balanced,
+            target_app: None,
+            max_steps,
+        })
+    };
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}
+
+fn text_request(args: &[String]) -> Result<(String, bool, u32), &'static str> {
     let mut goal = String::new();
     let mut dry_run = false;
     let mut max_steps = 50u32;
@@ -398,39 +495,46 @@ fn cmd_run(rt: &tokio::runtime::Handle, args: &[String]) -> Result<(), Box<dyn s
     }
 
     if goal.is_empty() {
-        return Err("missing goal string (e.g. `skydive-cli run \"Open Calculator\"`)".into());
+        return Err("missing goal string (e.g. `skydive-cli run \"Open Calculator\"`)");
     }
+    Ok((goal, dry_run, max_steps))
+}
 
-    let runner: Arc<dyn TurnRunner> = match rt.block_on(standalone::provider()) {
-        Ok(provider) => Arc::new(CopilotTurnRunner::new(CopilotResponsesClient::new(
-            provider,
-        )?)),
-        Err(AuthError::NotSignedIn) => {
-            println!("No standalone login; running offline scripted dry runner.");
-            Arc::new(ScriptedTurnRunner::default())
-        }
-        Err(err) => return Err(err.into()),
-    };
-
-    let tag = SyntheticEventTag::for_current_process();
-    let (capture, accessibility, injector, mapper) = build_native_providers(tag, dry_run);
-    let mut backend =
-        SidecarMcpBackend::spawn(rt.clone(), "cli-live-1", runner, capture, accessibility);
-    if let (Some(inj), Some(map)) = (injector, mapper) {
-        backend = backend.with_live_executor(inj, map);
+#[test]
+fn only_explicit_button_arguments_authorize_a_repeat() {
+    let args = [
+        "--button",
+        "Review",
+        "Next item",
+        "--repeat-after-ms",
+        "250",
+        "--max-steps",
+        "8",
+    ]
+    .map(String::from);
+    let (request, steps) = button_request(&args).unwrap().unwrap();
+    assert_eq!((request.then, steps), (Some(("Next item", 250)), 8));
+    assert!(button_request(&[request.instruction()]).unwrap().is_none());
+    assert!(
+        button_request(&args[..3])
+            .unwrap()
+            .unwrap()
+            .0
+            .then
+            .is_none()
+    );
+    for bad in [
+        "run --button App Next",
+        "--button App Next --dry-run",
+        "--button App Next --repeat-after-ms 0",
+        "--button App Next --repeat-after-ms 5001",
+        "--button App Next --repeat-after-ms 5 --repeat-after-ms 6",
+        "--repeat-after-ms 200",
+        "--button App Next --max-steps",
+    ] {
+        let args: Vec<_> = bad.split_whitespace().map(str::to_owned).collect();
+        assert!(button_request(&args).is_err(), "{bad}");
     }
-    let _yield_monitor = start_yield_monitor(tag, backend.human_interrupt_flag(), dry_run);
-
-    println!("Running goal (move mouse/press key to pause, double-Esc to stop): {goal}");
-    let result = backend.run_task(ComputerTaskArgs {
-        goal,
-        mode: ExecutionMode::Act,
-        speed: CursorSpeed::Balanced,
-        target_app: None,
-        max_steps,
-    });
-    println!("{}", serde_json::to_string_pretty(&result)?);
-    Ok(())
 }
 
 type NativeProviders = (

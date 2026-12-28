@@ -16,12 +16,12 @@ use windows::Win32::System::Ole::{
 use windows::Win32::System::Variant::VT_I4;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
-    IUIAutomationTextPattern, IUIAutomationValuePattern, TreeScope_Descendants,
-    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
-    UIA_EditControlTypeId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
-    UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TextPatternId, UIA_TreeItemControlTypeId,
-    UIA_ValuePatternId,
+    IUIAutomationLegacyIAccessiblePattern, IUIAutomationTextPattern, IUIAutomationValuePattern,
+    TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_ComboBoxControlTypeId, UIA_EditControlTypeId, UIA_HyperlinkControlTypeId,
+    UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId, UIA_ListItemControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TextControlTypeId, UIA_TextPatternId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
 };
 use windows::core::BSTR;
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
@@ -32,7 +32,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
     GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    WindowFromPoint,
+    STATE_SYSTEM_BUSY, WindowFromPoint,
 };
 use windows_sys::core::BOOL;
 
@@ -143,6 +143,51 @@ impl AccessibilityProvider for Win32AccessibilityProvider {
                 handle: host as usize,
                 runtime_id: id,
             })
+        }
+    }
+
+    fn button_window_busy(&self, window: &AccessibilityId) -> Result<Option<bool>, PlatformError> {
+        let AccessibilityId::Window { process_id, .. } = window else {
+            return Err(PlatformError::WindowChanged);
+        };
+        let uia =
+            create_uia().ok_or_else(|| PlatformError::Accessibility("UIA unavailable".into()))?;
+        // SAFETY: Read only the current foreground root, checking its owner
+        // before and after querying the optional legacy accessibility pattern.
+        unsafe {
+            let fg = GetForegroundWindow();
+            if &window_id(fg)? != window {
+                return Err(PlatformError::WindowChanged);
+            }
+            let root = uia
+                .ElementFromHandle(WinHwnd(fg))
+                .map_err(|_| PlatformError::WindowChanged)?;
+            if root
+                .CurrentProcessId()
+                .ok()
+                .and_then(|id| u32::try_from(id).ok())
+                != Some(*process_id)
+            {
+                return Err(PlatformError::WindowChanged);
+            }
+            let busy = match root.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                UIA_LegacyIAccessiblePatternId,
+            ) {
+                Ok(pattern) => Some(
+                    pattern.CurrentState().map_err(|_| {
+                        PlatformError::Accessibility("Failed to read window activity".into())
+                    })? & STATE_SYSTEM_BUSY
+                        != 0,
+                ),
+                Err(err) => {
+                    tracing::debug!(code = err.code().0, "window activity pattern unavailable");
+                    None
+                }
+            };
+            if &window_id(GetForegroundWindow())? != window {
+                return Err(PlatformError::WindowChanged);
+            }
+            Ok(busy)
         }
     }
 

@@ -1035,6 +1035,10 @@ impl AccessibilityProvider for MacOsPlatform {
         self.accessibility.button_identity_retired(original)
     }
 
+    fn button_window_busy(&self, window: &AccessibilityId) -> Result<Option<bool>, PlatformError> {
+        self.accessibility.button_window_busy(window)
+    }
+
     fn frontmost_app_name(&self) -> Option<String> {
         self.accessibility.frontmost_app_name()
     }

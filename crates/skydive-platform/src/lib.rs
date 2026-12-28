@@ -61,7 +61,7 @@ pub use coordinates::{
 };
 pub use executor::{
     ClickPacingObserver, ClientExecutor, CommandObserver, EventObserver, ExecutorConfig,
-    ExecutorEvent, ExecutorOutcome, ExecutorStatus,
+    ExecutorEvent, ExecutorGoal, ExecutorOutcome, ExecutorStatus,
 };
 pub use hotkey::{GlobalHotkeyGuard, GlobalHotkeySpec};
 pub use ink_tracking::{AnchoredAnnotation, InkTracker, transform_command_for_window};

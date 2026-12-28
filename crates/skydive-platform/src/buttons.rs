@@ -10,10 +10,11 @@ use skydive_proto::{
 };
 
 use crate::{
-    AccessibilityId, AccessibilityProvider, AccessibilitySnapshot, ExecutorStatus, PlatformError,
+    AccessibilityId, AccessibilityProvider, AccessibilitySnapshot, CapturedRgbaFrame, DisplayInfo,
+    ExecutorStatus, PlatformError, SettlementConfig, SettlementDetector, apply_privacy_masks_rgba,
 };
 
-/// Explicit local input for [`crate::ClientExecutor::run_button_sequence`].
+/// Explicit local input for [`crate::ClientExecutor::run_goal`] in Act mode.
 #[derive(Debug, Clone, Copy)]
 pub struct ButtonSequence<'a> {
     pub app: &'a str,
@@ -23,7 +24,7 @@ pub struct ButtonSequence<'a> {
 }
 
 /// Local delivery evidence, never a grant to execute or repeat a click.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct ButtonProgress {
     /// Successful injector returns, not confirmed application effects.
     pub delivered: usize,
@@ -33,7 +34,8 @@ pub struct ButtonProgress {
     pub target_change: Option<ButtonTargetChange>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ButtonTargetChange {
     /// Geometry, pixels or hit metadata did not match. The object may return.
     Unavailable,
@@ -61,6 +63,7 @@ struct Receipt {
     applied_ms: u64,
     applied: Instant,
     recheck_ms: Option<u64>,
+    feedback: Option<Box<ButtonFeedback>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,11 +81,91 @@ impl Receipt {
         if now - capture_ms <= MAX_TRACK_AGE_MS {
             return ButtonDecision::Allow;
         }
+        self.recheck(now)
+    }
+
+    fn recheck(&mut self, now: u64) -> ButtonDecision {
         if self.recheck_ms.is_some() {
             return ButtonDecision::Reject;
         }
         self.recheck_ms = Some(now);
         ButtonDecision::RefreshCompletion
+    }
+}
+
+/// Only retain tile hashes of the masked preflight thumbnail. A visual
+/// change can invalidate evidence, never prove success or grant input.
+struct ButtonFeedback {
+    display: DisplayInfo,
+    bounds: RectPx,
+    size: (u32, u32),
+    preflight: SettlementDetector,
+    moving: [u8; 32],
+    disputed: Option<[u8; 32]>,
+}
+
+impl ButtonFeedback {
+    fn observe(
+        detector: &mut SettlementDetector,
+        display: DisplayInfo,
+        bounds: RectPx,
+        frame: &CapturedRgbaFrame,
+    ) -> [u8; 32] {
+        let mut local = frame.clone();
+        apply_privacy_masks_rgba(&mut local, Some(display), &[], Some(bounds));
+        detector
+            .push_rgba_frame(local.width as usize, local.height as usize, &local.rgba)
+            .dirty_grid_256bit
+    }
+
+    fn new(
+        display: DisplayInfo,
+        bounds: RectPx,
+        source: &CapturedRgbaFrame,
+        checked: &CapturedRgbaFrame,
+    ) -> Self {
+        let mut preflight = SettlementDetector::default();
+        Self::observe(&mut preflight, display, bounds, source);
+        let moving = Self::observe(&mut preflight, display, bounds, checked);
+        Self {
+            display,
+            bounds,
+            size: (checked.width, checked.height),
+            preflight,
+            moving,
+            disputed: None,
+        }
+    }
+
+    fn compare(
+        &mut self,
+        decision: &CapturedRgbaFrame,
+        latest: &CapturedRgbaFrame,
+    ) -> ButtonDecision {
+        if [decision, latest]
+            .iter()
+            .any(|f| f.display_id != self.display.id || (f.width, f.height) != self.size)
+            || latest.capture_ntp_ms < decision.capture_ntp_ms
+        {
+            return ButtonDecision::Reject;
+        }
+        let mut detector = self.preflight.clone();
+        let effect = Self::observe(&mut detector, self.display, self.bounds, decision);
+        let changed = Self::observe(&mut detector, self.display, self.bounds, latest);
+        // A previously disputed result that reverted to its pre-click
+        // appearance cannot be validated by repeating the completion claim.
+        if let Some(tiles) = self.disputed
+            && !tiles.iter().zip(effect).any(|(a, b)| a & b != 0)
+        {
+            return ButtonDecision::Reject;
+        }
+        let overlap: [u8; 32] = std::array::from_fn(|i| effect[i] & changed[i] & !self.moving[i]);
+        let count = overlap.iter().map(|byte| byte.count_ones()).sum::<u32>();
+        if count > u32::from(SettlementConfig::default().max_ignored_dirty_tiles) {
+            self.disputed = Some(overlap);
+            return ButtonDecision::RefreshCompletion;
+        }
+        ButtonDecision::Allow
     }
 }
 
@@ -95,6 +178,15 @@ pub(crate) struct ButtonWindow {
 }
 
 impl ButtonWindow {
+    pub fn busy(
+        &self,
+        provider: Option<&dyn AccessibilityProvider>,
+    ) -> Result<Option<bool>, PlatformError> {
+        provider
+            .ok_or(PlatformError::WindowChanged)?
+            .button_window_busy(&self.identity)
+    }
+
     pub fn inspect(
         &self,
         provider: Option<&dyn AccessibilityProvider>,
@@ -389,15 +481,48 @@ impl ButtonPlan {
         Ok(())
     }
 
-    pub fn delivered(&mut self, batch: u64, applied_ms: u64) {
+    pub fn delivered(
+        &mut self,
+        batch: u64,
+        display: DisplayInfo,
+        source: &CapturedRgbaFrame,
+        checked: &CapturedRgbaFrame,
+    ) {
         self.pending.next().expect("click matched a pending button");
         self.check = PendingCheck::Unchecked;
         self.last = Some(Receipt {
             batch,
-            applied_ms,
+            applied_ms: crate::current_unix_ms(),
             applied: Instant::now(),
             recheck_ms: None,
+            feedback: (self.pending.len() == 0).then(|| {
+                Box::new(ButtonFeedback::new(
+                    display,
+                    self.window.bounds,
+                    source,
+                    checked,
+                ))
+            }),
         });
+    }
+
+    pub fn check_completion(
+        &mut self,
+        decision: &CapturedRgbaFrame,
+        latest: &CapturedRgbaFrame,
+        busy: bool,
+    ) -> ButtonDecision {
+        let Some(receipt) = &mut self.last else {
+            return ButtonDecision::Reject;
+        };
+        let Some(feedback) = &mut receipt.feedback else {
+            return ButtonDecision::Reject;
+        };
+        match feedback.compare(decision, latest) {
+            ButtonDecision::Allow if busy => receipt.recheck(crate::current_unix_ms()),
+            ButtonDecision::RefreshCompletion => receipt.recheck(crate::current_unix_ms()),
+            decision => decision,
+        }
     }
 }
 
@@ -412,6 +537,7 @@ mod tests {
             applied_ms: 99,
             applied: Instant::now(),
             recheck_ms: None,
+            feedback: None,
         };
         let now = 101 + MAX_TRACK_AGE_MS;
         assert_eq!(receipt.verification(now + 1, now), ButtonDecision::Reject);
