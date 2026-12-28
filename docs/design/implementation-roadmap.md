@@ -299,17 +299,25 @@ pool and per-request authorization. Drop abandoned streams, but do not
 spend a speculative inference to prime a connection or shorten an active
 review based on a proposal clock.
 
-**Next latency comparison:** account for work after the last required
-application event. In six failed runs 44 of 51 subsequent client calls
-already had the expected visible count. Join the actor decision, the
-read-only review role and verdict, any held terminal or rejected input,
-and the next actual frame. Distinguish missing evidence from retries on
-an unchanged view. Exercise a valid result, a transient receipt, a wrong
-target and a withdrawn result on independent interfaces. Keep the
-reviewer isolated from actor claims and never replay delivered input.
-Reject a speedup that increases false completion or false refusal.
-Compare both clocks, first pass, images, retries and charges against
-pinned `main` and the preceding build before changing defaults.
+**After delivery:** [same-image retries and review outcomes](../research/miniskydive-realtime-comparison.md#post-delivery-evidence-and-repeated-input)
+are separate from transport delays. Require new evidence after rejection
+and preserve the correction on inspection. Do not substitute inspection
+for every wait, promote the adaptive profile or assume that adding a
+previous frame resolves the problem. Identical pixel changes can describe
+opposite outcomes. First pass, work per success and safety still failed.
+
+**Next safety comparison:** distinguish additional input on the first
+result frame from input after an `unverified` verdict and intervening
+reads. Record the last acknowledged action class and whether its receipt
+was still available to the recovery decision. Compare equivalent controls
+with opposite repeat intent, changed focus, a retired target, a genuine
+second action and a stop during recovery. Include both correct repeats
+and false refusals. Do not infer a grant from a key name, coordinates,
+goal wording or a review verdict. Time the opportunity between the final
+instruction and the next interruption without moving either deadline.
+Keep the reviewer isolated. Compare both clocks, all starts, image parts
+and attributed charges against pinned `main` and the preceding build on
+new tasks and both native platforms before changing defaults.
 
 ### Visual reliability plan
 

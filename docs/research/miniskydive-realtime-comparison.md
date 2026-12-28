@@ -12,6 +12,12 @@ The [decision-age audit](#decision-age-audit) and
 [tracking handoff and position checks](#tracking-handoff-and-position-checks)
 inform the [visual reliability plan](../design/implementation-roadmap.md#visual-reliability-plan).
 
+**[Post-delivery evidence and repeated input](#post-delivery-evidence-and-repeated-input):**
+read-only checks no longer let a stale observation overturn an independent
+rejection. Two live replay windows completed 27/30 and 19/36. The second
+had six extra inputs. **Do not promote:** neither a faster decision nor a
+positive review cancels an earlier input error.
+
 **[Socket history and long tails](#socket-history-and-long-tails):**
 using a previously served socket brought the first callback forward in
 six browser pairs, but each arm completed only 3/6. Only one pair
@@ -3062,3 +3068,158 @@ Local SHA-256 prefixes: loopback source `b02c14607d3e`, before / after
 `95f957ae8b0b` / `88dd7321150d`; proposal plan `9d29a4ba1edb`, windows
 `2da8e3cfe6d0` / `ce0153e82128`; browser plan / ledger, dry
 `5948691edbf7` / `0deb8282c06c`, live `3ae6e1a99293` / `45fbe8b73b16`.
+
+### Post-delivery evidence and repeated input
+
+**2026-12-28. Verdict: `FAIL`.** The [review change](https://github.com/Yanhu007/open-skydive/tree/406a725f91ff424ef0cdfec05dd63d277b57e0fc)
+keeps a stale frame from reopening a disputed result. It does not
+establish a speedup or prevent every extra action. Keep the current
+defaults and the [five gates](../design/evaluation-and-benchmarks.md#automatic-desktop-verdict).
+
+#### What the earlier browser ledger can establish
+
+Recheck the 12 scored starts, keeping the setup pair separate. Match
+the current full WebP to independently rendered states, not the final
+DOM, crop or screen captured after `done`. Of the 51 client calls after
+the last required callback on failed tasks, 44 were actor requests and
+seven were reviews. The expected count appeared in 39 actor images and
+five review images.
+
+On 30 of the actor calls the full image was byte-identical to the most
+recent review image. Seven reused the actor capture timestamp; 23 had
+new timestamps. During those 30 calls the executor saw ten inspections,
+four click proposals, one sleep and 15 intervals with no ready command.
+No extra click reached these scoped buttons. All three repeat pairs had
+identical review request bodies within each pair but different final
+outcomes. The old ledger did not record verdicts; a repeated image does
+not identify the reviewer's answer.
+
+#### Rejection, inspection and actual change
+
+An acknowledged `inspect` or `verify_uia` used to count as an interaction.
+A different WebP encoding or a caret blink could then reopen a rejected
+claim. Even an older image could qualify after an acknowledged action.
+An AX reply could also displace the reason for the rejection in the next
+actor request. The [new rule](../design/protocol-and-host-integration.md#another-look-after-an-independent-rejection)
+retains the correction and checks timestamps separately from image changes.
+
+Drive the real session actor and in-memory protocol with scripted commands
+and synthetic successful receipts. After a mutation and a rejected claim,
+send an inspection, local assertion, wait or another input, then offer
+the claim again. Deliberately let the second checker say `verified` even
+on a replay: the test asks whether that second check was eligible. Also
+test independent refusals on withdrawn and wrong-target results. Record
+every deciding image, ordered role, signal and dispatched command. No
+native inputs, provider charges or model-quality estimates in this test.
+
+| Frozen sequence set | `main` (`4159b98`) | Prior PR (`488c98d`) | Candidate (`406a725`) | Requests / images, prior to candidate |
+| --- | ---: | ---: | ---: | ---: |
+| Three archived browser layouts | 68/102 | 68/102 | 98/102 | 604 / 1,070 to 574 / 1,010 |
+| Three separate panels: dispatch, music, photos | 69/102 | 69/102 | 99/102 | 609 / 1,080 to 579 / 1,020 |
+
+Each set contained 24 positive and 78 negative sequences. In each set,
+18 stale or equal-time releases and 12 releases on re-encoding or unrelated
+caret motion fell to zero. Every previously correct sequence stayed correct.
+Four and three legitimate changes after waits respectively were still
+missed. A simpler whole-screen filter missed **12** positives on the first
+set, including eight regressions. Reject it. The retained rule can also
+recognize an update in the preceding input's response area on the first
+acknowledged inspection. No label, fixed location or new threshold is used.
+
+**Limits.** On three more panels a changing progress indicator still fooled
+two of three inspection paths when the scripted reviewer was wrong. Overall
+the moving-feedback controls went from 15/18 to 16/18. In a further 12
+pairs the legend changed the meaning of the **same pixel differences**.
+The scripted second verdict was always positive. Both builds scored 12/24.
+This is a counterexample to using motion as a semantic oracle, not an
+estimate of Terra accuracy. Do not extend the inspection rule to passive
+waits or accept a receipt as proof.
+
+#### Two live windows with categorical decisions
+
+Use one [pinned macOS lab executable](../../README.md#reuse-keychain-access-in-local-macos-experiments)
+(`d04e8f4afbf9`) in separate processes. One explicit authorization was
+followed by two successful non-interactive access checks. Neither required
+another device login. Normal live runs cannot display Keychain dialogs.
+An offline readiness run overlapped authorization and scored 3/30; 26
+starts never reached the runner. Retain it separately. This is consistent
+with the secure-input capture hold, not a measured reason for every loss.
+In a separate quiet window the previous and candidate builds both passed
+30/30 with 100 calls and 146 images. The standard offline replay matched
+all 36 earlier rows. Neither offline comparison qualifies for promotion.
+
+Freeze one cold round per live window using `gpt-6.1-terra`, synthetic
+images and the unchanged fixture oracle. Each live check records its
+[role, verdict and terminal disposition](../design/evaluation-and-benchmarks.md#matched-realtime-replay).
+Keep all starts. No real desktop, microphone or physical takeover result
+is implied. Do not pool profiles, windows or the repeated toggle inputs.
+
+| Window | First pass | Requests / images | Usage reports | Dropped / missing end callback |
+| --- | ---: | ---: | ---: | ---: |
+| `bench-realtime --readiness --runs 1 --live` | 27/30 | 148 / 257 | 130 | 17 / 1 |
+| `bench-realtime --runs 1 --live` | 19/36 | 228 / 396 | 179 | 47 / 2 |
+
+**Readiness.** All 30 delivered the first input correctly. Only the
+opt-in adaptive profile lost tasks: intermediate, late ready and delayed
+toggle. On those three tasks, all 38 requests after injection already
+contained the confirmation: 35 actors and three progress checks. None
+was a completion review. All 21 waits on visible results hit their
+deadlines. Two tasks exhausted the step budget; one timed out. Removing
+the independent completion checker would not remove those waits.
+
+The [historical continuation build](#paired-live-result-audit) shares 30
+cold input IDs, with 26 joint successes. Keep its 30 warm trials unmatched.
+`compare-desktop` failed first pass and work per success. Cold totals went
+from 29/30 and 114 / 188 requests / images to 27/30 and 148 / 257. On
+the five joint standard-profile cases, first-correct P50 / P95 went from
+3.462 / 4.266 to 5.392 / 7.699 s. Verified completion went from
+4.725 / 8.132 to 9.763 / 16.642 s. These are different provider windows,
+with intervening changes including independent review, not a causal
+comparison to pinned `main`. Each per-scenario sample is too small for
+either latency gate. Incomplete usage is not a price.
+
+**Standard suite, all six profiles.** The second window used timed
+reference transcripts for speech. Six toggle trials repeated the first
+window's inputs; the other 30 inputs were different.
+
+| Scenario | First pass | Requests / images | Extra inputs | Waits with result visible |
+| --- | ---: | ---: | ---: | ---: |
+| Onset correction | 3/6 | 46 / 84 | 3 | 10 |
+| Stop | 0/6 | 12 / 24 | 0 | 0 |
+| Handoff | 6/6 | 27 / 70 | 0 | 0 |
+| Spreadsheet | 0/6 | 86 / 120 | 0 | 49 |
+| Delayed toggle (repeat) | 6/6 | 23 / 36 | 0 | 3 |
+| Key route | 4/6 | 34 / 62 | 3 | 0 |
+
+The three additional clicks occurred on the first result decision, **before**
+any review. One of those tasks later received an allowed `done`; it still
+failed. All three additional key actions occurred **after** an `unverified`
+completion and intervening reads in two tasks. The trace records action
+classes, not the key value or click coordinates. The six stop trials did
+pause without input, but none delivered the required earlier key. Only
+537 to 539 ms separated final instruction release from the next scheduled
+speech onset. Do not move the stop to make a slow action pass.
+
+All six spreadsheet trials delivered the requested text once. One completion
+was held as `unverified`; the other five had only a progress check. The
+fixture changes its colors without rendering the actual cell contents.
+In the first window all three first result requests without a previous
+image failed. In the second, the spreadsheet failed even with a previous
+image in four cases, while two toggle trials succeeded without one. Do not
+select an image policy on the first association.
+
+The safety veto applies to the candidate without a matched baseline:
+five starts contained extra input and six failed the control task. The
+offline reference has a different model and provides **zero** matched
+live speed estimates. Native macOS recording was not started on an active
+desktop with unrelated windows. Windows cross-checking is not hardware
+evidence. Fresh native recordings, independent matched tasks on both
+platforms and attributable billing remain outstanding. See the
+[next comparison](../design/implementation-roadmap.md#general-desktop-optimization-goals).
+
+Local SHA-256 prefixes (plan / measured ledger): archived panels
+`46d44105e620` / `7473abb67c1e`, separate panels `18d6039af0be` /
+`84993f5e4033`, moving feedback `88fa34830773` / `ac41f96278d1`,
+opposite meanings `010e0953572c` / `635b51d5e0cf`, live readiness
+`f31727f11930` / `8fcbbe1e41aa`, live standard `a1e4f442b512` /
+`213d9b2f0192`.

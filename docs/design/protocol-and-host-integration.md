@@ -620,6 +620,27 @@ waits before a challenge do not qualify. The separate gesture checkpoint,
 same-batch mutation guard, Guardian and step limit still apply. This uses
 existing command results and observations, not a new wire capability.
 
+#### Another look after an independent rejection
+
+An independent rejection is different from the primary's optional edit
+check. Keep the correction visible alongside new AX/UIA data. A result
+with the same or an older capture timestamp than a stamped rejection
+cannot reopen review or replace the comparison image.
+
+After an acknowledged mutation, a changed screen can warrant a new
+review. A successful `inspect` or `verify_uia` is a read, not a mutation.
+It normally needs a perceptibly different view, as a passive wait does.
+For a direct completion verdict on a changed post-input screen, the first
+acknowledged inspection can also show a local update in the area that
+changed after input. Compare adjacent observations on the same display,
+generation and dimensions. An outstanding inspection, a missing or failed
+receipt, a passive wait or a further read cannot reuse that area.
+Submission and count holds still require a distinct view.
+
+This only decides whether the independent checker may be asked again.
+It neither approves a claim nor repeats an input. A changing indicator
+can occupy the same area as a result; see the [counterexamples](../research/miniskydive-realtime-comparison.md#post-delivery-evidence-and-repeated-input).
+
 ### 2.4 Desktop speech and task ownership
 
 The desktop worker owns the only event receiver. CLI goals, HUD input, microphone

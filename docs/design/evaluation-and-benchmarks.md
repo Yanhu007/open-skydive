@@ -417,6 +417,18 @@ Offline cold/warm labels denote order, not network connections.
   or model recognition. The live fixture includes a local decode in its
   timer. `calls.requests` still charges attempts interrupted before the
   runner starts.
+- Live replays record `samples[].calls.reviews` for independent checks
+  that returned to the active actor. Each row has a zero-based
+  `request_index` across **all** logical attempts, `batch_seq`, `call`
+  (role and effort), and the applied categorical `verdict`. Only a terminal
+  review includes `terminal` (`allowed_done`, `held_done`, `allowed_fail`
+  or `held_fail`). A positive delivery or destination check is **not** a
+  terminal approval. An allowed command can still fail at the executor.
+  An interrupted check has no verdict. An actor-only guard need not call
+  the reviewer. Do not infer either from an absent row. Join the index to
+  `decisions` only when all attempts reached the runner and the role and
+  order agree; never shift later rows over a gap. No model text, action
+  parameters or new wire fields are required.
 - On matched model decisions, `dispatched_inputs` lists mutating command
   classes received as `ready` by the executor and `applied_inputs` lists
   the classes it subsequently reported as applied. A local guard can
