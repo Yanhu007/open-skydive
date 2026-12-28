@@ -149,6 +149,16 @@ pub trait AccessibilityProvider: Send + Sync {
         Err(PlatformError::Unsupported("window identity"))
     }
 
+    /// For a single hit test, native providers need not traverse the whole window.
+    fn foreground_window_identity(&self) -> Result<AccessibilityId, PlatformError> {
+        self.inspect_button_window().map(|(_, window)| window)
+    }
+
+    /// Foreground window and keyboard recipient, without reading the field value.
+    fn focused_input_identity(&self) -> Result<(AccessibilityId, AccessibilityId), PlatformError> {
+        Err(PlatformError::Unsupported("keyboard focus identity"))
+    }
+
     /// Identify the actual hit, verifying its window and metadata in the same lookup.
     fn identify_button(
         &self,

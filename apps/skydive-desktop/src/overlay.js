@@ -322,10 +322,11 @@
     setPermissionGuide(callout) {
       state.permissionGuide = callout || null;
     },
-    showGuardianCard(checkId, explanation, x, y) {
+    showGuardianCard(checkId, explanation, x, y, onceOnly = false) {
       state.activeCheckId = checkId;
       // The OS overlay stays click-through. Live decisions belong to the HUD.
       guardianCard.querySelector(".guardian-actions").style.display = taskId ? "none" : "";
+      document.getElementById("guardian-approve-session").hidden = onceOnly;
       guardianReason.textContent = taskId ? `${explanation} Review in the HUD.` : explanation;
       guardianCard.style.left = `${Math.min(window.innerWidth - 360, Math.max(16, toPxX(x ?? 500)))}px`;
       guardianCard.style.top = `${Math.min(window.innerHeight - 140, Math.max(64, toPxY(y ?? 300)))}px`;
@@ -366,7 +367,7 @@
       } else if (ev.kind === "clear_overlay") {
         window.__SKYDIVE_OVERLAY__.clear();
       } else if (ev.kind === "guardian_prompt") {
-        window.__SKYDIVE_OVERLAY__.showGuardianCard(ev.check_id, ev.explanation);
+        window.__SKYDIVE_OVERLAY__.showGuardianCard(ev.check_id, ev.explanation, undefined, undefined, ev.once_only);
       } else if (ev.kind === "guardian_dismissed") {
         state.activeCheckId = null;
         guardianCard.classList.add("hidden");

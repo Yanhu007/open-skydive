@@ -90,6 +90,28 @@ pub enum SafetyOutcome {
     Cancelled,
 }
 
+/// Local target to bind before offering a one-shot repeat. Never carries typed content.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RepeatTarget {
+    Focused,
+    Click { point: Point },
+}
+
+impl RepeatTarget {
+    pub const fn for_command(command: &CommandBody) -> Option<Self> {
+        match command {
+            CommandBody::Press { .. } | CommandBody::Hotkey { .. } | CommandBody::Text { .. } => {
+                Some(Self::Focused)
+            }
+            CommandBody::Click {
+                point: Some(point), ..
+            } => Some(Self::Click { point: *point }),
+            _ => None,
+        }
+    }
+}
+
 /// Scope for an `inspect` accessibility query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -288,6 +310,9 @@ pub enum ServerEvent {
         outcome: SafetyOutcome,
         /// Concise user-facing explanation.
         explanation: String,
+        /// A disputed repeat permits only one approval on the same local target.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        repeat_target: Option<RepeatTarget>,
     },
     /// Requests an immediate AX/UIA accessibility snapshot from the client.
     #[serde(rename = "computer.inspect.started")]

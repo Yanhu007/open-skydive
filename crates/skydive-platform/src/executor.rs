@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use skydive_proto::{
     ClientEvent, CommandBody, CommandExecutionResult, CommandTiming, CommandUpdateOp, ContextFrame,
-    CoordMode, ExecutionMode, MouseButton, NackReason, PassiveWaitTiming, Point, SafetyOutcome,
-    ServerEvent, TrackedTarget, VisualGesture,
+    CoordMode, ExecutionMode, MouseButton, NackReason, PassiveWaitTiming, Point, RepeatTarget,
+    SafetyOutcome, ServerEvent, TrackedTarget, VisualGesture,
 };
 use skydive_transport::ClientTransport;
 use tokio::sync::Notify;
@@ -28,7 +28,9 @@ use crate::observation::{
 };
 use crate::settlement::SettlementDetector;
 use crate::trace_log::{SessionTraceLogger, TraceRecord, sanitize_command_for_log};
-use crate::traits::{AccessibilityProvider, InputInjector, PlatformError, ScreenCaptureProvider};
+use crate::traits::{
+    AccessibilityId, AccessibilityProvider, InputInjector, PlatformError, ScreenCaptureProvider,
+};
 use crate::visual_control::{DragProbe, MAX_POINTER_AGE_MS, VisualFeedback, VisualSequence};
 
 /// Terminal status returned by [`ClientExecutor::run_goal`].
@@ -215,6 +217,41 @@ impl PointerFocus {
         } else {
             Err(PlatformError::WindowChanged)
         }
+    }
+}
+
+/// Bound before the HUD receives a prompt. A matching name or pixel patch
+/// cannot transfer the user's decision to a replacement window or control.
+struct RepeatGuard {
+    provider: Arc<dyn AccessibilityProvider>,
+    fence: Arc<DisplayFrameFence>,
+    generation: u64,
+    target: RepeatTarget,
+    window: AccessibilityId,
+    element: AccessibilityId,
+    hit: Option<skydive_proto::InteractiveNode>,
+}
+
+impl RepeatGuard {
+    fn check(&self, at: Option<(f32, f32)>) -> Result<(), PlatformError> {
+        match (&self.hit, at) {
+            (Some(node), Some(point)) => {
+                if self.provider.identify_button(&self.window, point, node)? != self.element {
+                    return Err(PlatformError::StaleTarget);
+                }
+            }
+            (None, None) => {
+                let (window, element) = self.provider.focused_input_identity()?;
+                if window != self.window || element != self.element {
+                    return Err(PlatformError::WindowChanged);
+                }
+            }
+            _ => return Err(PlatformError::StaleTarget),
+        }
+        if self.fence.current_generation() != self.generation {
+            return Err(PlatformError::StaleTarget);
+        }
+        Ok(())
     }
 }
 
@@ -630,6 +667,7 @@ impl ClientExecutor {
         let mut current_batch_seq: u64 = 0;
         let mut accepted = false;
         let mut pointer_focus: Option<PointerFocus> = None;
+        let mut pending_repeat = None;
         let mut nacked_batch_seq = None;
         let mut failed_batch_seq: Option<u64> = None;
         let mut overlay_commands = Vec::new();
@@ -767,6 +805,7 @@ impl ClientExecutor {
                     );
                 }
                 batch_results.clear();
+                pending_repeat = None;
                 stale_track = false;
                 observation = None;
                 self.crop_for = None;
@@ -818,6 +857,22 @@ impl ClientExecutor {
                 )
             {
                 continue;
+            }
+            if self.interactive_pause
+                && let ServerEvent::ComputerSafetyFinished {
+                    outcome: SafetyOutcome::ConfirmRequired,
+                    repeat_target: Some(target),
+                    ..
+                } = &event
+            {
+                let binding = self.bind_repeat(*target);
+                if observed_cutoff < transport.cancelled_through() {
+                    continue;
+                }
+                pending_repeat = match binding {
+                    Ok(guard) => Some(guard),
+                    Err(err) => break 'events Some(err),
+                };
             }
             if let Some(observer) = &self.event_observer {
                 observer(ExecutorEvent::Received(&event));
@@ -881,6 +936,14 @@ impl ClientExecutor {
                         let Some(cmd) = upd.command else {
                             continue;
                         };
+                        let repeat = pending_repeat.take();
+                        if let Some(guard) = &repeat
+                            && (RepeatTarget::for_command(&cmd) != Some(guard.target)
+                                || guard.generation != fence.current_generation()
+                                || fence.validate(upd.frame_generation).is_err())
+                        {
+                            break 'events Some(PlatformError::StaleTarget);
+                        }
                         let mut decision = match buttons.as_deref_mut() {
                             None => ButtonDecision::Allow,
                             Some(_)
@@ -1146,7 +1209,7 @@ impl ClientExecutor {
                                 cmd,
                                 CommandBody::Text { .. } | CommandBody::TextElement { .. }
                             );
-                        let defer_observer = guarded_text || buttons.is_some();
+                        let defer_observer = guarded_text || buttons.is_some() || repeat.is_some();
                         if !defer_observer && let Some(observer) = &self.command_observer {
                             observer(&cmd);
                         }
@@ -1248,6 +1311,7 @@ impl ClientExecutor {
                                     &mut overlay_commands,
                                     observation.as_ref(),
                                     keyboard_focus,
+                                    repeat.as_ref(),
                                     buttons.as_deref_mut(),
                                     &mut held,
                                     motion.as_deref_mut(),
@@ -1272,6 +1336,12 @@ impl ClientExecutor {
                                 "discarding retired command before accounting"
                             );
                             break;
+                        }
+                        // Do not replan an approved input against a different target.
+                        if repeat.is_some()
+                            && let Err(err) = res
+                        {
+                            break 'events Some(err);
                         }
                         let exec_ms =
                             u32::try_from(exec_start.elapsed().as_millis()).unwrap_or(u32::MAX);
@@ -1784,6 +1854,47 @@ impl ClientExecutor {
         None
     }
 
+    fn bind_repeat(&self, target: RepeatTarget) -> Result<RepeatGuard, PlatformError> {
+        let generation = self.frame_fence.current_generation();
+        let provider = self
+            .accessibility
+            .as_ref()
+            .ok_or(PlatformError::WindowChanged)?;
+        let (window, element, hit) = match target {
+            RepeatTarget::Focused => {
+                let (window, element) = provider.focused_input_identity()?;
+                (window, element, None)
+            }
+            RepeatTarget::Click { point } => {
+                if self.multi_display_layout.as_ref().is_some_and(|layout| {
+                    matches!(
+                        layout.resolve_point(point),
+                        ComposedHit::SwitchDisplay { .. }
+                    )
+                }) {
+                    return Err(PlatformError::StaleTarget);
+                }
+                let at = self.map_point(point)?;
+                let window = provider.foreground_window_identity()?;
+                let node = provider
+                    .element_at_point(at.0, at.1)?
+                    .filter(|node| node.enabled && !node.is_password)
+                    .ok_or(PlatformError::StaleTarget)?;
+                let element = provider.identify_button(&window, at, &node)?;
+                (window, element, Some(node))
+            }
+        };
+        Ok(RepeatGuard {
+            provider: provider.clone(),
+            fence: self.frame_fence(),
+            generation,
+            target,
+            window,
+            element,
+            hit,
+        })
+    }
+
     #[allow(
         clippy::too_many_lines,
         clippy::too_many_arguments,
@@ -1800,6 +1911,7 @@ impl ClientExecutor {
         overlay_commands: &mut Vec<CommandBody>,
         observation: Option<&Observation>,
         keyboard_focus: Option<&PointerFocus>,
+        repeat: Option<&RepeatGuard>,
         mut buttons: Option<&mut ButtonPlan>,
         held: &mut Option<HeldKey>,
         motion: Option<&mut MotionWindow>,
@@ -1831,6 +1943,12 @@ impl ClientExecutor {
                 return Err(PlatformError::Interrupted(NackReason::HumanTakeover));
             }
             Ok(())
+        };
+        let check_input = |at| {
+            if let Some(guard) = repeat {
+                guard.check(at)?;
+            }
+            check_batch()
         };
         if held.is_some() && !HeldKey::permits(cmd) {
             return Err(PlatformError::InputInjection(
@@ -2011,18 +2129,22 @@ impl ClientExecutor {
                         return Err(PlatformError::StaleTarget);
                     }
                 }
-                check_batch()?;
                 if self.config.background_first_dispatch
                     && held.is_none()
                     && *button == MouseButton::Left
                     && let Some((gx, gy)) = final_logical
                     && let Some(a11y) = &self.accessibility
-                    && a11y.try_background_invoke(gx, gy).unwrap_or(false)
                 {
-                    return Ok(snapped_out);
+                    check_input(final_logical)?;
+                    match a11y.try_background_invoke(gx, gy) {
+                        Ok(true) => return Ok(snapped_out),
+                        Ok(false) => {}
+                        Err(err) if repeat.is_some() => return Err(err),
+                        Err(err) => tracing::warn!(%err, "background click unavailable"),
+                    }
                 }
 
-                check_batch()?;
+                check_input(final_logical)?;
                 if let Err(err) = self.injector.click(*button, final_logical) {
                     if let Some(plan) = buttons {
                         plan.dispatch_uncertain();
@@ -2183,7 +2305,7 @@ impl ClientExecutor {
                             .to_owned(),
                     ));
                 }
-                check_batch()?;
+                check_input(None)?;
                 if self.config.background_first_dispatch
                     && let Some(a11y) = &self.accessibility
                     && a11y.try_background_set_value(content)?
@@ -2192,7 +2314,7 @@ impl ClientExecutor {
                 }
                 let _period_guard = (!self.isolated)
                     .then(|| crate::input_guards::PeriodSubstitutionGuard::enter_for_text(content));
-                check_batch()?;
+                check_input(None)?;
                 self.injector.inject_unicode_text(content)?;
                 Ok(None)
             }
@@ -2263,16 +2385,16 @@ impl ClientExecutor {
                         .map(|s| s.trim().to_owned())
                         .filter(|s| !s.is_empty())
                         .collect();
-                    check_batch()?;
+                    check_input(None)?;
                     self.injector.hotkey(&parts)?;
                 } else {
-                    check_batch()?;
+                    check_input(None)?;
                     self.injector.press_key(key)?;
                 }
                 Ok(None)
             }
             CommandBody::Hotkey { keys } => {
-                check_batch()?;
+                check_input(None)?;
                 self.injector.hotkey(keys)?;
                 // Give OS shell launchers (e.g. Win+R Run dialog) time to open & take focus
                 // before any immediately following `text` command in the same batch.

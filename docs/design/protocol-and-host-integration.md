@@ -483,7 +483,7 @@ limit, send live media to an in-flight request, or enable the adaptive policy.
 - `input.accepted`: `{ client_event_id, submission_id }`
 - `computer.commands`: `{ batch_seq, updates: [{ op: "begin" | "delta" | "ready" | "cancelled", id, input_video_capture_ntp_ms, frame_generation?, command }] }`
 - `computer.label.updated`: `{ label_id, title }`
-- `computer.safety.started` / `computer.safety.finished`: `{ check_id, tier: 1 | 2, outcome: "allowed" | "blocked" | "confirm_required" | "cancelled", explanation }` *(Stage 10 planned: lightweight `click_pacing` advisory metadata for medium-risk targets)*
+- `computer.safety.started`: `{ check_id, tier, target_point? }`. `computer.safety.finished`: `{ check_id, tier, outcome: "allowed" | "blocked" | "confirm_required" | "cancelled", explanation, repeat_target? }`. See [one-shot repeat binding](#repeating-a-disputed-input).
 - `computer.inspect.started`: `{ id, scope: "focused" | "frontmost_window" | "point" }`
 - `telemetry.frame`: `{ frame_id, capture_to_first_action_ms, ttft_ms, cached_input_tokens, input_tokens, output_tokens, stage_timings?, outcome_signals?, model_calls? }`. `outcome_signals` is an optional list of categorical observations (checkpoint, intervention, verification verdict, held terminal or recovery dispatch). It contains no file paths, screen contents or free-form model output. A dispatch is not a receipt, and a verification verdict is not a benchmark score.
   - `model_calls` lists logical requests in order, including in-turn retries, for example `[{"role":"actor","effort":"low"},{"role":"completion","effort":"high"},{"role":"actor","effort":"medium"}]`. Roles are `actor`, `delivery`, `destination` and `completion`. Transport retries are not new logical requests. Missing metadata does not imply any particular model or effort.
@@ -671,6 +671,23 @@ tail on approval or advance the batch on an unrelated empty receipt.
 An interactive decline or stop releases nothing. Headless executors
 return `NeedsConfirmation` if a check is required. Existing local target
 and physical input checks still apply after approval.
+
+For these checks only, `computer.safety.finished` includes `repeat_target`:
+`{"kind":"focused"}` for keys and direct text, or `{"kind":"click","point":{"x":320,"y":400}}`
+for a positioned click. This identifies **what to check**, not a new
+command or a grant. The actor still owns the exact pending command.
+No key, text, native handle or field value is added to the event.
+An ordinary check omits the field and retains its original scope options.
+
+Before showing the prompt, the interactive executor binds the local display
+generation, foreground window and keyboard recipient or click target. At
+dispatch it rechecks the focused object or the actual hit after snapping
+and pacing. On macOS compare retained AX objects; on Windows compare the
+foreground HWND and process plus the host HWND and UIA runtime ID. A
+replacement, unavailable identity or stale scope stops the attempt instead
+of automatically retrying on the new surface. Cancellation discards the
+binding. The HUD offers no session grant. The binding covers the approval
+interval, not a prior action or an atomic guarantee about future OS focus.
 
 ### 2.4 Desktop speech and task ownership
 

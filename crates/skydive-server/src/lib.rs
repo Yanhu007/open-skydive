@@ -2122,9 +2122,11 @@ mod tests {
                         ServerEvent::ComputerSafetyFinished {
                             outcome,
                             explanation,
+                            repeat_target,
                             ..
                         } => {
                             assert_eq!(outcome, SafetyOutcome::ConfirmRequired);
+                            assert_eq!(repeat_target, Some(skydive_proto::RepeatTarget::Focused));
                             assert!(!explanation.contains("marker"));
                             break;
                         }

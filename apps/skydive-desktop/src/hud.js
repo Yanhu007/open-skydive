@@ -12,6 +12,7 @@
   const stopBtn = document.getElementById("stop-btn");
   const approvalBanner = document.getElementById("approval-banner");
   const approvalReason = document.getElementById("approval-reason");
+  const approveSession = document.getElementById("approve-session");
 
   const SPEEDS = [
     { value: "deliberate", badge: "0.5×", title: "Deliberate" },
@@ -80,7 +81,7 @@
   }
 
   document.getElementById("approve-once").addEventListener("click", () => decide(true, "once"));
-  document.getElementById("approve-session").addEventListener("click", () => decide(true, "session"));
+  approveSession.addEventListener("click", () => decide(true, "session"));
   document.getElementById("decline-action").addEventListener("click", () => decide(false, "once"));
 
   function syncPauseButton() {
@@ -180,6 +181,7 @@
         setStatus(ev.title.startsWith("Completed") ? "ready" : "stopped", ev.title);
       } else if (ev.kind === "guardian_prompt" && taskId) {
         checkId = ev.check_id;
+        approveSession.classList.toggle("hidden", Boolean(ev.once_only));
         approvalReason.textContent = ev.explanation;
         approvalReason.title = ev.explanation;
         approvalBanner.classList.remove("hidden");

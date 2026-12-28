@@ -63,6 +63,8 @@ pub enum DesktopUiEvent {
         check_id: String,
         /// Human-readable policy explanation.
         explanation: String,
+        #[serde(default)]
+        once_only: bool,
     },
     GuardianDismissed,
     /// Displays a lightweight near-cursor `ClickPacing` countdown ring before committing a
@@ -353,6 +355,7 @@ impl DesktopTasks {
             check_id,
             outcome: SafetyOutcome::ConfirmRequired,
             explanation,
+            repeat_target,
             ..
         } = event
         {
@@ -367,6 +370,7 @@ impl DesktopTasks {
             return Some(DesktopUiEvent::GuardianPrompt {
                 check_id: check_id.clone(),
                 explanation: explanation.clone(),
+                once_only: repeat_target.is_some(),
             });
         }
         None
@@ -698,11 +702,13 @@ impl DesktopSessionController {
                 check_id,
                 outcome: SafetyOutcome::ConfirmRequired,
                 explanation,
+                repeat_target,
                 ..
             } => {
                 out.push(DesktopUiEvent::GuardianPrompt {
                     check_id,
                     explanation,
+                    once_only: repeat_target.is_some(),
                 });
             }
             _ => {}

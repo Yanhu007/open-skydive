@@ -429,9 +429,9 @@ mod tests {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         use skydive_platform::{
-            AccessibilityProvider, AccessibilitySnapshot, CapturedRgbaFrame, ClientExecutor,
-            DragEvent, ExecutorConfig, ExecutorOutcome, ExecutorStatus, InputInjector,
-            PlatformError, ScreenCaptureProvider,
+            AccessibilityId, AccessibilityProvider, AccessibilitySnapshot, CapturedRgbaFrame,
+            ClientExecutor, DragEvent, ExecutorConfig, ExecutorOutcome, ExecutorStatus,
+            InputInjector, PlatformError, ScreenCaptureProvider,
         };
         use skydive_proto::MouseButton;
         use skydive_transport::ServerTransport;
@@ -561,6 +561,163 @@ mod tests {
             }
         }
 
+        #[derive(Default)]
+        struct ApprovalView {
+            window: AtomicUsize,
+            control: AtomicUsize,
+        }
+
+        impl AccessibilityProvider for ApprovalView {
+            fn inspect_frontmost(&self) -> Result<AccessibilitySnapshot, PlatformError> {
+                Ok(AccessibilitySnapshot {
+                    frontmost_app: "Editor".into(),
+                    ..Default::default()
+                })
+            }
+
+            fn element_at_point(
+                &self,
+                _: f32,
+                _: f32,
+            ) -> Result<Option<InteractiveNode>, PlatformError> {
+                Ok(Some(InteractiveNode {
+                    role: "Button".into(),
+                    name: "Next".into(),
+                    bounds: RectPx {
+                        x: 940,
+                        y: 520,
+                        width: 40,
+                        height: 40,
+                    },
+                    enabled: true,
+                    is_password: false,
+                }))
+            }
+
+            fn foreground_window_identity(&self) -> Result<AccessibilityId, PlatformError> {
+                Ok(AccessibilityId::Window {
+                    handle: self.window.load(Ordering::Acquire) + 1,
+                    process_id: 7,
+                })
+            }
+
+            fn identify_button(
+                &self,
+                window: &AccessibilityId,
+                _: (f32, f32),
+                _: &InteractiveNode,
+            ) -> Result<AccessibilityId, PlatformError> {
+                let (current, element) = self.focused_input_identity()?;
+                if window != &current {
+                    return Err(PlatformError::WindowChanged);
+                }
+                Ok(element)
+            }
+
+            fn focused_input_identity(
+                &self,
+            ) -> Result<(AccessibilityId, AccessibilityId), PlatformError> {
+                let handle = self.control.load(Ordering::Acquire);
+                if handle == 2 {
+                    return Err(PlatformError::StaleTarget);
+                }
+                Ok((
+                    self.foreground_window_identity()?,
+                    AccessibilityId::Hosted {
+                        handle: handle + 1,
+                        runtime_id: vec![5],
+                    },
+                ))
+            }
+        }
+
+        #[tokio::test]
+        async fn repeat_consent_cannot_follow_a_replaced_target() {
+            use skydive_platform::ExecutorEvent;
+            use skydive_proto::{ApprovalScope, SafetyOutcome};
+
+            for input in [
+                CommandBody::Press { key: "Down".into() },
+                CommandBody::Click {
+                    button: MouseButton::Left,
+                    point: Some(Point::new(500.0, 500.0)),
+                },
+            ] {
+                for (window, control) in [(0, 0), (1, 0), (0, 1), (0, 2)] {
+                    let view = Arc::new(ApprovalView::default());
+                    let injector = Arc::new(RecordingInjector::default());
+                    let (mut client, server) = in_memory_pair(32);
+                    let runner = ScriptedTurnRunner::new(vec![
+                        vec![input.clone()],
+                        vec![input.clone(), CommandBody::Press { key: "End".into() }],
+                        vec![CommandBody::Done {
+                            summary: "Checked".into(),
+                        }],
+                    ]);
+                    let actor = SessionActor::new(
+                        SessionConfig::sidecar("handoff").with_instant_router(false),
+                        server,
+                        Arc::new(runner),
+                    )
+                    .with_interactive_approvals()
+                    .with_repeat_confirmation();
+                    let task = tokio::spawn(actor.run());
+                    let sender = client.control_sender();
+                    let mut executor = ClientExecutor::new(
+                        ExecutorConfig::default(),
+                        mapper(),
+                        injector.clone(),
+                        Some(view.clone()),
+                        None,
+                    )
+                    .with_isolated_desktop()
+                    .with_interactive_controls(Arc::new(move |event| {
+                        if let ExecutorEvent::Received(ServerEvent::ComputerSafetyFinished {
+                            check_id,
+                            outcome: SafetyOutcome::ConfirmRequired,
+                            ..
+                        }) = event
+                        {
+                            view.window.store(window, Ordering::Release);
+                            view.control.store(control, Ordering::Release);
+                            sender
+                                .try_send(ClientEvent::ComputerSafetyDecision {
+                                    check_id: check_id.clone(),
+                                    approved: true,
+                                    scope: ApprovalScope::Once,
+                                })
+                                .unwrap();
+                        }
+                    }));
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        executor.run_goal(&mut client, "Navigate", ExecutionMode::Act, 6),
+                    )
+                    .await
+                    .unwrap();
+                    drop(executor);
+                    drop(client);
+                    assert!(matches!(
+                        task.await.unwrap(),
+                        Ok(()) | Err(skydive_transport::TransportError::Closed)
+                    ));
+                    let unchanged = window == 0 && control == 0;
+                    let events = injector.events.lock().unwrap();
+                    assert_eq!(
+                        events.len(),
+                        1 + usize::from(unchanged),
+                        "window={window} control={control}: {events:?}, {result:?}"
+                    );
+                    if unchanged {
+                        assert_eq!(events[0], events[1]);
+                        assert_eq!(result.status, ExecutorStatus::Completed);
+                    } else {
+                        assert_ne!(result.status, ExecutorStatus::Completed);
+                    }
+                }
+            }
+        }
+
         fn repeat_script(disputed: bool, speculative_tail: bool) -> CheckedScript {
             let key = CommandBody::Press { key: "Down".into() };
             let done = CommandBody::Done {
@@ -621,7 +778,7 @@ mod tests {
                     ExecutorConfig::default(),
                     mapper(),
                     injector.clone(),
-                    None,
+                    Some(Arc::new(ApprovalView::default())),
                     Some(Arc::new(SecondInputView(injector.clone()))),
                 )
                 .with_isolated_desktop();
@@ -1266,6 +1423,7 @@ mod tests {
                         tier: SafetyTier::Tier1,
                         outcome: SafetyOutcome::ConfirmRequired,
                         explanation: "Old approval".into(),
+                        repeat_target: None,
                     },
                     update(
                         1,
@@ -2021,6 +2179,7 @@ mod tests {
                             tier: skydive_proto::SafetyTier::Tier1,
                             outcome: skydive_proto::SafetyOutcome::Allowed,
                             explanation: "Allowed by policy".into(),
+                            repeat_target: None,
                         })
                         .await
                         .unwrap();

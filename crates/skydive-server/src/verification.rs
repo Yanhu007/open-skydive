@@ -277,7 +277,7 @@ pub(super) const fn agrees(command: &CommandBody, result: OutcomeSignal) -> bool
 pub(super) struct Rejection {
     pub finding: Finding,
     /// A match can require a new approval, never grant one.
-    pub disputed_input: Option<u64>,
+    pub disputed_input: Option<crate::session::ReplayKey>,
     /// Only the first inspection after an acknowledged edit can use its response area.
     pub response: Option<ViewChange>,
 }

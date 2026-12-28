@@ -21,8 +21,8 @@ pub use events::{
     ApprovalScope, ClientEvent, CommandExecutionResult, CommandTiming, CommandUpdate,
     CommandUpdateOp, DragFeedback, InspectScope, InteractiveNode, MAX_MEMORY_ATTACHMENT_BYTES,
     MemoryHistoryEntry, ModelCall, NackReason, OutcomeSignal, PassiveWaitTiming,
-    PassiveWaitTrigger, RectPx, SafetyOutcome, SafetyTier, ServerEvent, SessionCapabilities,
-    StageTimings, TRACK_REST_MS, TrackedTarget,
+    PassiveWaitTrigger, RectPx, RepeatTarget, SafetyOutcome, SafetyTier, ServerEvent,
+    SessionCapabilities, StageTimings, TRACK_REST_MS, TrackedTarget,
 };
 pub use frame::{
     AudioOpusPayload, ContextFrame, CursorCropPayload, ENVELOPE_HEADER_LEN, Envelope,

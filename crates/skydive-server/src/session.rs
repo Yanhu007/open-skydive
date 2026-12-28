@@ -19,9 +19,9 @@ use skydive_proto::dsl::primary_modifier;
 use skydive_proto::{
     AxDiffTracker, ClientEvent, CommandBody, CommandUpdate, CommandUpdateOp, DragFeedback,
     InspectScope, MAX_TRACK_AGE_MS, MOTION_HORIZON_MS, ModelCall, MouseButton, OutcomeSignal,
-    Point, ReasoningEffort, SafetyOutcome, SafetyTier, ScreenFramePayload, ServerEvent, ServerMode,
-    SessionCapabilities, TRACK_REST_MS, TrackedTarget, VisualBatch, VisualGesture, format_ax_diff,
-    format_dsl_line,
+    Point, ReasoningEffort, RepeatTarget, SafetyOutcome, SafetyTier, ScreenFramePayload,
+    ServerEvent, ServerMode, SessionCapabilities, TRACK_REST_MS, TrackedTarget, VisualBatch,
+    VisualGesture, format_ax_diff, format_dsl_line,
 };
 use skydive_transport::{ServerTransport, TransportError};
 use tokio::sync::mpsc;
@@ -177,9 +177,19 @@ fn normalize_hotkey(keys: &[String]) -> Vec<String> {
     keys.iter().map(|k| k.to_ascii_lowercase()).collect()
 }
 
-// Match the dispatched arguments, not the truncated history line. An
-// implicit pointer or a renumbered AX index cannot identify the same input.
-fn replay_key(command: &CommandBody) -> Option<u64> {
+/// Local comparison only. Never persist a fingerprint of typed input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ReplayKey(u64);
+
+impl std::fmt::Debug for ReplayKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReplayKey(..)")
+    }
+}
+
+/// Match the dispatched arguments, not the truncated history line. An
+/// implicit pointer or a renumbered AX index cannot identify the same input.
+pub fn replay_key(command: &CommandBody) -> Option<ReplayKey> {
     let mut hash = DefaultHasher::new();
     match command {
         CommandBody::Press { .. } | CommandBody::Hotkey { .. } => {
@@ -200,7 +210,7 @@ fn replay_key(command: &CommandBody) -> Option<u64> {
         CommandBody::Text { content } => ("text", content).hash(&mut hash),
         _ => return None,
     }
-    Some(hash.finish())
+    Some(ReplayKey(hash.finish()))
 }
 
 /// Returns true for hotkeys where consecutive repetition in one turn is legitimate (e.g. undo/redo/zoom/paste/nav).
@@ -440,7 +450,7 @@ struct SentAction {
     id: String,
     line: String,
     evidence: ActionEvidence,
-    replay_key: Option<u64>,
+    replay_key: Option<ReplayKey>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -640,8 +650,8 @@ pub struct SessionActor {
     watch_timeouts: u8,
     origin_reference: EditReference,
     idle_rejection: Option<Rejection>,
-    last_sent_input: Option<u64>,
-    uncertain_inputs: Vec<u64>,
+    last_sent_input: Option<ReplayKey>,
+    uncertain_inputs: Vec<ReplayKey>,
     selection: SelectionGuard,
     latest_action_ctx: ActionContext,
     ax_diff_tracker: AxDiffTracker,
@@ -1352,6 +1362,7 @@ impl SessionActor {
                             tier: SafetyTier::Tier1,
                             outcome: SafetyOutcome::Blocked,
                             explanation: decision.explanation,
+                            repeat_target: None,
                         })
                         .await?;
                     break;
@@ -1372,6 +1383,7 @@ impl SessionActor {
                             tier: SafetyTier::Tier1,
                             outcome: SafetyOutcome::ConfirmRequired,
                             explanation: decision.explanation,
+                            repeat_target: None,
                         })
                         .await?;
                     break;
@@ -2325,14 +2337,15 @@ impl SessionActor {
                                 continue;
                             }
                         }
-                        let (decision, maybe_check_id) =
-                            if is_act && self.needs_replay_approval(&cmd, saw_mutating_action) {
-                                self.guardian
-                                    .evaluate_disputed_replay(&cmd, &self.latest_action_ctx)
-                            } else {
-                                self.guardian
-                                    .evaluate_and_register(&cmd, &self.latest_action_ctx)
-                            };
+                        let disputed =
+                            is_act && self.needs_replay_approval(&cmd, saw_mutating_action);
+                        let (decision, maybe_check_id) = if disputed {
+                            self.guardian
+                                .evaluate_disputed_replay(&cmd, &self.latest_action_ctx)
+                        } else {
+                            self.guardian
+                                .evaluate_and_register(&cmd, &self.latest_action_ctx)
+                        };
                         // Interactive telemetry is held until dispatch and discarded
                         // on decline or cancellation. A headless prompt is not a dispatch.
                         if replanning
@@ -2515,6 +2528,7 @@ impl SessionActor {
                                         tier: SafetyTier::Tier1,
                                         outcome: SafetyOutcome::Blocked,
                                         explanation: decision.explanation,
+                                        repeat_target: None,
                                     })
                                     .await?;
                             }
@@ -2538,6 +2552,11 @@ impl SessionActor {
                                         tier: SafetyTier::Tier1,
                                         outcome: SafetyOutcome::ConfirmRequired,
                                         explanation: decision.explanation,
+                                        repeat_target: if disputed {
+                                            RepeatTarget::for_command(&cmd)
+                                        } else {
+                                            None
+                                        },
                                     })
                                     .await?;
                             }

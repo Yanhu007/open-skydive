@@ -378,14 +378,9 @@ impl MacOsAccessibilityProvider {
         Ok((snapshot, focused_window))
     }
 
-    fn check_focus(window: &AccessibilityId) -> Result<(), PlatformError> {
+    fn check_focus(self, window: &AccessibilityId) -> Result<(), PlatformError> {
         // The focused window can change within one app during traversal or hit testing.
-        // SAFETY: `AXUIElementCreateSystemWide` returns an owned reference.
-        let current = OwnedCf::from_raw(unsafe { AXUIElementCreateSystemWide() })
-            .and_then(|sys| copy_ax_attr(sys.as_ptr(), c"AXFocusedApplication"))
-            .and_then(|app| copy_ax_attr(app.as_ptr(), c"AXFocusedWindow"))
-            .ok_or(PlatformError::WindowChanged)?;
-        if &AccessibilityId::Ax(AxIdentity(current)) != window {
+        if &self.foreground_window_identity()? != window {
             return Err(PlatformError::WindowChanged);
         }
         Ok(())
@@ -406,8 +401,47 @@ impl AccessibilityProvider for MacOsAccessibilityProvider {
     ) -> Result<(AccessibilitySnapshot, AccessibilityId), PlatformError> {
         let (snapshot, window) = Self::snapshot(true)?;
         let id = AccessibilityId::Ax(AxIdentity(window.ok_or(PlatformError::WindowChanged)?));
-        Self::check_focus(&id)?;
+        self.check_focus(&id)?;
         Ok((snapshot, id))
+    }
+
+    fn foreground_window_identity(&self) -> Result<AccessibilityId, PlatformError> {
+        // SAFETY: `AXUIElementCreateSystemWide` returns an owned reference.
+        let current = OwnedCf::from_raw(unsafe { AXUIElementCreateSystemWide() })
+            .and_then(|sys| copy_ax_attr(sys.as_ptr(), c"AXFocusedApplication"))
+            .and_then(|app| copy_ax_attr(app.as_ptr(), c"AXFocusedWindow"))
+            .ok_or(PlatformError::WindowChanged)?;
+        Ok(AccessibilityId::Ax(AxIdentity(current)))
+    }
+
+    fn focused_input_identity(&self) -> Result<(AccessibilityId, AccessibilityId), PlatformError> {
+        if !Self::is_trusted() || crate::input_guards::is_os_secure_input_enabled() {
+            return Err(PlatformError::StaleTarget);
+        }
+        // SAFETY: The system-wide element and copied attributes are owned references.
+        let sys = OwnedCf::from_raw(unsafe { AXUIElementCreateSystemWide() })
+            .ok_or(PlatformError::WindowChanged)?;
+        let focused = copy_ax_attr(sys.as_ptr(), c"AXFocusedUIElement")
+            .ok_or(PlatformError::WindowChanged)?;
+        let role = copy_ax_string(focused.as_ptr(), c"AXRole").ok_or(PlatformError::StaleTarget)?;
+        let subrole = copy_ax_string(focused.as_ptr(), c"AXSubrole");
+        if is_password_element(&role, subrole.as_deref()) {
+            return Err(PlatformError::StaleTarget);
+        }
+        let owner =
+            copy_ax_attr(focused.as_ptr(), c"AXWindow").ok_or(PlatformError::WindowChanged)?;
+        let window = AccessibilityId::Ax(AxIdentity(owner));
+        self.check_focus(&window)?;
+        let focused = AxIdentity(focused);
+        if copy_ax_attr(sys.as_ptr(), c"AXFocusedUIElement")
+            .map(AxIdentity)
+            .as_ref()
+            != Some(&focused)
+            || crate::input_guards::is_os_secure_input_enabled()
+        {
+            return Err(PlatformError::WindowChanged);
+        }
+        Ok((window, AccessibilityId::Ax(focused)))
     }
 
     fn identify_button(
@@ -426,7 +460,7 @@ impl AccessibilityProvider for MacOsAccessibilityProvider {
         {
             return Err(PlatformError::StaleTarget);
         }
-        Self::check_focus(window)?;
+        self.check_focus(window)?;
         Ok(AccessibilityId::Ax(AxIdentity(hit)))
     }
 
@@ -456,7 +490,7 @@ impl AccessibilityProvider for MacOsAccessibilityProvider {
                 )));
             }
         };
-        Self::check_focus(window)?;
+        self.check_focus(window)?;
         Ok(busy)
     }
 

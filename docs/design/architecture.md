@@ -211,7 +211,7 @@ To give `/responses` **temporal awareness and long-horizon memory** while keepin
    - **Tier 1 (`< 2 ms`, deterministic rules)**: Blocks self-control of `open-skydive` / password managers / OS keychain / destructive shell commands, blocks password-field text injection, and flags external send/delete/payment triggers.
    - **Tier 2 (Classifier + `ClickPacing` + `GuardianCard`)**:
      - **Lightweight `ClickPacing` (Planned — Stage 10)**: For medium-risk clicks, displays a brief near-cursor countdown ring/pill before committing; any physical mouse movement or `Esc` cancels immediately without requiring a full dialog click.
-     - **Full `GuardianCard` / Host RPC Approval**: High-impact irreversible actions pause at the target coordinate and surface a 1-click `Approve Once` / `Session` / `Cancel` card (or delegate to `host.request_approval`). [Disputed input repeats](protocol-and-host-integration.md#repeating-a-disputed-input) are single-use. A pending check is not an empty model reply and cannot start an automatic retry.
+     - **Full `GuardianCard` / Host RPC Approval**: High-impact irreversible actions pause at the target coordinate and surface a 1-click `Approve Once` / `Session` / `Cancel` card (or delegate to `host.request_approval`). [Disputed input repeats](protocol-and-host-integration.md#repeating-a-disputed-input) are single-use. The interactive executor binds the window and actual target before presenting that decision and rechecks them at dispatch. A pending check is not an empty model reply and cannot start an automatic retry.
 
 ---
 

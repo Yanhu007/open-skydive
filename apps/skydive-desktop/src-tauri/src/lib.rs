@@ -170,9 +170,13 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), async {
             let check = loop {
                 let event = client.recv_event().await.unwrap();
-                if let Some(DesktopUiEvent::GuardianPrompt { check_id, .. }) =
-                    tasks.on_control(&id, &event)
+                if let Some(DesktopUiEvent::GuardianPrompt {
+                    check_id,
+                    once_only,
+                    ..
+                }) = tasks.on_control(&id, &event)
                 {
+                    assert!(!once_only);
                     break check_id;
                 }
             };

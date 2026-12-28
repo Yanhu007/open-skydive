@@ -31,9 +31,9 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
-    GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    STATE_SYSTEM_BUSY, WindowFromPoint,
+    EnumChildWindows, GA_ROOT, GUITHREADINFO, GWL_STYLE, GetAncestor, GetClassNameW,
+    GetForegroundWindow, GetGUIThreadInfo, GetWindowLongW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindowVisible, STATE_SYSTEM_BUSY, WindowFromPoint,
 };
 use windows_sys::core::BOOL;
 
@@ -98,6 +98,47 @@ impl AccessibilityProvider for Win32AccessibilityProvider {
             return Err(PlatformError::WindowChanged);
         }
         Ok((snapshot, id))
+    }
+
+    fn foreground_window_identity(&self) -> Result<AccessibilityId, PlatformError> {
+        // SAFETY: Read-only foreground query; never dereference the HWND.
+        window_id(unsafe { GetForegroundWindow() })
+    }
+
+    fn focused_input_identity(&self) -> Result<(AccessibilityId, AccessibilityId), PlatformError> {
+        let uia = create_uia().ok_or(PlatformError::WindowChanged)?;
+        // SAFETY: Query the foreground input queue and UIA on this thread. Keep
+        // only the host handle and copied runtime ID, not the COM interface.
+        unsafe {
+            let fg = GetForegroundWindow();
+            let window = window_id(fg)?;
+            let focused = uia
+                .GetFocusedElement()
+                .map_err(|_| PlatformError::WindowChanged)?;
+            let runtime_id = runtime_id(&focused).ok_or(PlatformError::StaleTarget)?;
+            let mut info = GUITHREADINFO {
+                cbSize: u32::try_from(size_of::<GUITHREADINFO>()).expect("GUI thread info size"),
+                ..Default::default()
+            };
+            if !focused.CurrentIsPassword().is_ok_and(|pw| !pw.as_bool())
+                || !focused
+                    .CurrentHasKeyboardFocus()
+                    .is_ok_and(windows::core::BOOL::as_bool)
+                || GetGUIThreadInfo(0, &raw mut info) == 0
+                || info.hwndFocus.is_null()
+                || GetAncestor(info.hwndFocus, GA_ROOT) != fg
+                || window_id(GetForegroundWindow())? != window
+            {
+                return Err(PlatformError::WindowChanged);
+            }
+            Ok((
+                window,
+                AccessibilityId::Hosted {
+                    handle: info.hwndFocus as usize,
+                    runtime_id,
+                },
+            ))
+        }
     }
 
     #[allow(clippy::cast_possible_truncation)]

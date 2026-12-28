@@ -134,7 +134,7 @@ impl GuardianEngine {
                 " "
             };
             decision.explanation = format!(
-                "{}{separator}This {kind} was already sent. Repeat it once? Approval applies only to this action.",
+                "{}{separator}This {kind} may have taken effect. Repeat once?",
                 decision.explanation
             );
             decision.outcome = SafetyOutcome::ConfirmRequired;
