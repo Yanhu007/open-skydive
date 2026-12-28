@@ -119,6 +119,12 @@ impl Panel {
                     process_id: std::process::id()
                 }
             );
+            assert_ne!(
+                provider
+                    .button_window_busy(&window)
+                    .expect("query idle window"),
+                Some(true)
+            );
             let mut matches = snapshot
                 .interactive_nodes
                 .into_iter()
@@ -211,4 +217,12 @@ fn distinguish_button_and_window_replacement() {
     let switched = other.inspect(second, true);
     assert_eq!(replaced.1, switched.1);
     assert_ne!(replaced.0, switched.0, "window replacement went undetected");
+    let reader = thread::spawn(move || {
+        assert!(matches!(
+            Win32AccessibilityProvider::new().button_window_busy(&replaced.0),
+            Err(PlatformError::WindowChanged)
+        ));
+    });
+    other.pump_until(|| reader.is_finished());
+    reader.join().expect("old window accepted for activity");
 }

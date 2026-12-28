@@ -2253,6 +2253,8 @@ mod tests {
             enum AfterClick {
                 Stay,
                 Pause,
+                Takeover,
+                TakeoverOnRefresh,
                 SwitchApp,
                 MoveWindow,
                 ReplaceWindow,
@@ -2483,7 +2485,7 @@ mod tests {
                     completions: AtomicUsize::default(),
                     after,
                 });
-                let mut executor = ClientExecutor::new(
+                let executor = ClientExecutor::new(
                     ExecutorConfig {
                         max_settle_wait_ms: 30,
                         ..config
@@ -2493,35 +2495,44 @@ mod tests {
                     Some(panel.clone()),
                     Some(panel.clone()),
                 )
-                .with_isolated_desktop()
-                .with_event_observer(Arc::new(move |event| {
-                    if let ExecutorEvent::Received(ServerEvent::ComputerCommands {
-                        updates, ..
-                    }) = event
-                        && updates
-                            .iter()
-                            .any(|u| matches!(u.command, Some(CommandBody::Done { .. })))
-                    {
-                        panel.completions.fetch_add(1, Ordering::Release);
-                    }
-                    if after == AfterClick::SwitchOnVerification {
-                        if let ExecutorEvent::Received(ServerEvent::ComputerCommands {
-                            updates,
-                            ..
-                        }) = event
-                            && updates
+                .with_isolated_desktop();
+                let human = executor.human_interrupt_flag();
+                let mut executor =
+                    executor.with_event_observer(Arc::new(move |event| match event {
+                        ExecutorEvent::Received(ServerEvent::ComputerCommands {
+                            updates, ..
+                        }) => {
+                            if updates
                                 .iter()
-                                .any(|u| matches!(u.command, Some(CommandBody::VerifyUia { .. })))
+                                .any(|u| matches!(u.command, Some(CommandBody::Done { .. })))
+                            {
+                                panel.completions.fetch_add(1, Ordering::Release);
+                            }
+                            if after == AfterClick::SwitchOnVerification
+                                && updates.iter().any(|u| {
+                                    matches!(u.command, Some(CommandBody::VerifyUia { .. }))
+                                })
+                            {
+                                panel.clicked.store(true, Ordering::Release);
+                            }
+                        }
+                        ExecutorEvent::Received(ServerEvent::ComputerInspectStarted { .. })
+                            if after == AfterClick::TakeoverOnRefresh =>
                         {
+                            human.store(true, Ordering::Release);
+                        }
+                        ExecutorEvent::Applied(_) if after != AfterClick::SwitchOnVerification => {
                             panel.clicked.store(true, Ordering::Release);
+                            match after {
+                                AfterClick::Takeover => human.store(true, Ordering::Release),
+                                AfterClick::Pause => {
+                                    sender.try_send(ClientEvent::SessionPause).unwrap();
+                                }
+                                _ => {}
+                            }
                         }
-                    } else if matches!(event, ExecutorEvent::Applied(_)) {
-                        panel.clicked.store(true, Ordering::Release);
-                        if after == AfterClick::Pause {
-                            sender.try_send(ClientEvent::SessionPause).unwrap();
-                        }
-                    }
-                }));
+                        _ => {}
+                    }));
                 let result = tokio::time::timeout(
                     Duration::from_secs(4),
                     executor.run_goal(&mut client, request, ExecutionMode::Act, 10),
@@ -2537,6 +2548,28 @@ mod tests {
                 ));
                 let events = injector.events.lock().unwrap().clone();
                 (result, events, stats)
+            }
+
+            #[tokio::test]
+            async fn takeover_stops_button_results_and_refreshes_before_the_next_request() {
+                let click = ["click left 500,500"];
+                for (after, requests) in [
+                    (AfterClick::Takeover, 1),
+                    (AfterClick::TakeoverOnRefresh, 2),
+                ] {
+                    let (result, events, stats) = measure(
+                        ONCE,
+                        vec![button("Advance", 800, 320)],
+                        &[&click, &click, &["done \"Checked\""]],
+                        after,
+                        ExecutorConfig::default(),
+                    )
+                    .await;
+                    assert_eq!(result.status, ExecutorStatus::PausedByUser, "{after:?}");
+                    assert_eq!(events.len(), 1);
+                    assert_eq!(result.button_progress.unwrap().remaining, Some(0));
+                    assert_eq!(stats.requests, requests, "{after:?}");
+                }
             }
 
             #[tokio::test]

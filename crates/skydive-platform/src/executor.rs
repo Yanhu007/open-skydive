@@ -581,12 +581,24 @@ impl ClientExecutor {
             && self.decision_frame.is_some()
             && (!self.config.multi_display_composition || self.mapper.display_count() == 1)
             && (self.isolated || self.decision_app.is_some());
+        let desktop_state = self.desktop_state();
+        if let Err(err) = self.check_button_takeover() {
+            return self.finish_outcome(
+                ExecutorStatus::PausedByUser,
+                err.to_string(),
+                0,
+                started,
+                None,
+                vec![],
+                vec![],
+            );
+        }
         if let Err(err) = transport
             .send_event(ClientEvent::InputTextAppend {
                 client_event_id: EVENT_ID.to_owned(),
                 submission_id: SUBMISSION_ID.to_owned(),
                 text: goal.to_owned(),
-                desktop_state: self.desktop_state(),
+                desktop_state,
                 mode,
                 steer: false,
                 partial: false,
@@ -806,6 +818,9 @@ impl ClientExecutor {
             if let Some(observer) = &self.event_observer {
                 observer(ExecutorEvent::Received(&event));
             }
+            if let Err(err) = self.check_button_takeover() {
+                break 'events Some(err);
+            }
             // A nack can now stop the producer before telemetry. Charge it once on the
             // recovery request, whether or not a trailing telemetry event was queued.
             let turn_ended = match &event {
@@ -910,9 +925,7 @@ impl ClientExecutor {
                         if decision != ButtonDecision::RefreshCompletion
                             && let CommandBody::Done { summary } = &cmd
                         {
-                            if decision == ButtonDecision::Reject
-                                || (buttons.is_some() && human.load(Ordering::Acquire))
-                            {
+                            if decision == ButtonDecision::Reject {
                                 break 'events Some(PlatformError::InputInjection(
                                     "Cannot finish without a new observation after all requested clicks.".into()
                                 ));
@@ -1457,16 +1470,7 @@ impl ClientExecutor {
                         .send_inspect_result(&id, transport, Inspection::Refresh)
                         .await
                     {
-                        let _ = self.injector.release_all();
-                        return self.finish_outcome(
-                            ExecutorStatus::Failed,
-                            err.to_string(),
-                            total_steps,
-                            started,
-                            latest_webp,
-                            overlay_commands,
-                            trace,
-                        );
+                        break 'events Some(err);
                     }
                     motion = self.motion_window(visual_control, false);
                     stale_track = false;
@@ -1686,6 +1690,9 @@ impl ClientExecutor {
                             window.target = Some(track);
                         }
                     }
+                    if let Err(err) = self.check_button_takeover() {
+                        break 'events Some(err);
+                    }
                     let results = std::mem::take(&mut batch_results);
                     if transport
                         .send_event(ClientEvent::ComputerCommandResults {
@@ -1761,6 +1768,17 @@ impl ClientExecutor {
             overlay_commands,
             trace,
         )
+    }
+
+    // Both acknowledgements and refreshed inspections can start a model turn.
+    // Check again after slow capture or accessibility calls, not just before input.
+    fn check_button_takeover(&self) -> Result<(), PlatformError> {
+        if self.button_window.is_some() && self.human_interrupted.load(Ordering::Acquire) {
+            return Err(PlatformError::InputInjection(
+                "physical input interrupted the button sequence".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn check_speculative_guards(&self) -> Option<NackReason> {
@@ -2743,6 +2761,7 @@ impl ClientExecutor {
         let compacted_nodes =
             skydive_proto::compact_accessibility_nodes(&snap.interactive_nodes, snap.window_bounds);
         self.last_compacted_nodes.clone_from(&compacted_nodes);
+        self.check_button_takeover()?;
         transport
             .send_event(ClientEvent::ComputerInspectResult {
                 id: id.to_owned(),

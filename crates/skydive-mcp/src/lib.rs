@@ -107,6 +107,37 @@ mod tests {
     }
 
     #[test]
+    fn sidecar_mcp_backend_does_not_downgrade_buttons_to_text_without_an_injector() {
+        use skydive_platform::ButtonSequence;
+        use skydive_server::ScriptedTurnRunner;
+        use std::sync::Arc;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let runner = Arc::new(ScriptedTurnRunner::new(vec![vec![
+            skydive_proto::CommandBody::Done {
+                summary: "Text only".into(),
+            },
+        ]]));
+        let backend =
+            SidecarMcpBackend::spawn(rt.handle().clone(), "text-only", runner, None, None);
+        let buttons = ButtonSequence {
+            app: "Review",
+            first: "Advance",
+            then: Some(("Advance", 100)),
+        };
+        assert_eq!(backend.run_local_buttons(buttons, 4)["status"], "failed");
+        let result = backend.run_task(ComputerTaskArgs {
+            goal: buttons.instruction(),
+            mode: skydive_proto::ExecutionMode::Act,
+            speed: skydive_proto::CursorSpeed::Balanced,
+            target_app: None,
+            max_steps: 4,
+        });
+        assert_eq!(result["status"], "completed");
+        assert!(result.get("button_progress").is_none());
+    }
+
+    #[test]
     fn sidecar_mcp_backend_rejects_steering_a_finished_task() {
         use std::sync::Arc;
 

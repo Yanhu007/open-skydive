@@ -19,9 +19,10 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationLegacyIAccessiblePattern, IUIAutomationTextPattern, IUIAutomationValuePattern,
     TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
     UIA_ComboBoxControlTypeId, UIA_EditControlTypeId, UIA_HyperlinkControlTypeId,
-    UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId, UIA_ListItemControlTypeId,
-    UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_TabItemControlTypeId,
-    UIA_TextControlTypeId, UIA_TextPatternId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
+    UIA_InvokePatternId, UIA_IsLegacyIAccessiblePatternAvailablePropertyId,
+    UIA_LegacyIAccessiblePatternId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_RadioButtonControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
+    UIA_TextPatternId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
 };
 use windows::core::BSTR;
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
@@ -170,19 +171,24 @@ impl AccessibilityProvider for Win32AccessibilityProvider {
             {
                 return Err(PlatformError::WindowChanged);
             }
-            let busy = match root.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
-                UIA_LegacyIAccessiblePatternId,
-            ) {
-                Ok(pattern) => Some(
-                    pattern.CurrentState().map_err(|_| {
+            let available = root
+                .GetCurrentPropertyValue(UIA_IsLegacyIAccessiblePatternAvailablePropertyId)
+                .and_then(|value| bool::try_from(&value))
+                .map_err(|_| {
+                    PlatformError::Accessibility("Failed to query window activity support".into())
+                })?;
+            let busy = if available {
+                let state = root
+                    .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                        UIA_LegacyIAccessiblePatternId,
+                    )
+                    .and_then(|pattern| pattern.CurrentState())
+                    .map_err(|_| {
                         PlatformError::Accessibility("Failed to read window activity".into())
-                    })? & STATE_SYSTEM_BUSY
-                        != 0,
-                ),
-                Err(err) => {
-                    tracing::debug!(code = err.code().0, "window activity pattern unavailable");
-                    None
-                }
+                    })?;
+                Some(state & STATE_SYSTEM_BUSY != 0)
+            } else {
+                None
             };
             if &window_id(GetForegroundWindow())? != window {
                 return Err(PlatformError::WindowChanged);

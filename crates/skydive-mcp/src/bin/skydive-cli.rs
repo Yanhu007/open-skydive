@@ -376,7 +376,7 @@ fn cmd_inspect() -> Result<(), Box<dyn std::error::Error>> {
 fn button_request(args: &[String]) -> Result<Option<(ButtonSequence<'_>, u32)>, &'static str> {
     if !args
         .iter()
-        .any(|s| matches!(s.as_str(), "--button" | "--repeat-after-ms"))
+        .any(|s| matches!(s.split('=').next(), Some("--button" | "--repeat-after-ms")))
     {
         return Ok(None);
     }
@@ -525,6 +525,8 @@ fn only_explicit_button_arguments_authorize_a_repeat() {
     );
     for bad in [
         "run --button App Next",
+        "--button=App Next",
+        "Next --repeat-after-ms=200",
         "--button App Next --dry-run",
         "--button App Next --repeat-after-ms 0",
         "--button App Next --repeat-after-ms 5001",

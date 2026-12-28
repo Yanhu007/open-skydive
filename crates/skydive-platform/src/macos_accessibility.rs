@@ -445,12 +445,10 @@ impl AccessibilityProvider for MacOsAccessibilityProvider {
             return Err(PlatformError::WindowChanged);
         };
         let busy = match copy_ax_attr_result(element.as_ptr(), c"AXElementBusy") {
-            Ok(Some(value)) => cf_bool(&value).ok_or_else(|| {
+            Ok(Some(value)) => Some(cf_bool(&value).ok_or_else(|| {
                 PlatformError::Accessibility("Invalid AXElementBusy value".into())
-            })?,
-            Ok(None) | Err(K_AX_ERROR_ATTRIBUTE_UNSUPPORTED | K_AX_ERROR_NO_VALUE) => {
-                return Ok(None);
-            }
+            })?),
+            Ok(None) | Err(K_AX_ERROR_ATTRIBUTE_UNSUPPORTED | K_AX_ERROR_NO_VALUE) => None,
             Err(K_AX_ERROR_INVALID_UI_ELEMENT) => return Err(PlatformError::WindowChanged),
             Err(code) => {
                 return Err(PlatformError::Accessibility(format!(
@@ -459,7 +457,7 @@ impl AccessibilityProvider for MacOsAccessibilityProvider {
             }
         };
         Self::check_focus(window)?;
-        Ok(Some(busy))
+        Ok(busy)
     }
 
     fn frontmost_app_name(&self) -> Option<String> {
