@@ -50,9 +50,9 @@ must also release its own keys on disconnect.
 
 #### Explicit button sequences
 
-This is an **opt-in local Rust API**, not a DSL extension. For a trusted
-caller that knows the exact app, targets and count, start a fresh session
-and call `ClientExecutor::run_button_sequence` instead of `run_goal`:
+This is an **opt-in local request**, not a DSL extension. A trusted caller
+that knows the exact app, targets and count can start a fresh session and
+pass a `ButtonSequence` directly to `ClientExecutor::run_goal`:
 
 ```rust
 let request = skydive_platform::ButtonSequence {
@@ -60,8 +60,31 @@ let request = skydive_platform::ButtonSequence {
     first: "Add marker",
     then: Some(("Add marker", 250)),
 };
-let outcome = executor.run_button_sequence(&mut transport, request, 8).await;
+let outcome = executor
+    .run_goal(&mut transport, request, skydive_proto::ExecutionMode::Act, 8)
+    .await;
 ```
+
+`run_goal_with_start` accepts the same `ExecutorGoal` variants.
+`run_button_sequence` remains the Act-only convenience method. A typed
+request in Guide or DryRun fails before submission. Passing
+`&request.instruction()` instead selects **ordinary text** and loses the
+scope and count. A text goal still has the usual proximity check, not an
+exact-count guarantee.
+
+`SidecarMcpBackend::run_local_buttons` requires a live executor and does
+not start a PiP stream. The standalone CLI exposes the same-button subset:
+
+```sh
+skydive-cli run --button "Editor" "Add marker" --repeat-after-ms 250 --max-steps 8
+```
+
+Omit `--repeat-after-ms` for one click. The app must already be foreground.
+The CLI requires a physical input monitor and authentication. It rejects
+free text mixed with these flags, `--dry-run`, duplicate or malformed
+options, and step budgets outside 1 to 200. It does not fall back to the
+offline planner. The returned `button_progress`, when present, uses the
+fields below with snake-case target diagnostics.
 
 `then: None` authorizes one left click. A second step names the same or a
 different button and a minimum gap of 1 to 5,000 ms from successful dispatch.
@@ -97,13 +120,29 @@ may be at most eight seconds old; the final pointer check uses the
 re-observation without restoring consumed steps. No keyboard substitute,
 indexed click or second action from the same image is allowed.
 
-If the last requested click has been delivered and only the age of an
-otherwise valid `done` prevents completion, reject that `done` with
-`stale_frame` once. The resulting inspection must supply a fresh image
-from the bound window, captured no earlier than the refresh request.
-Require a new completion decision; a second expiry fails. This does not
-reset the step budget, restore a click, accept a premature terminal or
-skip the final capture. Other rejected inputs still follow normal guards.
+After the last delivery, the executor can challenge `done` with
+`stale_frame` **once in total** for expiry, disputed pixels or reported
+window activity. These checks can invalidate a claim, never prove success:
+
+- Compare masked thumbnails inside the original window. Take the tiles
+  that changed from click preflight to the decision **and again** by the
+  final read. Ignore tiles already moving before dispatch. Challenge
+  overlap beyond the existing settlement tolerance. If none of the
+  disputed tiles still differs from preflight on the new decision, fail
+  rather than accepting a withdrawn result.
+- Check the original window's optional `AXElementBusy` on macOS or
+  `STATE_SYSTEM_BUSY` via UIA's legacy accessibility pattern on Windows.
+  Busy on the decision or final read requires a new decision. A missing
+  signal cannot clear an observed busy state; explicit idle can. Do not
+  scan descendants or match status text. A static pending page without
+  this signal can still fool the planner.
+
+The new inspection must supply an image captured no earlier than the
+challenge. A second challenge fails, even for a different reason. This
+does not reset the step budget, restore a click or skip final capture.
+Other rejected inputs still follow normal guards. A latched physical
+takeover stops the sequence before sending a result or inspection that
+would start another turn. It cannot retract an already sent request.
 
 Only in this opt-in path, after the last authorized click is delivered,
 an inline `inspect` omits the cursor crop if the high-detail lossless

@@ -496,11 +496,21 @@ provider compute separately. Compare send to first text across transports,
 not `action_response_wait` alone. Report the actual transport mix, prior
 attempts and cache coverage. See the [frozen-request and loopback controls](../research/miniskydive-realtime-comparison.md#first-input-request-timing).
 
+`reused_ws` alone does not mean a previous inference used the connection.
+A newly prewarmed socket is also in the pool. For a [socket history
+comparison](../research/miniskydive-realtime-comparison.md#socket-history-without-desktop-input),
+rotate a new prewarmed socket and two independently primed persistent
+clients over identical serialized requests. Record prewarm time, prior
+use, route, attempts, cached tokens and parse errors separately. Include
+all proposals in accuracy. Compare latency only on correct proposals
+with the intended transport in all arms. Do not execute them or count
+them as completed tasks. Report the subset with equal cache coverage.
+
 ### Repeated activation controls
 
 Use `cargo test -p skydive-lab --lib -- button_sequence unconfirmed_click`
-for the isolated executor regressions. Compare the legacy `run_goal` path
-with the [explicit sequence API](protocol-and-host-integration.md#explicit-button-sequences)
+for the isolated executor regressions. Compare `run_goal` with text
+and with a [typed sequence](protocol-and-host-integration.md#explicit-button-sequences)
 by giving both actors exactly the text returned by `ButtonSequence::instruction`.
 Only the second executor receives the trusted structured request. Never use
 the implementation's remaining count as the success oracle.
@@ -543,6 +553,21 @@ window swap and withdrawn feedback. Count every request and image, not
 just the successful final decision. Keep interrupted attempts in the
 original ledger; a separate diagnostic repeat never replaces them.
 
+For [completion and interruption controls](../research/miniskydive-realtime-comparison.md#button-intent-and-completion-evidence),
+check the full image **in the deciding request** against reference renders
+as well as the final state. Compare changing, static and withdrawn feedback,
+unrelated motion and a second change or expiry after the challenge. Vary
+window activity independently of pixels: busy, explicitly idle, absent
+after busy, and a busy child of an idle window. Include a pixels-only
+control. The browser fixture supplies this signal; it cannot establish
+that native providers expose it.
+
+Latch takeover immediately after a callback and again in a separate run
+when the inspection starts. Require `PausedByUser`, no further input **and**
+no new decision request after either boundary. Verify normal operations
+and expected refusals separately. This is not a measurement of physical
+input detection latency.
+
 ### Windows button identity self-test
 
 On an interactive Windows 11 desktop, from the repository root:
@@ -557,8 +582,10 @@ The first command opens two disposable Win32 panels in succession. Click
 Keep the test window unobstructed. The probe reads UIA on a separate
 thread, checks the hit HWND and rejects a disabled control. Re-enabling
 must preserve identity. Replacing the child and then its top-level window
-must change the respective identities despite identical metadata. There
-is no model call, screenshot or synthetic desktop input. Require one
+must change the respective identities despite identical metadata. Reading
+the idle window must report idle or unsupported, and reading its activity
+after the switch must fail with `WindowChanged`. There is no model call,
+screenshot or synthetic desktop input. Require one
 native test to run and pass; a filtered or ignored test is not evidence.
 
 The second command runs isolated executor controls, including a simulated

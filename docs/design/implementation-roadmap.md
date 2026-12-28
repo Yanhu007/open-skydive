@@ -200,7 +200,7 @@ interfaces. Keep the default prompt, wait budget and image policy.
 
 **Explicit repeats:** The [browser controls](../research/miniskydive-realtime-comparison.md#explicit-repeats-versus-retries)
 distinguished a retry from an intentional second activation when the host
-supplied the ordered targets. Keep this a separate Rust entry point. Do
+supplied the ordered targets. Keep this an explicit local request. Do
 not infer permission from a natural-language keyword, a screenshot or a
 model response. [Binding the window and button objects](../research/miniskydive-realtime-comparison.md#button-identity-and-inspection-cost)
 prevented lookalike activations. The same experiment can omit an unscaled
@@ -220,19 +220,29 @@ text. This is not a provider compute measurement. Keep WS as the default:
 switching to HTTP did not consistently beat repeating WS. Remove the
 proven wait after an explicit SSE completion, not local input checks.
 
-**Next correctness comparison:** the ordinary path lost all three
-intentional repeats against pinned `main`. Never turn a proximity miss
-or a word in a goal into a new grant. Pair one-click retries with intended
-repeats and require the receiving application's exact count, including
-after cancellation. Separately replay a premature `done` on pending
-feedback alongside late success, withdrawal and unrelated motion.
-Reject a blanket extra wait if it adds work to unchanged successes.
+**Button intent and completion:** [the matched controls](../research/miniskydive-realtime-comparison.md#button-intent-and-completion-evidence)
+reproduced both missing and extra clicks with ordinary text. Preserve
+trusted counts through local `run_goal` and `skydive-cli run --button`,
+not a text parser. A disputed completion gets one new decision, not a
+new click. Physical takeover also fences requests triggered by results
+and inspections. Live first pass and work per success still failed.
 
-**Next latency comparison:** isolate a newly prewarmed connection from one
-that has served earlier requests, with a repeat control. Match model,
-effort, initial pixels and cache conditions. Preserve request-scoped auth
-and socket retirement. Require complete usage, both user clocks and
-first-pass success on unseen tasks before promoting a policy.
+**Next correctness comparison:** test how often foreground AX and UIA
+actually expose useful window activity. Include static pending feedback
+with no signal, withdrawal, unrelated changes and observable successful
+recovery. Count false completions as well as false refusals. For ordinary
+goals, test explicit user confirmation of ambiguous repeats against both
+intents. Never infer a new grant from distance, wording or elapsed time.
+
+**Next latency comparison:** [previously used sockets](../research/miniskydive-realtime-comparison.md#socket-history-without-desktop-input)
+were faster to a parsed proposal on nine common successes, but only two
+matched on cache use. Repeat across independent time windows, stratifying
+by cache coverage and recording the full request lifecycle, including
+stalls before the first mutation and after dispatch. Compare both user
+clocks against pinned `main` and the preceding build on unseen tasks.
+Include actual retries, image parts and charges. Keep the existing pool,
+per-request authorization and socket retirement; do not spend a speculative
+model turn to prime a connection.
 
 ### Visual reliability plan
 

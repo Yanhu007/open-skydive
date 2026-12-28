@@ -162,6 +162,21 @@ authorization is never paired with an environment endpoint. The remote
 server, MCP and host delegation do not inherit this login. Use the
 environment or host credentials for those clients and on other platforms.
 
+### Local button requests
+
+When the app is already in the foreground and the exact button is known,
+`skydive-cli run --button "Editor" "Add marker"` requests one left click.
+Add `--repeat-after-ms 250` to authorize **one more** click on the same
+button, at least 250 ms later and only after a new observation. This is
+live input, not a double-click or an automatic retry. It requires one
+display, accessibility, capture, a physical input monitor and a Copilot
+login. Do not combine it with a free-form goal or `--dry-run`.
+
+Check the application result separately. The local
+[`button_progress` receipt](docs/design/protocol-and-host-integration.md#explicit-button-sequences)
+counts deliveries, not successful effects. Neither ordinary text nor MCP
+tool arguments enable this mode.
+
 ### Optional local voice input
 
 Start a local `whisper.cpp` server with a model of your choice. Set `SKYDIVE_STT_ENDPOINT`

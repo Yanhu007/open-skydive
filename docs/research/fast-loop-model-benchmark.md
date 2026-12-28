@@ -10,6 +10,12 @@ receipt. It compares matched Terra requests, not the historical model
 ranking below. The default remains WS. The SSE client no longer waits for
 HTTP EOF after an explicit `response.completed`.
 
+**Follow-up, 2026-12-28:** [prewarmed versus previously used sockets](miniskydive-realtime-comparison.md#socket-history-without-desktop-input)
+separates connection setup from first-request latency. Two independent
+used sockets beat fresh prewarm on nine common correct proposals, but
+only two triples matched on cached tokens. No task-level speed claim or
+change to the connection policy.
+
 ---
 
 ## 1. Model TTFT & DSL Compliance Benchmark

@@ -12,6 +12,13 @@ The [decision-age audit](#decision-age-audit) and
 [tracking handoff and position checks](#tracking-handoff-and-position-checks)
 inform the [visual reliability plan](../design/implementation-roadmap.md#visual-reliability-plan).
 
+**[Button intent and completion evidence](#button-intent-and-completion-evidence):**
+three premature completion proposals were rechecked without another
+click. The candidate still lost a different task to a timeout. First
+pass and work per success failed. [Previously used sockets](#socket-history-without-desktop-input)
+returned proposals sooner, but cache coverage differed. Keep the existing
+transport policy and require explicit local authorization for exact counts.
+
 **[First input request timing](#first-input-request-timing):** on eleven
 common live successes, 87.7% of request-to-ready time elapsed after the
 WS write and before the first text. Switching transports was not a
@@ -2721,3 +2728,179 @@ Local SHA-256 prefixes, schedule / first ledger: ordinary `3d36c3551491`
 `5996dc426477` / `a79273de0bfd`, frozen transport `a642c4cbd0b3` /
 `b679a7026ad2`. Loopback plans before / after: `a6a1fa3e0c5a` /
 `249f0598edee`. See the [next comparisons](../design/implementation-roadmap.md#general-desktop-optimization-goals).
+
+### Button intent and completion evidence
+
+**2026-12-28. Correctness changes on an opt-in path, not a desktop speedup.**
+Compare the [previous PR head](https://github.com/Yanhu007/open-skydive/tree/796373f4ed18d070fc860c01df486d6756844c9f)
+with the [local request and receipt change](https://github.com/Yanhu007/open-skydive/tree/a08bac247fd976dd5eae04c2ec683593ca2fd58b).
+The [takeover follow-up](https://github.com/Yanhu007/open-skydive/tree/18883a0d6731cf4ca21ede602b96d0ada108b795)
+was measured separately. All pages are first-party Chrome fixtures controlled
+through CDP. No native input, microphone or MiniSkydive client was involved.
+This is a regression study, not a release comparison against `main`.
+
+#### What the caller knows
+
+On three layouts, hold goal text, initial pixels and planner commands fixed.
+Alternate ordinary text and a [structured local request](../design/protocol-and-host-integration.md#explicit-button-sequences).
+Score the receiving button objects, order, number of callbacks and a
+minimum gap of 60 ms. Require the right count in the deciding WebP and
+in the application. Steering plus stop and simulated takeover are separate
+controls, not successful operations.
+
+| Scripted operations | Ordinary text | Structured request |
+| --- | ---: | ---: |
+| One click, then another proposal at the same point | 3/3 | 3/3 |
+| One click, then a shifted proposal inside the same button | 0/3 | 3/3 |
+| Two clicks at the same point | 0/3 | 3/3 |
+| Two clicks with a shifted second point | 3/3 | 3/3 |
+| Ordered pair or a third proposal after a pair | 6/6 | 6/6 |
+| **Exact completion** | **12/18** | **18/18** |
+
+Both arms recorded **30 callbacks, 75 requests and 114 image parts**.
+Three missed repeats and three extra clicks cancelled out in the totals.
+Even the recorded status was `Completed` in all 36 attempts. The earlier
+four-arm control reproduced 12/18 on both text paths and 18/18 on both
+typed paths. The gain comes from preserving information already known
+to the caller, not a better model or a new ability to infer intent.
+The typed path paused on 6/6 interruptions; ordinary text paused on 4/6
+and returned failure on two steering cases. Neither issued another click.
+The ordinary exact-count problem remains open. Do not widen or remove
+the proximity guard on this evidence.
+
+#### A pending screen is not a receipt
+
+Use four layouts: stock intake, itinerary, pattern editor and article
+reader. Two require downscaling. A scripted decision observes a result;
+change the page while it is deciding, then inspect what the executor
+does with `done`. A late local screenshot is not evidence the model saw.
+The new path challenges a changed feedback region or a busy window
+**once**, sharing the expiry budget. It neither decodes the fixture text
+nor treats stable pixels as proof of application success.
+
+| Required outcome | Previous explicit path | With receipt check |
+| --- | ---: | ---: |
+| Stable result, unrelated update or moving ticker | 12/12 | 12/12 |
+| Pending to applied, with or without a proposed retry | 0/8 | 8/8 |
+| Refuse withdrawal, second change, persistent busy, window swap or expiry after a challenge | 4/17 | 17/17 |
+| Pause on takeover at the inspection boundary | 0/4 | 4/4 |
+
+Each arm delivered one click per case. The old arm finished the last
+four before reaching the takeover trigger. On the 12 stable or unrelated
+controls, both used 24 requests / 36 images. Across all 20 intended
+completions, work rose from 40 / 60 to 52 / 92. The four retry proposals
+after refresh were rejected without restoring a click; this rejection
+can itself cost another observation.
+
+Pixels alone accepted all four static pending results. In a separate
+24-pair test, use the document root's `aria-busy` as a **fixture** window
+signal, not an assertion about native AX or UIA. Equal decision pixels
+distinguished neither a cleared flag from a lost one nor an idle window
+from one that became busy. Pixels alone passed 8/12 completions and 0/12
+expected refusals; the combined check passed 12/12 of each. An unrelated
+busy child did not cause a refresh. Applications without a window signal
+can still show an unchanged intermediate state. Native coverage is unknown.
+
+#### Three-way live regression
+
+Rotate all six orders twice: previous build, candidate, independent repeat
+of the previous binary. Use explicit requests, standard Terra policy, low
+initial effort and a newly prewarmed client per task. Each layout has one
+click, a repeat and one click with a 1,050 ms delayed result. Verify
+identical initial WebPs per triple, matching first-request digests where
+available and decoded decision pixels against reference renders. Count
+every start. Times are nearest-rank milliseconds on the **ten common
+successes**, from executor start to the first callback and verified return.
+They exclude login and prewarm. P95 here is the maximum.
+
+| Live arm | Verified | Requests / images | Usage reports | First correct P50 / P95 | Verified return P50 / P95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Previous | 11/12 | 31 / 56 | 27/31 | 2,017 / 2,689 | 5,812 / 8,603 |
+| Candidate | 11/12 | 32 / 61 | 31 + one unknown | 1,926 / 6,175 | 5,618 / 18,942 |
+| Repeat previous | 12/12 | 32 / 57 | 32/32 | 1,855 / 5,697 | 6,112 / 10,296 |
+
+The previous build completed one stock task on `Processing...`. The
+candidate challenged three such proposals and saw `Applied: 1` on the
+next decision, without another click. The fourth delayed task waited
+normally. The repeat baseline also completed all four, by waiting.
+This does not establish a general success-rate gain.
+
+On the stock single-click task the candidate process was terminated after
+90.98 s with only the initial runner input and **no callback**. The cause
+is unknown. Keep this failure and the six earlier starts; run only the
+remaining 29 in the frozen order. The table includes one observed request
+and image for that start, not an inferred provider charge or retry count.
+All 47 recorded clicks reached the intended buttons. The raw plan's
+`path` label incorrectly said `scripted`; its live flags, empty scripts,
+desktop protocol and actual runner identify the prewarmed path. Normalize
+that label only in the diagnostic comparison, not the original ledger.
+
+`compare-desktop`: **`FAIL` against both baseline runs** on first pass
+and work per success. A gained task cannot offset a lost one. Against
+the first baseline, four matched tasks used more images and a fifth
+used one more request. Total charges are unknown. The two medians improved by only
+4.5% and 3.3%, and both tails grew. On the slowest first click a retry
+preceded the useful request, which began 4.616 s into the task. On the
+slowest completion, 16.209 s elapsed after the first click, including
+an 8.199 s gap between the second delivery and `inspect`. That task had
+**no** completion challenge. Neither delay isolates provider compute.
+
+#### Stop before the next request
+
+In the live-study build, a physical-input flag stopped new clicks but
+an acknowledgement or refreshed inspection could still start a model
+turn. Repeat with the **same binary** against the follow-up on the four
+pages, alternating order. These are scripted flags and requests.
+
+| Trigger, four pairs each | Requests before / after | Image parts before / after |
+| --- | ---: | ---: |
+| Takeover after delivery | 8 / 4 | 12 / 4 |
+| Takeover at completion refresh | 12 / 8 | 24 / 12 |
+| Steering and stop | 4 / 4 | 4 / 4 |
+
+Both paused 12/12 times with one callback. The fix removed one subsequent
+request in each of eight takeover cases. Both completed 16/16 operations
+with 48 requests / 80 images and refused all eight unstable results.
+The ordinary readiness and standard replays also matched the previous
+PR head on every outcome and request/image count (30/30 and 36/36).
+The scripted completion verdicts were `INCONCLUSIVE`. No new live-model
+or physical takeover latency claim for the follow-up.
+
+#### Socket history without desktop input
+
+Reconstruct the [previous study's](#same-inputs-over-two-transports)
+twelve first requests, verifying serialized payload digests. Rotate a
+newly prewarmed socket, a previously used socket and a second independent
+used socket. All arms use the same client implementation. The two reused
+clients stay alive across requests. Count three priming calls separately.
+A setup failure before any model request was retained; the unchanged
+plan then ran once. All 39 model calls reported usage.
+
+Score one correct left-click proposal with no other mutation, parse
+error or terminal. **Execute nothing.** Measure only the nine triples
+with correct proposals and the expected pooled WS route in one attempt.
+Times start after prewarming. The median separate setup cost on a new
+socket was 1,373 ms. Do not add medians to estimate end-to-end time.
+
+| Socket history | Correct proposals | First text P50 / P95, ms | Parsed mutation P50 / P95, ms | Cached / input tokens on all 12 |
+| --- | ---: | ---: | ---: | ---: |
+| New prewarm | 11/12 | 1,467 / 1,850 | 1,542 / 1,943 | 12,128 / 16,206 |
+| Used | 10/12 | 1,086 / 1,465 | 1,209 / 1,581 | 10,711 / 16,206 |
+| Repeat used | 12/12 | 1,035 / 1,221 | 1,132 / 1,327 | 12,334 / 16,206 |
+
+The new socket had one parse error. The first used pool had one response
+without a parsed mutation and one with an additional click. Both used
+pools reached a parsed mutation sooner on 9/9 common inputs; median
+paired savings were 318 and 390 ms. Only **two** triples matched on
+cached tokens. A socket marked `reused_ws` can simply be prewarmed;
+the trial schedule, not that label, establishes prior service. Keep
+the current pool. Do not issue dummy inferences or promote a proposal
+clock to a task speedup. See the [next comparisons](../design/implementation-roadmap.md#general-desktop-optimization-goals).
+
+Local SHA-256 prefixes, plan / ledger: four-arm intent `69fdb4e6c797` /
+`efc8414a5aaf`, pixels `42f2c6dbabaa` / `e9864fa82fef`, matched count
+`b43b2efeb8af` / `b74ff2fdb070`, window activity `d8983942e379` /
+`4f5b654467c9`, transfer `d5512d538574` / `218759599775`, live
+`6d81081de449` / `e46f9ef9a577` plus `933872126d53`, takeover
+`47d0491c9f40` / `3e701c4fe5b8`, sockets `e17dffd40cbf` / `b10ba7df800d`
+(setup only `12a7be2790a8`).
