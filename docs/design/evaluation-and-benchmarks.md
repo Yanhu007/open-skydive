@@ -659,10 +659,18 @@ To catch real OS, IME, focus, and visual regressions before merging, `open-skydi
 
 | Gate | Environment | Scope & Required Cases | Purpose |
 | --- | --- | --- | --- |
-| **G0. Static & System Gate** | Local host (macOS & Windows) | `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `skydive-lab` 6 system benchmarks, `eval-safety` (14 RedTeamCUA-style cases) | Fast per-change regression gate |
+| **G0. Static & System Gate** | macOS & Windows, locally and on hosted runners | `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `skydive-lab` 6 system benchmarks, `eval-safety` (14 RedTeamCUA-style cases) | Fast per-change regression gate |
 | **G1. L1 Offline Grounding** | Local host (zero VM) | Public **ScreenSpot-Pro** / **OSWorld-G** high-resolution dataset subsets (100–200 samples via `eval-grounding --live`) | Community-comparable **Acc@1**, OOB rate, and TTFT gate |
 | **G2. Dual-OS Native Real-Device Suite** | **macOS real host** + **Windows 11 real host** | 1. Built-in 15-task deterministic suite (`eval-waa --live --record-video`)<br>2. **Pure-GUI suite** (Finder/Explorer, TextEdit/Notepad, Safari/Edge, System Settings, menus & drag)<br>3. **Active CJK IME adversarial suite** (e.g., Sogou / Pinyin / MS Pinyin enabled: mixed CJK+Emoji, ASCII paths/punctuation `'"|&$`, >200-char pacing, no stale modifier flags)<br>4. **Desktop shell & cooperative UX suite** (`skydive-desktop` HUD pill, virtual cursor/annotations, `< 5 ms` physical yield, double-`Esc` abort + `release_all`, mid-flight HUD `steer`) | Real desktop perception, input, focus, and end-user UX validation |
 | **G3. Official L2/L3 VM Benchmarks** | 1 x86_64 Ubuntu host with KVM + Docker (e.g., 8–16 vCPU, 32 GB+ RAM, 200 GB SSD) | **OSWorld-Verified** (368 Ubuntu tasks in the pinned revision) and **WAA 154** (154 Win11 tasks via `dockurr/windows`), wired through `benchmarks/osworld_adapter/` | Self-hosted official snapshot-reset Pass@1 scoring |
+
+[Desktop G0](../../.github/workflows/desktop-g0.yml) checks the PR merge
+revision on both hosted platforms. The workspace tests enforce the local
+benchmark thresholds; the lab also prints the measurements and checks
+the Guardian controls. Two rounds of [offline replay](#matched-realtime-replay)
+must pass in full (72 standard and 60 readiness starts per OS). These jobs
+do not use a model login, a real microphone or interactive desktop tasks.
+A green job is not G2 evidence or a `compare-desktop` promotion verdict.
 
 > **Pure-GUI Test Constraint Principle**: Any "use GUI only, do not use Terminal/PowerShell" rule MUST live strictly inside the test task prompt, never inside `open-skydive`'s production system prompt. In real usage, the agent remains free to pick the fastest optimal path (including Terminal/PowerShell).
 
