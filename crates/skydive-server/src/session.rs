@@ -28,7 +28,7 @@ use tokio::task::JoinSet;
 
 use crate::instant_router::InstantRouter;
 use crate::turn_runner::TurnRunner;
-use crate::verification::{self, Check, EditReference, Finding};
+use crate::verification::{self, Check, EditReference, Finding, Rejection};
 
 /// Hard per-turn cap on mutating desktop actions to prevent blind speculative over-batching.
 const MAX_MUTATING_ACTIONS_PER_TURN: usize = 6;
@@ -308,6 +308,27 @@ pub struct InputDispatch {
     pub approved: Instant,
 }
 
+/// Local review of one logical request, after count and destination checks.
+#[derive(Debug, Serialize)]
+pub struct ReviewDecision {
+    /// Zero-based across all actor and reviewer attempts, not network retries.
+    pub request_index: usize,
+    pub batch_seq: u64,
+    pub call: ModelCall,
+    pub verdict: OutcomeSignal,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<ReviewedTerminal>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewedTerminal {
+    HeldDone,
+    HeldFail,
+    AllowedDone,
+    AllowedFail,
+}
+
 /// Counts model attempts, including retries that do not produce a client telemetry frame.
 /// An interrupted attempt can have no reported usage, even if it was billable.
 #[derive(Debug, Default, Serialize)]
@@ -315,6 +336,9 @@ pub struct SessionMetrics {
     /// Opt-in, same-process replay diagnostics. Never transmit monotonic instants.
     #[serde(skip)]
     pub input_dispatches: Option<Vec<InputDispatch>>,
+    /// Opt-in categorical evidence only. An interrupted review has no decision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviews: Option<Vec<ReviewDecision>>,
     pub requests: usize,
     pub retries: usize,
     pub motion_refreshes: usize,
@@ -378,9 +402,16 @@ impl SessionMetrics {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Activity {
+    Idle,
+    Inspection,
+    Input,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionState {
     Idle,
-    StartTurn { interacted: bool },
+    StartTurn(Activity),
     Streaming,
     AwaitingResults,
     AwaitingInspect,
@@ -398,7 +429,7 @@ impl SessionState {
         match self {
             Self::Paused { resume_turn } | Self::Listening { resume_turn } => resume_turn,
             Self::Idle | Self::Closed => false,
-            Self::StartTurn { .. }
+            Self::StartTurn(_)
             | Self::Streaming
             | Self::AwaitingResults
             | Self::AwaitingInspect => true,
@@ -572,11 +603,12 @@ pub struct SessionActor {
     visual: VisualControl,
     watch_timeouts: u8,
     origin_reference: EditReference,
-    idle_rejection: Option<Finding>,
+    idle_rejection: Option<Rejection>,
     selection: SelectionGuard,
     latest_action_ctx: ActionContext,
     ax_diff_tracker: AxDiffTracker,
     pending_inspect_summary: Option<String>,
+    batch_activity: Activity,
     last_turn_dsl: Vec<(String, String, ActionEvidence)>,
     unresolved_batch: Option<u64>,
     last_turn_truncated_count: usize,
@@ -626,6 +658,7 @@ impl SessionActor {
             latest_action_ctx: ActionContext::default(),
             ax_diff_tracker: AxDiffTracker::new(),
             pending_inspect_summary: None,
+            batch_activity: Activity::Idle,
             last_turn_dsl: Vec::new(),
             unresolved_batch: None,
             last_turn_truncated_count: 0,
@@ -677,8 +710,8 @@ impl SessionActor {
             .await?;
 
         while self.state != SessionState::Closed {
-            if let SessionState::StartTurn { interacted } = self.state {
-                self.execute_streaming_turn(metrics, interacted).await?;
+            if let SessionState::StartTurn(activity) = self.state {
+                self.execute_streaming_turn(metrics, activity).await?;
             } else {
                 let event = self.transport.recv_event().await;
                 self.handle_event(event).await?;
@@ -696,6 +729,7 @@ impl SessionActor {
         };
         self.held_telemetry = None;
         self.pending_inspects.clear();
+        self.batch_activity = Activity::Idle;
         self.last_turn_dsl.clear();
         self.last_turn_truncated_count = 0;
     }
@@ -890,7 +924,7 @@ impl SessionActor {
                     {
                         self.execute_instant_batch(instant_cmds).await?;
                     } else {
-                        self.state = SessionState::StartTurn { interacted: false };
+                        self.state = SessionState::StartTurn(Activity::Idle);
                     }
                 }
                 ClientEvent::VoiceBargeIn {
@@ -913,7 +947,7 @@ impl SessionActor {
                         tracing::debug!(batch_seq, "ignoring results outside the active batch");
                         return Ok(());
                     }
-                    let mut interacted = false;
+                    let mut activity = Activity::Idle;
                     if let Some(prefix) = &mut self.prefix {
                         let ok_count = results.iter().filter(|r| r.ok).count();
                         let failed_count = results.len().saturating_sub(ok_count);
@@ -930,7 +964,9 @@ impl SessionActor {
                             .count();
                         let has_failure = failed_count > 0 || !errors.is_empty() || missing > 0;
                         if !has_failure {
-                            interacted = !actions.is_empty();
+                            if self.pending_inspects.is_empty() {
+                                activity = self.batch_activity;
+                            }
                             if let [.., (_, _, evidence), (_, _, last)] = actions.as_mut_slice()
                                 && last.is_enter()
                             {
@@ -1065,7 +1101,7 @@ impl SessionActor {
                     self.state = if self.goal_completed {
                         SessionState::Idle
                     } else {
-                        SessionState::StartTurn { interacted }
+                        SessionState::StartTurn(activity)
                     };
                 }
                 ClientEvent::ComputerInputNack {
@@ -1126,7 +1162,7 @@ impl SessionActor {
                     }
                     self.pending_inspect_summary = Some(context);
                     if self.state == SessionState::AwaitingInspect {
-                        self.state = SessionState::StartTurn { interacted: false };
+                        self.state = SessionState::StartTurn(Activity::Idle);
                     }
                 }
                 ClientEvent::ComputerSafetyDecision {
@@ -1295,6 +1331,7 @@ impl SessionActor {
     async fn review(
         &mut self,
         check: Check,
+        claim: Option<&CommandBody>,
         current: &Bytes,
         calls: &mut Vec<ModelCall>,
         metrics: &mut SessionMetrics,
@@ -1309,33 +1346,60 @@ impl SessionActor {
             current.clone(),
             calls,
         );
-        let pending = verification::review(runner.as_ref(), request, metrics);
-        tokio::pin!(pending);
-        let verdict = loop {
-            tokio::select! {
-                biased;
-                event = self.transport.recv_event() => {
-                    self.handle_event(event).await?;
-                    if self.state != SessionState::Streaming {
-                        return Ok(None);
+        let request_index = metrics.requests;
+        let verdict = {
+            let pending = verification::review(runner.as_ref(), request, metrics);
+            tokio::pin!(pending);
+            loop {
+                tokio::select! {
+                    biased;
+                    event = self.transport.recv_event() => {
+                        self.handle_event(event).await?;
+                        if self.state != SessionState::Streaming {
+                            return Ok(None);
+                        }
                     }
+                    verdict = &mut pending => break verdict,
                 }
-                verdict = &mut pending => break verdict,
             }
         };
-        Ok(Some(verification::apply(
+        let finding = verification::apply(
             self.prefix.as_mut().expect("reviewed goal is still active"),
             &mut self.origin_reference,
             check,
             verdict,
-        )))
+        );
+        if let Some(reviews) = &mut metrics.reviews {
+            let verdict = finding.signal();
+            let terminal = claim.map(|cmd| {
+                match (
+                    matches!(cmd, CommandBody::Done { .. }),
+                    verification::agrees(cmd, verdict),
+                ) {
+                    (true, true) => ReviewedTerminal::AllowedDone,
+                    (true, false) => ReviewedTerminal::HeldDone,
+                    (false, true) => ReviewedTerminal::AllowedFail,
+                    (false, false) => ReviewedTerminal::HeldFail,
+                }
+            });
+            reviews.push(ReviewDecision {
+                request_index,
+                batch_seq: self.batch_seq,
+                call: *calls
+                    .last()
+                    .expect("review records its role before starting"),
+                verdict,
+                terminal,
+            });
+        }
+        Ok(Some(finding))
     }
 
     #[allow(clippy::too_many_lines)]
     async fn execute_streaming_turn(
         &mut self,
         metrics: &mut SessionMetrics,
-        interacted: bool,
+        activity: Activity,
     ) -> Result<(), TransportError> {
         let observation = self.transport.try_take_observation();
         let frame = observation.as_ref().map(|obs| &obs.current);
@@ -1419,16 +1483,23 @@ impl SessionActor {
         {
             self.selection.from_ms = None;
         }
-        let needs_distinct_view = self.idle_rejection == Some(Finding::CountUnconfirmed)
-            || (self.idle_rejection.is_some() && !interacted)
-            || self
-                .prefix
-                .as_ref()
-                .is_some_and(|p| p.progress.awaiting_destination_view());
+        let awaiting_destination = self
+            .prefix
+            .as_ref()
+            .is_some_and(|p| p.progress.awaiting_destination_view());
+        let needs_distinct_view = awaiting_destination
+            || self.idle_rejection.as_ref().is_some_and(|r| {
+                r.finding == Finding::CountUnconfirmed || activity != Activity::Input
+            });
+        let response = self
+            .idle_rejection
+            .as_mut()
+            .and_then(|r| r.response.take())
+            .filter(|_| activity == Activity::Inspection && newer && !awaiting_destination);
         // A reordered frame must neither release a read-back nor replace its comparison view.
         let review_fresh = !curr_webp.is_empty()
             && (!needs_review
-                || !needs_distinct_view
+                || (self.idle_rejection.is_none() && !awaiting_destination)
                 || self
                     .prev_keyframe
                     .as_ref()
@@ -1441,7 +1512,10 @@ impl SessionActor {
                     && needs_review
                     && needs_distinct_view =>
             {
-                Some(verification::distinct_view(previous.clone(), curr_webp.clone()).await)
+                let change = verification::view_change(previous.clone(), curr_webp.clone()).await;
+                Some(change.is_some_and(|delta| {
+                    delta.distinct || response.as_ref().is_some_and(|area| delta.overlaps(area))
+                }))
             }
             Some(previous) if review_fresh => Some(previous != &curr_webp),
             _ => None,
@@ -1501,6 +1575,7 @@ impl SessionActor {
         let mut signals = Vec::new();
         let mut calls = Vec::new();
         let mut verdict = None;
+        let mut response_before = None;
         let retrying_rejection = self.idle_rejection.is_some();
         let redirect = self
             .prefix
@@ -1511,10 +1586,15 @@ impl SessionActor {
             let prior = self.pending_inspect_summary.take().unwrap_or_default();
             self.pending_inspect_summary =
                 Some(format!("{}\n{prior}", verification::intervention(reason)));
-        } else if let Some(finding) = self.idle_rejection {
-            self.pending_inspect_summary.get_or_insert_with(|| format!(
-                "No new evidence since the last check. Inspect the requested result without repeating the edit. {}", finding.correction()
-            ));
+        }
+        if let Some(rejection) = &self.idle_rejection {
+            let context = self.pending_inspect_summary.get_or_insert_with(String::new);
+            if !context.is_empty() {
+                context.push('\n');
+            }
+            context
+                .push_str("No new result evidence since the last check. Do not replay the edit. ");
+            context.push_str(rejection.finding.correction());
         } else if can_review
             && self.unresolved_batch.is_none()
             && self.pending_inspect_summary.is_none()
@@ -1523,7 +1603,7 @@ impl SessionActor {
         {
             // An inventory can redirect work, never approve a terminal command.
             let Some(finding) = self
-                .review(Check::Delivery, &curr_webp, &mut calls, metrics)
+                .review(Check::Delivery, None, &curr_webp, &mut calls, metrics)
                 .await?
             else {
                 return Ok(());
@@ -1536,7 +1616,10 @@ impl SessionActor {
                 signals.push(finding.signal());
                 self.pending_inspect_summary = Some(finding.correction().to_owned());
                 verdict = Some(finding);
-                self.idle_rejection = Some(finding);
+                self.idle_rejection = Some(Rejection {
+                    finding,
+                    response: None,
+                });
             } else if finding.signal() == OutcomeSignal::ReviewUnavailable {
                 signals.push(OutcomeSignal::ReviewUnavailable);
             }
@@ -1645,6 +1728,7 @@ impl SessionActor {
                     TurnProfile::Adaptive => static_turn,
                     _ => false,
                 };
+            self.batch_activity = Activity::Idle;
             self.last_turn_dsl.clear();
             self.last_turn_truncated_count = 0;
             // After a passive wait two distinct recent samples already cover
@@ -2162,7 +2246,7 @@ impl SessionActor {
                             if self.consecutive_inspect_turns >= 2 {
                                 saw_inspect = true;
                                 self.pending_inspect_summary = Some(
-                                    "Guard: consecutive inspect limit reached. Rely on the current desktop screenshot and previously returned UIA nodes; perform the next action or emit `done` now."
+                                    "Guard: consecutive inspect limit reached. Use the current screenshot and previously returned UIA nodes. Do not repeat the inspection or replay input to verify a result."
                                         .to_owned(),
                                 );
                                 continue;
@@ -2442,7 +2526,7 @@ impl SessionActor {
                 if reason == OutcomeSignal::DestinationChanged && can_review {
                     // Drain the actor first. A scope decision cannot approve a terminal claim.
                     let Some(finding) = self
-                        .review(Check::Destination, &curr_webp, &mut calls, metrics)
+                        .review(Check::Destination, None, &curr_webp, &mut calls, metrics)
                         .await?
                     else {
                         return Ok(());
@@ -2486,7 +2570,9 @@ impl SessionActor {
                     } else {
                         Check::Completion
                     };
-                let Some(finding) = self.review(check, &curr_webp, &mut calls, metrics).await?
+                let Some(finding) = self
+                    .review(check, Some(&claim), &curr_webp, &mut calls, metrics)
+                    .await?
                 else {
                     return Ok(());
                 };
@@ -2505,7 +2591,18 @@ impl SessionActor {
                             | OutcomeSignal::WrongTarget
                             | OutcomeSignal::Unverified
                     ) {
-                        self.idle_rejection = Some(finding);
+                        if activity == Activity::Input
+                            && newer
+                            && check == Check::Completion
+                            && matches!(finding, Finding::Verdict(_))
+                            && let Some((_, before)) = &previous
+                        {
+                            response_before = Some(before);
+                        }
+                        self.idle_rejection = Some(Rejection {
+                            finding,
+                            response: None,
+                        });
                     }
                     challenged_terminal_reason = Some(finding.correction().to_owned());
                 }
@@ -2566,6 +2663,15 @@ impl SessionActor {
                 }
             }
 
+            // Only compare the input's response area if the retry actually
+            // asked for a read. Never retain the pre-input image for another turn.
+            if self.batch_activity == Activity::Inspection
+                && let Some(before) = response_before
+                && let Some(rejection) = &mut self.idle_rejection
+            {
+                rejection.response =
+                    verification::view_change(before.clone(), curr_webp.clone()).await;
+            }
             if let Some(ServerEvent::TelemetryFrame {
                 outcome_signals,
                 model_calls,
@@ -2606,6 +2712,13 @@ impl SessionActor {
             self.idle_rejection = None;
         }
         if let Some(line) = compact_dsl_for_history(&cmd) {
+            if cmd.mutates_desktop() {
+                self.batch_activity = Activity::Input;
+            } else if self.batch_activity == Activity::Idle
+                && matches!(cmd, CommandBody::Inspect | CommandBody::VerifyUia { .. })
+            {
+                self.batch_activity = Activity::Inspection;
+            }
             self.last_turn_dsl
                 .push((cmd_id.clone(), line, ActionEvidence::from_command(&cmd)));
         }

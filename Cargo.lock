@@ -3652,6 +3652,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-util",
+ "image",
  "ring",
  "rusqlite",
  "serde",

@@ -103,6 +103,10 @@ impl std::fmt::Debug for ViewFingerprint {
 
 impl ViewFingerprint {
     pub fn from_webp(webp: &[u8]) -> Result<Self, image::ImageError> {
+        Self::sample(webp).map(|(fingerprint, _)| fingerprint)
+    }
+
+    fn sample(webp: &[u8]) -> Result<(Self, image::GrayImage), image::ImageError> {
         let frame = bounded_frame(webp)?;
         let pixels = frame.thumbnail_exact(64, 36).into_luma8();
         let mut edges = [0; 36];
@@ -111,11 +115,12 @@ impl ViewFingerprint {
                 *bits = (*bits << 1) | u64::from(pair[1].saturating_sub(pair[0]) > 8);
             }
         }
-        Ok(Self {
+        let fingerprint = Self {
             size: (frame.width(), frame.height()),
             brightness: pixels.as_raw().iter().copied().map(u32::from).sum(),
             edges,
-        })
+        };
+        Ok((fingerprint, pixels))
     }
 
     pub fn resembles(&self, other: &Self) -> bool {
@@ -129,6 +134,41 @@ impl ViewFingerprint {
                 .map(|(a, b)| (a ^ b).count_ones())
                 .sum::<u32>()
                 <= 4
+    }
+}
+
+/// Changes on the existing fingerprint grid. Retain no pixel values or text.
+pub struct ViewChange {
+    pub distinct: bool,
+    cells: [u64; 36],
+}
+
+impl std::fmt::Debug for ViewChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ViewChange").finish_non_exhaustive()
+    }
+}
+
+impl ViewChange {
+    pub fn between(before: &[u8], after: &[u8]) -> Result<Self, image::ImageError> {
+        let (first, a) = ViewFingerprint::sample(before)?;
+        let (second, b) = ViewFingerprint::sample(after)?;
+        let mut cells = [0; 36];
+        if first.size == second.size {
+            for ((row_a, row_b), row) in a.rows().zip(b.rows()).zip(&mut cells) {
+                for (left, right) in row_a.zip(row_b) {
+                    *row = (*row << 1) | u64::from(left != right);
+                }
+            }
+        }
+        Ok(Self {
+            distinct: !first.resembles(&second),
+            cells,
+        })
+    }
+
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.cells.iter().zip(&other.cells).any(|(a, b)| a & b != 0)
     }
 }
 

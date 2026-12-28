@@ -350,6 +350,7 @@ fn start_actor(
     profile: Profile,
     upstream: Option<Arc<dyn TurnRunner>>,
 ) -> tokio::task::JoinHandle<(Result<(), TransportError>, SessionMetrics)> {
+    let live = upstream.is_some();
     let runner = Arc::new(ReplayRunner {
         upstream,
         started: world.started,
@@ -361,6 +362,7 @@ fn start_actor(
     tokio::spawn(async move {
         let mut metrics = SessionMetrics {
             input_dispatches: Some(Vec::new()),
+            reviews: live.then(Vec::new),
             ..SessionMetrics::default()
         };
         let result = actor.run_with_metrics(&mut metrics).await;
@@ -1006,6 +1008,15 @@ mod tests {
         );
         assert!(
             sample.decisions[3].role == fixture::DecisionRole::Review && !sample.decisions[3].done
+        );
+        let checks = sample.calls.reviews.as_ref().unwrap();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].request_index, 3);
+        assert_eq!(Some(checks[0].batch_seq), sample.decisions[2].batch_seq);
+        assert_eq!(checks[0].verdict, skydive_proto::OutcomeSignal::Verified);
+        assert_eq!(
+            checks[0].terminal,
+            Some(skydive_server::session::ReviewedTerminal::AllowedDone)
         );
         let source = sample.action_source.as_ref().unwrap();
         assert_eq!(source.transport, InputTransport::HttpSse);

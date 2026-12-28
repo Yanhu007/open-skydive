@@ -2,7 +2,7 @@
 //! reach the actor, and only the original Guardian-checked action can finish.
 
 use bytes::Bytes;
-use skydive_copilot::kv_cache::{OriginalCheck, ViewFingerprint, initial_reference};
+use skydive_copilot::kv_cache::{OriginalCheck, ViewChange, initial_reference};
 use skydive_copilot::progress::ReviewedOutputs;
 use skydive_copilot::{ConversationPrefix, StreamedTurnItem, TemporalVisionBundle};
 use skydive_proto::{CommandBody, ModelCall, OutcomeSignal, Point};
@@ -273,20 +273,21 @@ pub(super) const fn agrees(command: &CommandBody, result: OutcomeSignal) -> bool
     )
 }
 
-/// A wait can reveal a real asynchronous result. A clock or caret blink is
-/// not a reason to ask the same question again until the verdict flips.
-pub(super) async fn distinct_view(before: Bytes, after: Bytes) -> bool {
-    let changed = tokio::task::spawn_blocking(move || {
-        let before = ViewFingerprint::from_webp(&before).ok()?;
-        let after = ViewFingerprint::from_webp(&after).ok()?;
-        Some(!before.resembles(&after))
-    })
-    .await;
-    if let Ok(Some(changed)) = changed {
-        changed
+#[derive(Debug)]
+pub(super) struct Rejection {
+    pub finding: Finding,
+    /// Only the first inspection after an acknowledged edit can use its response area.
+    pub response: Option<ViewChange>,
+}
+
+pub(super) async fn view_change(before: Bytes, after: Bytes) -> Option<ViewChange> {
+    if let Ok(Ok(change)) =
+        tokio::task::spawn_blocking(move || ViewChange::between(&before, &after)).await
+    {
+        Some(change)
     } else {
         tracing::warn!("Cannot compare observations; requesting a fresh read-back");
-        false
+        None
     }
 }
 
@@ -512,12 +513,6 @@ mod tests {
         policy: TurnPolicy,
         changed_after: Option<usize>,
     ) -> (Vec<CommandBody>, Vec<OutcomeSignal>, Vec<ModelCall>) {
-        let (mut client, server) = in_memory_pair(32);
-        let mut config = SessionConfig::sidecar("review").with_instant_router(false);
-        config.policy = policy;
-        let actor = SessionActor::new(config, server, runner);
-        let task = tokio::spawn(actor.run());
-        client.recv_event().await.unwrap();
         let mut frame = ScreenFramePayload {
             capture_ntp_ms: 1,
             display_id: 0,
@@ -530,7 +525,30 @@ mod tests {
                 b"RIFF\x1e\0\0\0WEBPVP8L\x11\0\0\0/\x03\xc0\0\0\x07P\xc0\x02\x16\xb0\xff\x81\x88\xe8\x7f\0\0",
             ),
         };
-        client.push_screen_frame(frame.clone());
+        let mut frames = vec![frame.clone(); observations];
+        if let Some(index) = changed_after.filter(|&i| i < observations) {
+            frame.webp_bytes =
+                skydive_copilot::kv_cache::initial_header(&frame.webp_bytes).unwrap();
+            frame.height = 1;
+            frame.capture_ntp_ms += 1;
+            frames[index..].fill(frame);
+        }
+        run_frames(runner, &frames, policy).await
+    }
+
+    async fn run_frames(
+        runner: Arc<dyn TurnRunner>,
+        frames: &[ScreenFramePayload],
+        policy: TurnPolicy,
+    ) -> (Vec<CommandBody>, Vec<OutcomeSignal>, Vec<ModelCall>) {
+        let (mut client, server) = in_memory_pair(32);
+        let mut config = SessionConfig::sidecar("review").with_instant_router(false);
+        config.policy = policy;
+        let actor = SessionActor::new(config, server, runner);
+        let task = tokio::spawn(actor.run());
+        client.recv_event().await.unwrap();
+        let mut frames = frames.iter();
+        client.push_screen_frame(frames.next().unwrap().clone());
         client
             .send_event(ClientEvent::InputTextAppend {
                 client_event_id: "first".into(),
@@ -548,13 +566,24 @@ mod tests {
             .unwrap();
         let mut sent = vec![];
         let mut results = vec![];
-        let mut remaining = observations;
         let mut batch = 0;
         let (signals, calls) = loop {
             match client.recv_event().await.unwrap() {
                 ServerEvent::ComputerCommands { batch_seq, updates } => {
                     batch = batch_seq;
                     for u in updates {
+                        if u.command == Some(CommandBody::Inspect) {
+                            client
+                                .send_event(ClientEvent::ComputerInspectResult {
+                                    id: u.id.clone(),
+                                    frontmost_app: "Editor".into(),
+                                    window_bounds: skydive_proto::RectPx::default(),
+                                    focused_element: None,
+                                    interactive_nodes: vec![],
+                                })
+                                .await
+                                .unwrap();
+                        }
                         sent.extend(u.command);
                         results.push(CommandExecutionResult {
                             command_id: u.id,
@@ -572,16 +601,9 @@ mod tests {
                     model_calls,
                     ..
                 } => {
-                    remaining -= 1;
-                    if remaining == 0 {
+                    let Some(frame) = frames.next() else {
                         break (outcome_signals, model_calls);
-                    }
-                    if changed_after == Some(observations - remaining) {
-                        frame.webp_bytes =
-                            skydive_copilot::kv_cache::initial_header(&frame.webp_bytes).unwrap();
-                        frame.height = 1;
-                        frame.capture_ntp_ms += 1;
-                    }
+                    };
                     client.push_screen_frame(frame.clone());
                     client
                         .send_event(ClientEvent::ComputerCommandResults {
@@ -1272,6 +1294,95 @@ mod tests {
                 assert!(!calls.iter().any(|c| matches!(c, ModelCall::Completion(_))));
             }
         }
+    }
+
+    fn panel(stamp: u64, status: u8, caret: bool) -> ScreenFramePayload {
+        let mut image = image::GrayImage::new(320, 180);
+        for y in 40..45 {
+            for x in 80..85 {
+                image.put_pixel(x, y, image::Luma([status]));
+            }
+        }
+        if caret {
+            for y in 120..128 {
+                image.put_pixel(200, y, image::Luma([255]));
+            }
+        }
+        let mut bytes = std::io::Cursor::new(vec![]);
+        image
+            .write_to(&mut bytes, image::ImageFormat::WebP)
+            .unwrap();
+        ScreenFramePayload {
+            capture_ntp_ms: stamp,
+            display_id: 1,
+            frame_generation: 7,
+            width: 320,
+            height: 180,
+            dirty_grid_256bit: [0; 32],
+            webp_bytes: bytes.into_inner().into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn inspect_preserves_the_correction_and_only_new_result_evidence_reopens_review() {
+        for (latest, accept) in [
+            (panel(3, 100, false), false),
+            (panel(3, 100, true), false),
+            (panel(2, 200, false), false),
+            (panel(3, 200, false), true),
+        ] {
+            let runner = Arc::new(ReviewRunner {
+                turns: ScriptedTurnRunner::new(vec![
+                    vec![CommandBody::Press { key: "Tab".into() }],
+                    vec![done("initial")],
+                    vec![fail("incomplete")],
+                    vec![CommandBody::Inspect],
+                    vec![done("checked")],
+                    vec![done("verified")],
+                ]),
+                reports: Mutex::default(),
+                requests: Some(Mutex::default()),
+            });
+            let frames = [panel(1, 0, false), panel(2, 100, false), latest];
+            let (sent, signals, calls) =
+                run_frames(runner.clone(), &frames, TurnPolicy::default()).await;
+            assert_eq!(sent.contains(&done("checked")), accept);
+            assert_eq!(signals.contains(&OutcomeSignal::TerminalHeld), !accept);
+            assert_eq!(
+                calls.iter().any(|c| matches!(c, ModelCall::Completion(_))),
+                accept
+            );
+            let requests = runner.requests.as_ref().unwrap().lock().unwrap();
+            let actor = requests[4].to_string();
+            assert!(actor.contains("app=Editor"));
+            assert_eq!(
+                actor.contains(intervention(OutcomeSignal::Incomplete)),
+                !accept
+            );
+            if accept {
+                assert!(!requests[5].to_string().contains("app=Editor"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_input_cannot_make_an_older_result_current() {
+        let runner = Arc::new(ReviewRunner {
+            turns: ScriptedTurnRunner::new(vec![
+                vec![done("initial")],
+                vec![fail("wrong_target")],
+                vec![CommandBody::Press { key: "Tab".into() }],
+                vec![done("checked")],
+                vec![done("verified")],
+            ]),
+            reports: Mutex::default(),
+            requests: None,
+        });
+        let frames = [panel(2, 0, false), panel(1, 255, false)];
+        let (sent, signals, calls) = run_frames(runner, &frames, TurnPolicy::default()).await;
+        assert!(sent.is_empty());
+        assert!(signals.contains(&OutcomeSignal::TerminalHeld));
+        assert_eq!(calls, [ModelCall::Actor(ReasoningEffort::Medium)]);
     }
 
     #[tokio::test]
