@@ -12,6 +12,13 @@ The [decision-age audit](#decision-age-audit) and
 [tracking handoff and position checks](#tracking-handoff-and-position-checks)
 inform the [visual reliability plan](../design/implementation-roadmap.md#visual-reliability-plan).
 
+**[Approval targets and speech deadlines](#approval-targets-and-speech-deadlines):**
+an approval could follow a different window of the same app. Recheck the
+object at dispatch. In all six earlier live stop misses the final instruction's
+request was interrupted before sending. Preparing a socket during speech
+helped some delayed loopback replies, but more requests reached the peer.
+No new live pass, native acceptance or reduction in charges is established.
+
 **[Recovery history and repeat consent](#recovery-history-and-repeat-consent):**
 three passive steps could remove the last input from a replan. A separate
 approval race could issue another request while a decision was pending.
@@ -3334,3 +3341,119 @@ as native or live evidence.
 Local SHA-256 prefixes: design / separate plans `014787b98ccd` /
 `478925d701fb`, response policy `1165a334a762`, measured dispatch
 ledgers `c1365a76202a` / `969524e29174`.
+
+### Approval targets and speech deadlines
+
+**2026-12-29. Controlled results only.** Keep the [live failures](#post-delivery-evidence-and-repeated-input)
+and the [five promotion gates](../design/evaluation-and-benchmarks.md#automatic-desktop-verdict).
+An approval, a ready command and a verified result are different events.
+
+#### What changed while approval was pending?
+
+On `b41b035`, ask the actor to repeat an input with the opt-in confirmation
+policy. When the prompt arrives, replace the window without changing the
+process or application name. Answer the live check once. The recording
+injector received **two** Down keys and the executor reported `Completed`.
+The second key belonged to an object the operator had not approved.
+This is a synthetic reproduction, not evidence that any of the six
+earlier live extra inputs involved a window change.
+
+[Bind one-shot consent](https://github.com/Yanhu007/open-skydive/tree/c2514c77993b1c7698753dd7c75bb7d9ea143204)
+before showing the prompt. Test a key and a positioned click with a
+stationary control, a replacement window, a replacement control reusing
+the same runtime ID on another host, and lost identity. Both stationary
+cases delivered the approved repeat exactly once. All six negative cases
+kept only the first input. No dependent key was sent. An isolated Chrome
+render of the HUD and overlay hid session scope only for the one-shot
+prompt and restored it for an ordinary check. These are not measurements
+of native focus, a human's response time or physical takeover.
+
+The earlier 156 + 160 actor sequences matched the previous ledgers in
+all three decision arms. All 246 image controls matched in each of the
+headless and interactive runs. These drivers inspect the actor, not the
+new native binding. They include earlier failures. No task-specific
+command filter was added. The [replay trace](../design/evaluation-and-benchmarks.md#matched-realtime-replay)
+now distinguishes matching an acknowledged input from merely sharing its
+action class, separately before and after local dispatch. The older
+recordings cannot be backfilled.
+
+#### How much of the stop window was usable?
+
+Rejoin the six stop trials from the original live ledger `213d9b2f0192`.
+On the reference track the second speech starts 1,660 ms after playback
+starts. Only 537.352-538.133 ms remained when the first final instruction
+was released, and 510.181-519.746 ms when its actor request started.
+All six requests recorded authorization within 357 microseconds of request
+start. All six were dropped without `sending_us`. This localizes the
+stall to **before sending**, not text generation. The old data cannot
+separate the socket lock from connection establishment. The other twelve
+speech trials started new sockets; from authorization to send they took
+1,291.888-1,458.261 ms. This is a comparison, not a timing estimate for
+the cancelled requests.
+
+A separate negative control exposed an oracle error: a key after the
+audio onset but before the second voiced packet reached the detector
+could earn a pass. [Record both clocks](https://github.com/Yanhu007/open-skydive/tree/d8f1fd05143db65b680238e8400517f39e986bd1)
+and require the key strictly before the next onset. Keep the original
+speech schedule, endpointing, interruption and task budgets. Version
+only the affected stop input IDs. A late input is not necessarily one
+posted after a cancellation fence.
+
+#### Connection preparation, not speculative inference
+
+The desktop already prewarmed at voice onset; the earlier live replay
+did not. Use `--live --prewarm-on-speech` to test that behavior separately
+from the original replay. The two paths share a single-flight handshake
+helper. No prompt is created by the helper. Each real request still
+acquires authorization. A held-upgrade control delivered the final text,
+second interruption and stop while the handshake remained unresolved.
+
+Freeze two disjoint eight-row timing plans before starting the first
+pair. For each row alternate which arm runs first. Use a new client,
+in-memory session actor, loopback WS peer, synthetic image payload and
+scripted reply. Vary the lead from detected onset to final release, the
+upgrade delay, reply delay, command and next onset. Both arms get the same
+40 ms detection delay; **neither** may use it as additional action time.
+The first set tested the existing preparation pattern; the second used
+the shared helper. Count a correct command reaching the client before
+the deadline, not OS delivery or completion.
+
+| Set and preparation | Timely ready | Prompts received by peer | Interrupted logical calls |
+| --- | ---: | ---: | ---: |
+| Discovery, on demand | 2/8 | 3 | 6 |
+| Discovery, on onset | 5/8 | 7 | 3 |
+| Separate inputs, on demand | 1/8 | 3 | 7 |
+| Separate inputs, on onset | 5/8 | 8 | 3 |
+
+Every row had one logical model request with one image. There was no
+pre-final prompt, wrong command or command after the fence. In the second
+set, all five on-demand misses without a write had started a new WS
+connection. Two prepared calls waited another 632 and 408 ms at the
+initial pool lookup. The latter missed its deadline. Preparation can
+hide only part of the setup, and **more calls can become billable**.
+No provider was involved. Keep the control, do not infer a cost win and
+do not dispatch from partial speech.
+
+#### Independent environment check
+
+The previous local run stopped after 51 lab failures. Running through
+all packages with Secure Input active also exposed a semantic-input
+timeout in the platform tests, reproduced with a pre-change executable.
+On the [unchanged Rust control](https://github.com/Yanhu007/open-skydive/actions/runs/52331492814),
+all 52 test names passed on both hosted macOS 26 Intel (301 total)
+and Windows Server 2025 (296 total, one interactive probe ignored).
+Both passed the 14 Guardian cases and 72 + 60 offline trials. Neither
+that run nor the [first attempt](https://github.com/Yanhu007/open-skydive/actions/runs/52328462079)
+acquired a `macos-latest` machine. GitHub reported ARM capacity limits;
+both workflows therefore failed overall. Use the standard macOS 15 ARM
+image alongside macOS 26 Intel and Windows for the next revision, without
+changing test selectors or thresholds.
+
+The new local executable `a266865f9363` had no silent Keychain access;
+the pinned baseline `d04e8f4afbf9` still did. No new live attempt or
+desktop recording was started. Keep this distinct from both a task failure
+and a pass. Recheck on the actual candidate with recordings, independent
+tasks and complete usage before reconsidering promotion.
+
+Local SHA-256 prefixes: timing plan `18185e086510`, discovery `bea0009b026b`,
+separate inputs `60783c021b43`, extracted prior timeline `0a906506d8fb`.

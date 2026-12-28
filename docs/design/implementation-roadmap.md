@@ -313,13 +313,19 @@ constrain a forced replay. Ask interactive hosts about an identical
 disputed action; do not make a blocked unattended trial look successful.
 First-result repeats without a disputed claim remain ambiguous.
 
-**Next safety comparison:** on new tasks, compare actual repeated inputs
-with the last acknowledged batch and the deciding screen in the same
-build. Measure legitimate repeats, incorrect dispatches, approval latency,
-focus changes, retired targets, refusals and cancellation during approval.
-Do not infer a grant from a key name, coordinates, goal wording or a
-review verdict. Time the opportunity between the final
-instruction and the next interruption without moving either deadline.
+**Approval and interruption:** [replacing the window during a prompt](../research/miniskydive-realtime-comparison.md#approval-targets-and-speech-deadlines)
+reproduced a repeat on the wrong target. Bind the local object before
+prompting and recheck it before input. In replay, compare posted inputs
+with the deciding request's acknowledged batch. Keep the next speech
+onset fixed; detector latency is not additional time to act. Earlier
+handshakes improved scripted readiness but increased actual writes.
+
+**Next safety comparison:** on new tasks, measure legitimate repeats,
+incorrect dispatches, approval latency, native focus changes, retired
+targets, refusals and cancellation during approval. Do not infer a grant
+from a key name, coordinates, goal wording or a review verdict. Interleave
+live replay with and without speech prewarm on the same authorized
+candidate. Distinguish attempts, writes, usage and actions before onset.
 Keep the reviewer isolated. Compare both clocks, all starts, image parts
 and attributed charges against pinned `main` and the preceding build on
 new tasks and both native platforms before changing defaults.

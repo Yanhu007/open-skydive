@@ -262,6 +262,13 @@ most of that interval elapsed before the first text delta. Switching from
 WebSocket to HTTP did not consistently help. SSE now finishes at the explicit
 completion event rather than waiting for the HTTP body to close.
 
+`bench-realtime --live --prewarm-on-speech` tests the desktop's connection
+preparation at voice onset. The ordinary live replay remains the control.
+Only the handshake can overlap speech, not inference on an interim transcript.
+The [interruption study](./docs/research/miniskydive-realtime-comparison.md#approval-targets-and-speech-deadlines)
+found more timely commands **and** more requests reaching a loopback peer.
+It did not establish a live task or billing improvement.
+
 `SKYDIVE_VISUAL_CONTROL=1` on the client opts eligible Act goals into
 [pointer tracking and visually timed keys](./docs/design/protocol-and-host-integration.md#visual-controls).
 It uses a denser local sampling window while waiting for a model decision.
@@ -317,6 +324,9 @@ separates delivery from verification. An expired final decision can request
 one fresh observation, never another click. The live comparison before this
 fix lost one task and gained another; it did not establish a speedup.
 Free-form tasks do not enable repeats or change their image policy.
+For [disputed repeats](./docs/design/protocol-and-host-integration.md#repeating-a-disputed-input),
+the HUD offers **Approve once** or **Cancel**. Approval cannot follow a change
+of window or control while the prompt is open.
 
 | Benchmark Suite | Scope | Verified Baseline (`gpt-6.1-terra`) |
 | --- | --- | --- |

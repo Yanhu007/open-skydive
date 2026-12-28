@@ -251,6 +251,7 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
   - [x] [Record each transport attempt](../research/miniskydive-realtime-comparison.md#socket-history-and-long-tails), retire silent streams when their receivers leave and compare socket history in two windows. The six-pair live task comparison failed first pass.
   - [x] [Audit post-delivery decisions](../research/miniskydive-realtime-comparison.md#post-delivery-evidence-and-repeated-input) against the actual runner image. Record live review roles, verdicts and held terminals; do not infer missing historical verdicts. Preserve corrections after inspection and reject stale evidence.
   - [x] [Retain the last input receipt across observation-only recovery](../research/miniskydive-realtime-comparison.md#recovery-history-and-repeat-consent) and stop empty-response retries behind approval. Test both repeat intents and preserve positive read-backs. The broader interactive policy remains opt-in.
+  - [x] [Bind one-shot repeats to the approved target](../research/miniskydive-realtime-comparison.md#approval-targets-and-speech-deadlines), record actual receipt matches and distinguish the next audio onset from detection. Compare on-demand and speech-onset preparation on separate loopback timings. No live promotion.
   - [ ] Distinguish extra input before a completion check from replay after `unverified`. Check explicit repeat intent and successful recovery on unfamiliar controls. Separate missed work before stop from dispatch after the fence. The two live replays did not pass.
   - [ ] Resolve ambiguous ordinary repeats without inferring permission. Verify native window activity coverage and static pending results without a signal. Measure cache-matched task latency, including timeouts and work after the first click.
   - [ ] Verify foreground AX/UIA identity and safe recovery on both platforms, including a control reattached with a new identity. Do not infer fresh authority from matching text or pixels.
@@ -270,7 +271,8 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
 
 ### Stage 12 — CI/CD, Security Audit, Signed Installers & Ecosystem Distribution
 - [ ] **12.1 Cross-Platform GitHub Actions CI**
-  - [ ] `windows-latest` + `macos-latest` matrix running `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `skydive-lab` latency regression gates.
+  - [x] Add the [read-only PR matrix](../../.github/workflows/desktop-g0.yml) running `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `skydive-lab` latency regression gates, Guardian and both offline replays.
+  - [ ] Confirm all three scheduled jobs on the same revision. Keep capacity failures separate from test failures; the first two `macos-latest` jobs could not acquire ARM runners.
 - [ ] **12.2 Security & Clean-Room Compliance Audit**
   - [ ] End-to-end credential-hygiene audit verifying zero OAuth/Copilot tokens in logs, telemetry, MCP outputs, or disk files.
   - [ ] Verify clean-room open-source license compliance (`cargo-deny`), minimal OS permission prompts, and strict exclusion of closed-source anti-patterns (no private-SPI SipHash `SoftLink`, no compile-time log hash obfuscation, no macOS 26-only lock-in).

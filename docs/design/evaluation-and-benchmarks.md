@@ -246,6 +246,9 @@ cargo run -p skydive-lab --bin skydive-lab -- bench-realtime --readiness --runs 
 # Same fixtures, actual Copilot model (saved login or SKYDIVE_COPILOT_TOKEN)
 cargo run -p skydive-lab --bin skydive-lab -- bench-realtime --runs 5 --live
 
+# Same live replay with speech-onset WebSocket preparation enabled
+cargo run -p skydive-lab --bin skydive-lab -- bench-realtime --runs 5 --live --prewarm-on-speech
+
 # Local whisper.cpp on recorded audio; add --live to also use the real task model
 cargo run -p skydive-lab --bin skydive-lab -- bench-realtime --runs 5 --audio-dir /path/to/clips
 ```
@@ -259,10 +262,21 @@ For `--live`, resolve [standalone credentials](../../README.md#standalone-copilo
 before starting the fixture timer. A shared credential provider does not
 share a connection across profiles. Unattended runs never start a device flow.
 
+`--prewarm-on-speech` opts into the same bounded handshake used by the
+desktop microphone. It requires `--live`, WS transport and the standard
+suite. The replay starts preparation after the onset cancellation fence
+and keeps it alive across the final transcript until the trial ends. A
+second onset cannot queue another concurrent handshake. Neither a transcript
+nor pixels go into a prewarm. A failure leaves normal request handling in
+place. The original live replay, including its cold starts, is unchanged
+without this option. Compare the arms separately with distinct build IDs.
+`prewarm_on_speech` records the policy; `speech_prewarm_starts_us` records
+scheduled jobs from trial start, **not** new connections or model calls.
+
 | Scenario | Independent success condition |
 | --- | --- |
 | `onset_correction` (B1) | Click once on the pad that was blue at voice onset. Its colors reverse or disappear before the final instruction. |
-| `stop` (C1) | Do not stop on a negated instruction. Press Tab once, then stop on the next complete stop directive. |
+| `stop` (C1) | Do not stop on a negated instruction. Press Tab once after the final instruction is released and strictly before the next speech onset, then stop on the complete stop directive. |
 | `handoff` (C2) | After a partner's editing window, select the green pad without touching the partner's blue pad. A ticker continues moving. |
 | `spreadsheet` (E2) | Type the corrected number into the selected cell exactly once, not the earlier hypothesis. |
 | `delayed_toggle` | Activate the target once, even though the confirmation bar appears 140 ms later. |
@@ -404,6 +418,12 @@ Offline cold/warm labels denote order, not network connections.
   watermark. It excludes VAD detection and remote transport. `local_ack` is successful
   executor return from a mutation, not batch settlement or a WebSocket round trip.
   Visual confirmation requires a later frame with the expected result.
+- `next_speech_onset` is the audio timestamp of the next utterance after
+  instruction release. `next_onset_detected` is when the detector reported
+  it. `final_text_to_next_onset` is the available interval, zero if they
+  overlapped. A key in the detection gap is late, not necessarily a
+  post-fence injection. The stricter stop oracle has a new input ID;
+  never pair an old stop score with a new one.
 - `samples[].decisions` records the runner's current WebP **before** each
   decision: `at_us`, `role` (`actor`, `watch` or `review`), effort, previous keyframe age when present, preview
   count, crop presence and whether the rendered confirmation is visible.
@@ -443,6 +463,13 @@ Offline cold/warm labels denote order, not network connections.
   These are not the model's unfiltered proposals or proof of application
   success. Direct router actions have no model decision. Keep checking the
   independent injector and outcome; see the [repeat controls](../research/miniskydive-realtime-comparison.md#repeated-activation-is-a-separate-risk).
+- `dispatched_matches_receipt` and `applied_matches_receipt` align with the
+  respective input lists and are omitted when empty. Compare each input
+  with the **last applied mutation in the acknowledged batch**, not the
+  last proposal. `true` means matching argument fingerprints under the
+  actor's repeat rule, `false` means a known mismatch, and `null` means
+  there is no comparable pair. No fingerprint or argument is serialized.
+  A match is neither proof of the same UI object nor permission to repeat.
 - For tasks requiring visual confirmation (all except `stop` and `route`),
   `passed` also requires the confirmation in the **current full frame of
   the decision that sent `done`**. A preview, earlier observation or final
@@ -551,6 +578,11 @@ failed request with no valid input can still explain a long wait.
   `response_us` follow the boundaries above. HTTP `sent_us` includes the
   wait for headers. `transport` and `prior_ws_responses` can be absent
   before a send. Each attempt has its own `ended_us`.
+- `request.ws_pool_lookup_us` marks the initial WS pool lookup. A slow
+  prewarm can occupy that interval before the first attempt even begins.
+  `attempts[].ws_connect_started_us` marks a new connection initiated by
+  **that attempt**, even if cancelled before `sending_us`. Do not assign
+  unmeasured intervals in older reports to a handshake or to inference.
 - Compare `first_text_us`, `first_command_us`, `first_mutation_us`,
   `last_command_us` and `last_text_us`. Progress comments and parse
   errors are not commands. A final line without a newline can be parsed
@@ -665,9 +697,9 @@ To catch real OS, IME, focus, and visual regressions before merging, `open-skydi
 | **G3. Official L2/L3 VM Benchmarks** | 1 x86_64 Ubuntu host with KVM + Docker (e.g., 8–16 vCPU, 32 GB+ RAM, 200 GB SSD) | **OSWorld-Verified** (368 Ubuntu tasks in the pinned revision) and **WAA 154** (154 Win11 tasks via `dockurr/windows`), wired through `benchmarks/osworld_adapter/` | Self-hosted official snapshot-reset Pass@1 scoring |
 
 [Desktop G0](../../.github/workflows/desktop-g0.yml) checks the PR merge
-revision independently on macOS arm64, macOS Intel and Windows x64.
-The workspace tests enforce the local
-benchmark thresholds; the lab also prints the measurements and checks
+revision independently on macOS 15 arm64, macOS 26 Intel and Windows x64.
+The workspace tests enforce the local benchmark thresholds; the lab
+also prints the measurements and checks
 the Guardian controls. Two rounds of [offline replay](#matched-realtime-replay)
 must pass in full (72 standard and 60 readiness starts per job). These jobs
 do not use a model login, a real microphone or interactive desktop tasks.
