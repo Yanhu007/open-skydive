@@ -186,6 +186,13 @@ code signature can require attention. After replacing the binary, run
 `--check` again. Identify the actual build in benchmark reports; a
 pinned copy is not automatically updated by a source change.
 
+For repeated development builds, use a separate staging path and the
+same **project-specific** signing identity and identifier on every
+trusted build. Check access before any live run. The first signed build
+may need its own approval. Do not re-sign the pinned baseline, grant
+access to all applications, or substitute a previously approved binary
+for the candidate under test.
+
 ### Local button requests
 
 When the app is already in the foreground and the exact button is known,

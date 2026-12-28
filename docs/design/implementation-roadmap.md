@@ -306,14 +306,19 @@ for every wait, promote the adaptive profile or assume that adding a
 previous frame resolves the problem. Identical pixel changes can describe
 opposite outcomes. First pass, work per success and safety still failed.
 
-**Next safety comparison:** distinguish additional input on the first
-result frame from input after an `unverified` verdict and intervening
-reads. Record the last acknowledged action class and whether its receipt
-was still available to the recovery decision. Compare equivalent controls
-with opposite repeat intent, changed focus, a retired target, a genuine
-second action and a stop during recovery. Include both correct repeats
-and false refusals. Do not infer a grant from a key name, coordinates,
-goal wording or a review verdict. Time the opportunity between the final
+**Recovery:** [the controlled comparison](../research/miniskydive-realtime-comparison.md#recovery-history-and-repeat-consent)
+reproduced lost receipts after three passive records and a second
+inference behind a pending approval. Keeping the receipt alone did not
+constrain a forced replay. Ask interactive hosts about an identical
+disputed action; do not make a blocked unattended trial look successful.
+First-result repeats without a disputed claim remain ambiguous.
+
+**Next safety comparison:** on new tasks, compare actual repeated inputs
+with the last acknowledged batch and the deciding screen in the same
+build. Measure legitimate repeats, incorrect dispatches, approval latency,
+focus changes, retired targets, refusals and cancellation during approval.
+Do not infer a grant from a key name, coordinates, goal wording or a
+review verdict. Time the opportunity between the final
 instruction and the next interruption without moving either deadline.
 Keep the reviewer isolated. Compare both clocks, all starts, image parts
 and attributed charges against pinned `main` and the preceding build on

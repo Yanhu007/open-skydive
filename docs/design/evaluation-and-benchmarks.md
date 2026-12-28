@@ -417,6 +417,12 @@ Offline cold/warm labels denote order, not network connections.
   or model recognition. The live fixture includes a local decode in its
   timer. `calls.requests` still charges attempts interrupted before the
   runner starts.
+- `decisions[].acknowledged_input_batch`, when present, points to the
+  last successfully acknowledged input batch retained in that actor
+  request. Join it to the corresponding `batch_seq` and `applied_inputs`,
+  not array position. Reads are not new input. A steering instruction
+  clears the anchor and an independent reviewer never receives it. A
+  receipt is not proof that the requested change took effect.
 - Live replays record `samples[].calls.reviews` for independent checks
   that returned to the active actor. Each row has a zero-based
   `request_index` across **all** logical attempts, `batch_seq`, `call`

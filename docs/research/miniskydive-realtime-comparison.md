@@ -12,6 +12,13 @@ The [decision-age audit](#decision-age-audit) and
 [tracking handoff and position checks](#tracking-handoff-and-position-checks)
 inform the [visual reliability plan](../design/implementation-roadmap.md#visual-reliability-plan).
 
+**[Recovery history and repeat consent](#recovery-history-and-repeat-consent):**
+three passive steps could remove the last input from a replan. A separate
+approval race could issue another request while a decision was pending.
+Both defects reproduced without a model. Keep the broader repeat policy
+opt-in: identical observations cannot establish whether the user wants
+another action. These controls are not a live promotion result.
+
 **[Post-delivery evidence and repeated input](#post-delivery-evidence-and-repeated-input):**
 read-only checks no longer let a stale observation overturn an independent
 rejection. Two live replay windows completed 27/30 and 19/36. The second
@@ -3223,3 +3230,107 @@ Local SHA-256 prefixes (plan / measured ledger): archived panels
 opposite meanings `010e0953572c` / `635b51d5e0cf`, live readiness
 `f31727f11930` / `8fcbbe1e41aa`, live standard `a1e4f442b512` /
 `213d9b2f0192`.
+
+### Recovery history and repeat consent
+
+**2026-12-28. [Implementation](https://github.com/Yanhu007/open-skydive/tree/159439efbfb7dd8da1702764d30401a66fd73253).
+Controlled evidence only. The release gate remains closed.**
+The [previous live window](#post-delivery-evidence-and-repeated-input)
+showed three additional key actions after a rejected claim, at batches
+5 and 9, but three extra clicks *before* any check. A clipped recovery
+history cannot explain those immediate clicks. The old log did not retain
+key values or coordinates. Do not retrospectively label the six inputs
+as identical commands or claim any of them fixed by a script.
+
+#### What the next request actually saw
+
+On [the prior PR](https://github.com/Yanhu007/open-skydive/tree/5e4bd12d7790ba28045c58e7eb23e5727c673408),
+send a key, shortcut, direct text or explicit click. Acknowledge it,
+propose completion, disagree in a read-only check, then feed the actor
+inspections and waits. Compare the entire original receipt item to
+the recovery request, not a keyword in the goal. On the full history
+the item still existed; the shortened replan kept only three recent
+records plus steering and the header. Three observation-only records
+were enough to push the delivery out.
+
+Use 156 design sequences and 160 separately frozen sequences, varying the
+arguments and number of reads. Compare `main` at `4159b98`, the prior PR,
+a receipt-only arm and the scoped guard. Run real session actors with
+scripted commands and client receipts. The probe records commands sent
+to the synthetic client, not physical clicks or task success. No scenario
+ID, expected count or answer is passed to the model interface.
+
+| Last recovery request, 20 probes per depth | Receipt present before | Present after |
+| --- | ---: | ---: |
+| Design: zero or one read | 40/40 | 40/40 |
+| Design: three or five reads | 0/40 | 40/40 |
+| Separate inputs: two reads | 20/20 | 20/20 |
+| Separate inputs: four, seven or 49 reads | 0/60 | 60/60 |
+
+Keep one existing item in order, including across compaction. A new
+instruction clears the anchor. Independent checks never see it. The
+receipt-only change did not change any forced command sequence. This
+checks the **availability** of evidence, not how likely a model is to
+respond to it. Keeping one additional text item can cost tokens.
+
+#### A pending decision is not an empty turn
+
+On a lone confirmation, the actor could retry because no command had
+been sent yet. A second scripted response reached the client before
+approval. Do not start an empty-response retry at a safety boundary.
+Ignore premature settlements and discard the speculative tail. Never
+reuse a task grant for [a disputed repeat](../design/protocol-and-host-integration.md#repeating-a-disputed-input).
+
+For each set, 48 probes force the same proposal plus a dependent key
+after an unverified `done`. Simulate 16 approvals, 16 declines and
+16 stops. The interactive actor now sends just the 16 approved repeats
+and zero dependent keys per set. The prior PR sent all 48 repeats
+and 48 tails per set without waiting for a decision. A different
+action, user steering, changed evidence, a genuine correction and
+intentional repetition without a dispute kept their prior dispatches
+in all 76 design and 80 additional controls.
+
+A separate 32 cases report an execution error. The existing unresolved
+batch challenge consumes an extra actor call before the reviewer, so
+these do **not** reproduce an unverified terminal. Of the 28 cases
+that actually proposed the repeated input, all 28 required consent.
+The other four never proposed it. Do not count them as prevented repeats.
+Missing and duplicated receipt IDs are covered independently.
+
+Two proposals were rejected during development. Treating all unconfirmed
+counts as replay disputes interfered with seven existing read-back tests.
+Asking even when no operator could respond also stopped 14 of 246 earlier
+scripts, including four positive cases. Keep counted verification separate.
+The final headless run and interactive run with one-shot approvals each
+matched all 246 prior command, role and signal sequences. The latter
+required 14 decisions. Matching a prior failure is not success.
+
+**Remaining ambiguity:** 32 pairs had identical inputs, observations and
+commands up to a second action, but opposite intent. Without an earlier
+disputed claim, the ordinary actor sent both actions in both cases. The
+opt-in host policy asked on both. Always approving preserved intended
+repeats but also let unwanted ones through. Always declining did the
+reverse. The broader policy increased questions from 60 to 120 on the
+design set and 64 to 128 on the second set. Do not infer consent or
+enable it globally. No action was sent by the independent reviewer.
+
+Scripted runner calls / image parts were unchanged from the preceding
+PR: 936 / 1,352 and 3,072 / 3,504. One more history item appeared on
+104 and 1,532 requests respectively, concentrated in the long read
+sequences. No live charge or user response time is implied.
+
+**Validation boundary.** A prior intermediate build matched 132 offline
+replays. A separate readiness window then failed (26/60, including 33
+starts with no decision). Secure Input was active when checked. The
+measured build compiled on macOS and passed Windows GNU cross-linting,
+but its full workspace run had 51 lab failures, including initial
+observation holds. The original failures are retained. Do not infer
+the cause of every failure from system state alone. A clean-window
+rerun is outstanding. A local authorization for a pinned executable does
+not authorize a rebuild. Do not substitute the earlier executable for
+the candidate, disable secure-input checks or treat actor-only controls
+as native or live evidence.
+
+Local SHA-256 prefixes: design / separate plans `014787b98ccd` /
+`478925d701fb`, response policy `1165a334a762`, measured dispatch
+ledgers `c1365a76202a` / `969524e29174`.

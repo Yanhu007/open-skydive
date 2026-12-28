@@ -641,6 +641,37 @@ This only decides whether the independent checker may be asked again.
 It neither approves a claim nor repeats an input. A changing indicator
 can occupy the same area as a result; see the [counterexamples](../research/miniskydive-realtime-comparison.md#post-delivery-evidence-and-repeated-input).
 
+#### Repeating a disputed input
+
+There are two different uncertainties: whether an input arrived and
+whether it accomplished the goal. Neither is authority to repeat it.
+
+- A failed, missing or non-unique command receipt does not establish
+  delivery. Keep the affected input fingerprints through passive reads,
+  until the next input batch settles or the user changes the instruction.
+  Do not include a dependent command skipped after a failure.
+- For an interactive actor, a direct `unverified` rejection of `done`
+  also puts the last sent input in dispute. While that rejection stands,
+  an identical proposal requires a new decision. An inventory, a count
+  discrepancy or a request to correct missing work is not this verdict.
+  A host without a decision channel does not opt into this additional
+  interaction just by enabling independent review.
+- A trusted Rust host can opt in to `SessionActor::with_repeat_confirmation()`
+  to ask even before a disputed result, on a later batch repeating the last
+  input. This is not the default. Only explicit-position clicks (button and
+  coordinates), direct text and normalized key chords are compared. Use
+  the full arguments before history truncation. A match can restrict
+  execution, never identify a UI object or grant access. In particular,
+  do not treat a changed coordinate as proof that two controls differ.
+
+Use the existing safety events. The disputed replay check is single-use
+even if the host replies with session scope. A policy block still wins.
+Do not run an empty-response retry while waiting, release the dependent
+tail on approval or advance the batch on an unrelated empty receipt.
+An interactive decline or stop releases nothing. Headless executors
+return `NeedsConfirmation` if a check is required. Existing local target
+and physical input checks still apply after approval.
+
 ### 2.4 Desktop speech and task ownership
 
 The desktop worker owns the only event receiver. CLI goals, HUD input, microphone
