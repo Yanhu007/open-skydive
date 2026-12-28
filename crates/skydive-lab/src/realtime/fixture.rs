@@ -1,6 +1,7 @@
 //! An isolated two-pad desktop. Only rendered pixels and released instructions
 //! cross the runner boundary. The oracle observes the injector, not model claims.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -15,6 +16,7 @@ use skydive_platform::{
 use skydive_proto::{
     CommandBody, CommandUpdateOp, MouseButton, Point, ReasoningEffort, ServerEvent,
 };
+use skydive_server::session::{ReplayKey, replay_key};
 use tokio::sync::watch;
 
 use super::{ObservedWait, micros};
@@ -162,6 +164,10 @@ pub(super) struct Decision {
     pub done: bool,
     pub dispatched_inputs: Vec<&'static str>,
     pub applied_inputs: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dispatched_matches_receipt: Vec<Option<bool>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub applied_matches_receipt: Vec<Option<bool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request: Option<RequestTiming>,
     #[serde(skip)]
@@ -198,6 +204,8 @@ impl Decision {
             done: false,
             dispatched_inputs: Vec::new(),
             applied_inputs: Vec::new(),
+            dispatched_matches_receipt: Vec::new(),
+            applied_matches_receipt: Vec::new(),
             request: None,
             capture_ms: tail.capture_ntp_ms,
             first_input: None,
@@ -261,11 +269,21 @@ pub(super) struct State {
     pub stale: usize,
     pub duplicates: usize,
     pub incorrect: usize,
+    pub next_onset: Option<(u64, u64)>,
     onset_us: Option<u64>,
     released: bool,
     batch: u64,
     capture_ms: u64,
     cursor: Option<(f32, f32)>,
+    last_applied: BTreeMap<u64, Option<ReplayKey>>,
+}
+
+impl State {
+    fn matches_receipt(&self, decision: &Decision, key: Option<ReplayKey>) -> Option<bool> {
+        let batch = decision.acknowledged_input_batch?;
+        let prior = self.last_applied.get(&batch).copied().flatten()?;
+        Some(prior == key?)
+    }
 }
 
 pub(super) struct World {
@@ -301,6 +319,9 @@ impl World {
 
     pub fn onset(&self, start_ms: u64) {
         let mut state = self.state();
+        if state.released && state.next_onset.is_none() {
+            state.next_onset = Some((start_ms * 1000, micros(self.started.elapsed())));
+        }
         state.onset_us = Some(start_ms * 1000);
         state.released = false;
     }
@@ -339,6 +360,9 @@ impl World {
                         decision.done |= matches!(update.command, Some(CommandBody::Done { .. }));
                         if let Some(kind) = kind {
                             decision.dispatched_inputs.push(kind);
+                            let key = update.command.as_ref().and_then(replay_key);
+                            let matched = state.matches_receipt(decision, key);
+                            decision.dispatched_matches_receipt.push(matched);
                         }
                     }
                 }
@@ -350,16 +374,22 @@ impl World {
                         .ack
                         .get_or_insert_with(|| micros(self.started.elapsed()));
                 }
-                if let Some(kind) = mutation_kind(command)
-                    && let Some(decision) = self
+                if let Some(kind) = mutation_kind(command) {
+                    let key = replay_key(command);
+                    let batch = state.batch;
+                    if let Some(decision) = self
                         .decisions
                         .lock()
                         .expect("replay decisions")
                         .iter_mut()
                         .rfind(|d| d.role != DecisionRole::Review)
-                    && decision.batch_seq == Some(state.batch)
-                {
-                    decision.applied_inputs.push(kind);
+                        && decision.batch_seq == Some(batch)
+                    {
+                        decision.applied_inputs.push(kind);
+                        let matched = state.matches_receipt(decision, key);
+                        decision.applied_matches_receipt.push(matched);
+                    }
+                    state.last_applied.insert(batch, key);
                 }
             }
             ExecutorEvent::PassiveWait { batch_seq, timing } => {

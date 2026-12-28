@@ -11,6 +11,7 @@ use skydive_proto::{CommandBody, DslLineStream, DslParseError, StageTimings};
 use thiserror::Error;
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, mpsc};
+use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
@@ -210,6 +211,24 @@ impl CopilotResponsesClient {
         Ok(true)
     }
 
+    /// Keep at most one handshake in flight per listener. The caller owns a dedicated
+    /// set for its lifetime; this never receives a transcript or sends a prompt.
+    pub fn prewarm_on_speech(&self, pending: &mut JoinSet<()>) -> bool {
+        if let Some(Err(_)) = pending.try_join_next() {
+            tracing::warn!("Speech prewarm worker stopped unexpectedly");
+        }
+        if !self.prefer_ws || !pending.is_empty() {
+            return false;
+        }
+        let client = self.clone();
+        pending.spawn(async move {
+            if client.prewarm_ws().await.is_err() {
+                tracing::warn!("Speech prewarm unavailable; normal request transport will retry");
+            }
+        });
+        true
+    }
+
     /// Sends a lightweight WebSocket `Ping` keepalive on an idle pooled `ws:/responses` socket,
     /// proactively evicting expired or broken sockets before the next turn hits a dead peer.
     ///
@@ -325,6 +344,9 @@ impl CopilotResponsesClient {
 
         if self.prefer_ws {
             let create = ws_create_message(&mut payload)?;
+            if let Some(probe) = &mut probe {
+                probe.checking_pool();
+            }
             let had_warm = self.ws.lock().await.is_some();
             for ws_attempt in 0..=usize::from(had_warm) {
                 match self
@@ -454,6 +476,9 @@ impl CopilotResponsesClient {
             InputTransport::ReusedWs
         };
         let transport_connect_ms = if need_reconnect {
+            if let Some(timing) = &mut timing {
+                timing.connecting(connect_start);
+            }
             *guard = Some(Self::connect_ws(&auth, has_vision).await?);
             u32::try_from(connect_start.elapsed().as_millis()).unwrap_or(u32::MAX)
         } else {
@@ -887,6 +912,20 @@ mod tests {
             accept_async(stream).await.unwrap()
         };
         tokio::time::timeout(Duration::from_secs(3), async {
+            let (tx, rx) = mpsc::channel(4);
+            let (result, _connecting) =
+                tokio::join!(client.stream_turn(&prefix, &tail, tx), async {
+                    let peer = listener.accept().await.unwrap();
+                    drop(rx);
+                    peer
+                });
+            assert!(matches!(result, Err(CopilotClientError::ReceiverClosed)));
+            let call = timings.try_recv().unwrap();
+            assert!(call.ws_pool_lookup_us.is_some());
+            assert_eq!(call.attempts.len(), 1);
+            assert!(call.attempts[0].ws_connect_started_us.is_some());
+            assert!(call.attempts[0].sending_us.is_none());
+
             let (ready, mut socket) = tokio::join!(client.prewarm_ws(), receive());
             assert!(ready.unwrap());
             for prior in 0..=1 {
@@ -902,6 +941,7 @@ mod tests {
                 let call = timings.try_recv().unwrap();
                 assert_eq!(call.end, RequestEnd::Response);
                 assert_eq!(call.attempts[0].prior_ws_responses, Some(prior));
+                assert!(call.attempts[0].ws_connect_started_us.is_none());
                 assert!(call.attempts[0].first_command_us.is_none());
             }
             for after_input in [true, false] {

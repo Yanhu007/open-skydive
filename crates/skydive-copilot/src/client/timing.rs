@@ -56,6 +56,9 @@ pub struct AttemptTiming {
     pub prior_ws_responses: Option<u32>,
     pub started_us: u64,
     pub authorized_us: Option<u64>,
+    /// A new WS connection was attempted, even if interrupted before sending.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ws_connect_started_us: Option<u64>,
     pub sending_us: Option<u64>,
     pub sent_us: Option<u64>,
     pub response_us: Option<u64>,
@@ -74,6 +77,9 @@ pub struct RequestTiming {
     pub started: Instant,
     #[serde(skip)]
     pub capture_ntp_ms: u64,
+    /// Before the initial WS pool lookup, which can wait on a speech prewarm.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ws_pool_lookup_us: Option<u64>,
     pub attempts: Vec<AttemptTiming>,
     pub end: RequestEnd,
     pub elapsed_us: u64,
@@ -99,6 +105,7 @@ pub(super) struct Probe<'a> {
     on_request: Option<&'a RequestTimingObserver>,
     capture_ntp_ms: u64,
     started: Instant,
+    ws_pool_lookup_us: Option<u64>,
     first_attempt: Option<Instant>,
     attempts: usize,
     timeline: Vec<AttemptTiming>,
@@ -116,12 +123,17 @@ impl<'a> Probe<'a> {
             on_request: client.request_observer.as_ref(),
             capture_ntp_ms,
             started: Instant::now(),
+            ws_pool_lookup_us: None,
             first_attempt: None,
             attempts: 0,
             timeline: Vec::new(),
             end: RequestEnd::Dropped,
             usage: None,
         })
+    }
+
+    pub fn checking_pool(&mut self) {
+        self.ws_pool_lookup_us = Some(micros(self.started, Instant::now()));
     }
 
     pub fn attempt(&mut self) -> Attempt<'_, 'a> {
@@ -146,6 +158,7 @@ impl Drop for Probe<'_> {
             observer(RequestTiming {
                 started: self.started,
                 capture_ntp_ms: self.capture_ntp_ms,
+                ws_pool_lookup_us: self.ws_pool_lookup_us,
                 attempts: std::mem::take(&mut self.timeline),
                 end: self.end,
                 elapsed_us: micros(self.started, Instant::now()),
@@ -182,6 +195,10 @@ impl Drop for Attempt<'_, '_> {
 impl Attempt<'_, '_> {
     pub fn authorized(&mut self, at: Instant) {
         self.marks.authorized_us = Some(micros(self.probe.started, at));
+    }
+
+    pub fn connecting(&mut self, at: Instant) {
+        self.marks.ws_connect_started_us = Some(micros(self.probe.started, at));
     }
 
     pub fn sending(&mut self, transport: InputTransport, prior: Option<u32>, at: Instant) {

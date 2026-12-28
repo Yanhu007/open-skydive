@@ -108,6 +108,9 @@ impl Track {
         if case.requires_confirmation() {
             hash.update(b"confirmation-on-done-request-v1");
         }
+        if case == Case::Stop {
+            hash.update(b"input-before-next-onset-v1");
+        }
         if let Some(schedule) = case.readiness(seed) {
             hash.update(&serde_json::to_vec(&schedule).expect("serializable readiness schedule"));
         }

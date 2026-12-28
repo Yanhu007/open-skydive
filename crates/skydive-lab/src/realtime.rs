@@ -27,6 +27,7 @@ use skydive_server::{
 };
 use skydive_transport::{ServerTransport, TaskControls, TransportError, in_memory_pair};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 
 use audio::Track;
 use fixture::{Case, Decision, World};
@@ -131,6 +132,7 @@ struct Clocks {
     final_text: Option<u64>,
     final_request: Option<u64>,
     fences: Vec<u64>,
+    speech_prewarm_starts_us: Vec<u64>,
     released: bool,
     stopped: bool,
 }
@@ -160,6 +162,7 @@ async fn play_track(
     controls: &TaskControls,
     fence: &mut watch::Receiver<u64>,
     clocks: &mut Clocks,
+    mut prewarm: Option<(&CopilotResponsesClient, &mut JoinSet<()>)>,
 ) -> Result<(), String> {
     let start = tokio::time::Instant::from_std(world.started);
     if world.case == Case::Handoff {
@@ -200,6 +203,11 @@ async fn play_track(
                         interrupt(controls, fence, clocks, ClientEvent::VoiceBargeIn {
                             speech_start_ntp_ms: world.start_ntp_ms + start_ms,
                         }).await?;
+                        if let Some((client, pending)) = &mut prewarm
+                            && client.prewarm_on_speech(pending)
+                        {
+                            clocks.speech_prewarm_starts_us.push(micros(world.started.elapsed()));
+                        }
                         continue;
                     }
                     Some(SpeechEvent::Recognize(request)) => {
@@ -309,6 +317,8 @@ pub struct Sample {
     #[serde(skip_serializing_if = "Option::is_none")]
     action_source: Option<ActionSource>,
     control_to_fence_us: Vec<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    speech_prewarm_starts_us: Vec<u64>,
     passive_waits: Vec<ObservedWait>,
 }
 
@@ -370,11 +380,39 @@ fn start_actor(
     })
 }
 
+struct LiveReplay {
+    client: CopilotResponsesClient,
+    prewarm_on_speech: bool,
+}
+
+impl LiveReplay {
+    fn runner(&self, world: &World) -> Arc<dyn TurnRunner> {
+        let decisions = world.decisions.clone();
+        let started = world.started;
+        let client = self
+            .client
+            .clone()
+            .with_request_observer(Arc::new(move |timing| {
+                let mut log = decisions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Decision::record_request(&mut log, started, timing);
+            }));
+        let decisions = world.decisions.clone();
+        let client = client.with_input_observer(Arc::new(move |timing| {
+            if let Some(decision) = decisions.lock().expect("replay decisions").last_mut() {
+                decision.record_input(started, timing);
+            }
+        }));
+        Arc::new(CopilotTurnRunner::new(client))
+    }
+}
+
 async fn replay(
     case: Case,
     seed: u32,
     profile: Profile,
-    client: Option<CopilotResponsesClient>,
+    client: Option<LiveReplay>,
     path: &'static str,
     track: &Track,
 ) -> Sample {
@@ -382,23 +420,9 @@ async fn replay(
     let (mut transport, server) = in_memory_pair(32);
     let mut fence = transport.cancellation_watch();
     let world = Arc::new(World::new(case, seed, fence.clone()));
-    let upstream = client.map(|client| {
-        let decisions = world.decisions.clone();
-        let started = world.started;
-        let client = client.with_request_observer(Arc::new(move |timing| {
-            let mut log = decisions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Decision::record_request(&mut log, started, timing);
-        }));
-        let decisions = world.decisions.clone();
-        let client = client.with_input_observer(Arc::new(move |timing| {
-            if let Some(decision) = decisions.lock().expect("replay decisions").last_mut() {
-                decision.record_input(started, timing);
-            }
-        }));
-        Arc::new(CopilotTurnRunner::new(client)) as Arc<dyn TurnRunner>
-    });
+    let mut warming = JoinSet::new();
+    let prewarm = client.as_ref().filter(|c| c.prewarm_on_speech);
+    let upstream = client.as_ref().map(|c| c.runner(&world));
     let actor_task = start_actor(&world, server, profile, upstream);
     let mut executor = isolated_executor(&world);
     let controls = TaskControls::default();
@@ -432,6 +456,7 @@ async fn replay(
             &controls,
             &mut fence,
             &mut clocks,
+            prewarm.map(|c| (&c.client, &mut warming)),
         );
         tokio::pin!(goal, track);
         tokio::select! {
@@ -446,6 +471,7 @@ async fn replay(
     .await;
     let elapsed = micros(world.started.elapsed());
     drop(lease);
+    warming.shutdown().await;
     if live && matches!(&result, Ok(Ok(r)) if r.status == ExecutorStatus::Completed) {
         drain_usage(&mut transport).await;
     }
@@ -493,6 +519,13 @@ fn replay_clocks(
     {
         timings.insert("speech_end_to_final_request", request - end);
         timings.insert("final_request_to_text", text - request);
+    }
+    if let Some((onset, detected)) = state.next_onset {
+        timings.insert("next_speech_onset", onset);
+        timings.insert("next_onset_detected", detected);
+        if let Some(released) = clocks.final_text {
+            timings.insert("final_text_to_next_onset", onset.saturating_sub(released));
+        }
     }
     for (name, timestamp) in [
         ("playback_start", clocks.playback_start),
@@ -622,7 +655,12 @@ fn finish_sample(
             timings.insert("visible_result_to_request", gap);
         }
     }
+    // Do not credit the two voiced packets needed for detection as extra time to act.
+    let on_time = case != Case::Stop
+        || matches!((clocks.final_text, state.first_correct, state.next_onset),
+            (Some(released), Some(action), Some((onset, _))) if released <= action && action < onset);
     let passed = finished
+        && on_time
         && clocks.released
         && state.first_correct.is_some()
         && state.ack.is_some()
@@ -686,6 +724,7 @@ fn finish_sample(
         clocks_us: timings,
         action_source,
         control_to_fence_us: clocks.fences,
+        speech_prewarm_starts_us: clocks.speech_prewarm_starts_us,
         passive_waits: state.passive_waits,
     }
 }
@@ -846,6 +885,7 @@ pub struct ReplayReport {
     pub passed: bool,
     pub desktop: &'static str,
     pub audio: &'static str,
+    pub prewarm_on_speech: bool,
     summaries: Vec<Summary>,
     by_scenario: Vec<Summary>,
     samples: Vec<Sample>,
@@ -858,12 +898,23 @@ pub async fn run_replay(
     live: bool,
     audio_dir: Option<&Path>,
 ) -> Result<ReplayReport, String> {
-    run_cases(&Case::STANDARD, rounds, live, audio_dir).await
+    run_cases(&Case::STANDARD, rounds, live, audio_dir, false).await
+}
+
+/// Compare the desktop speech-onset handshake with the original live replay.
+pub async fn run_speech_prewarm(
+    rounds: u32,
+    audio_dir: Option<&Path>,
+) -> Result<ReplayReport, String> {
+    if std::env::var("SKYDIVE_TRANSPORT").is_ok_and(|v| v.eq_ignore_ascii_case("http")) {
+        return Err("--prewarm-on-speech requires WebSocket transport".into());
+    }
+    run_cases(&Case::STANDARD, rounds, true, audio_dir, true).await
 }
 
 /// Compare quiet and changing pre-action waits with immediate and delayed-result controls.
 pub async fn run_readiness(rounds: u32, live: bool) -> Result<ReplayReport, String> {
-    run_cases(&Case::READINESS, rounds, live, None).await
+    run_cases(&Case::READINESS, rounds, live, None, false).await
 }
 
 async fn run_cases(
@@ -871,6 +922,7 @@ async fn run_cases(
     rounds: u32,
     live: bool,
     audio_dir: Option<&Path>,
+    prewarm_on_speech: bool,
 ) -> Result<ReplayReport, String> {
     if !(1..=100).contains(&rounds) {
         return Err("--runs must be between 1 and 100".into());
@@ -903,7 +955,11 @@ async fn run_cases(
                 {
                     c.prewarm_ws().await.map_err(|e| e.to_string())?;
                 }
-                samples.push(replay(case, seed, profile, client.clone(), path, &track).await);
+                let live = client.clone().map(|client| LiveReplay {
+                    client,
+                    prewarm_on_speech,
+                });
+                samples.push(replay(case, seed, profile, live, path, &track).await);
             }
             clients.rotate_left(1);
         }
@@ -930,6 +986,7 @@ async fn run_cases(
             "offline_pixel_policy".into()
         },
         rounds,
+        prewarm_on_speech,
         passed: samples.iter().all(|s| s.passed),
         summaries,
         by_scenario,
@@ -948,14 +1005,184 @@ async fn run_cases(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use skydive_platform::{CapturedRgbaFrame, PlatformError, ScreenCaptureProvider};
+    use skydive_platform::{
+        CapturedRgbaFrame, ExecutorEvent, InputInjector, PlatformError, ScreenCaptureProvider,
+    };
+    use skydive_proto::{CommandBody, CommandUpdate, CommandUpdateOp};
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn ready(world: &World, batch_seq: u64, command: &CommandBody) {
+        world.record(ExecutorEvent::Received(&ServerEvent::ComputerCommands {
+            batch_seq,
+            updates: vec![CommandUpdate {
+                op: CommandUpdateOp::Ready,
+                id: format!("cmd-{batch_seq}"),
+                input_video_capture_ntp_ms: 0,
+                frame_generation: 1,
+                command: Some(command.clone()),
+            }],
+        }));
+    }
+
+    #[test]
+    fn comparison_uses_the_acknowledged_batch_not_the_last_proposal_or_class() {
+        let (_, fence) = watch::channel(0);
+        let world = World::new(Case::Route, 42, fence);
+        let mut prefix = ConversationPrefix::new("test", "Edit", ExecutionMode::Act);
+        let first = CommandBody::Text {
+            content: "private fixture text".into(),
+        };
+        let changed = CommandBody::Text {
+            content: "different fixture text".into(),
+        };
+        for (batch, command) in [(1, &first), (2, &changed), (3, &changed), (4, &first)] {
+            world.decisions.lock().unwrap().push(Decision::new(
+                world.started,
+                &prefix,
+                &TemporalVisionBundle::default(),
+                &image::RgbaImage::new(1, 1),
+            ));
+            ready(&world, batch, command);
+            if batch != 3 {
+                world.record(ExecutorEvent::Applied(command));
+            }
+            if batch == 1 {
+                prefix.append_input_step(batch, "Editor", "Input acknowledged", 1);
+            }
+        }
+        let decisions = world.decisions.lock().unwrap();
+        assert_eq!(decisions[0].applied_matches_receipt, [None]);
+        assert_eq!(decisions[1].applied_matches_receipt, [Some(false)]);
+        assert_eq!(decisions[2].dispatched_matches_receipt, [Some(false)]);
+        assert!(decisions[2].applied_matches_receipt.is_empty());
+        assert_eq!(decisions[3].applied_matches_receipt, [Some(true)]);
+        assert!(
+            !serde_json::to_string(&*decisions)
+                .unwrap()
+                .contains("fixture text")
+        );
+    }
+
+    #[test]
+    fn a_key_during_detection_lag_is_not_a_success_before_interruption() {
+        let (_, fence) = watch::channel(0);
+        let world = World::new(Case::Stop, 42, fence);
+        world.onset(0);
+        world.release_instruction();
+        let key = CommandBody::Press { key: "Tab".into() };
+        ready(&world, 1, &key);
+        world.press_key("Tab").unwrap();
+        world.record(ExecutorEvent::Applied(&key));
+        world.capture_display(0).unwrap();
+        // The next utterance started at or before the injection, but its
+        // second voiced packet reached the detector after the injection.
+        let at = world.snapshot().first_correct.unwrap();
+        world.onset(at / 1000);
+        let sample = finish_sample(
+            &world,
+            (Profile::Standard, "cold"),
+            &Track::reference(Case::Stop, 42),
+            Clocks {
+                released: true,
+                stopped: true,
+                final_text: Some(0),
+                ..Clocks::default()
+            },
+            SessionMetrics::default(),
+            micros(world.started.elapsed()),
+            (true, "PausedByUser".into(), 0),
+        );
+        assert!(!sample.passed, "a late key was credited as on time");
+        assert_eq!(sample.stale_injections, 0);
+        assert!(sample.clocks_us["next_speech_onset"] <= at);
+        assert!(sample.clocks_us["next_onset_detected"] >= at);
+        assert_eq!(
+            sample.clocks_us["final_text_to_next_onset"],
+            at / 1000 * 1000
+        );
+    }
+
+    fn loopback_client(listener: &tokio::net::TcpListener) -> CopilotResponsesClient {
+        let provider =
+            skydive_copilot::StaticTokenProvider::from_lease(skydive_proto::HostAuthLease {
+                bearer_token: "test-lease".into(),
+                endpoint: Some(format!("http://{}", listener.local_addr().unwrap())),
+                expires_at_unix_ms: u64::MAX,
+                profile_generation: 1,
+            });
+        CopilotResponsesClient::new(Arc::new(provider)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_stalled_speech_handshake_neither_blocks_controls_nor_sends_interim_text() {
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = loopback_client(&listener);
+        let (ack, mut fence) = watch::channel(0);
+        let world = World::new(Case::Stop, 42, fence.clone());
+        let track = Track::reference(Case::Stop, 42);
+        let controls = TaskControls::default();
+        let lease = controls.claim("replay".into(), ExecutionMode::Act).unwrap();
+        let (tx, mut events) = mpsc::channel(8);
+        lease.connect(tx);
+        let connected = tokio::sync::Notify::new();
+        connected.notify_one();
+        let mut clocks = Clocks::default();
+        let mut warming = JoinSet::new();
+        let play = play_track(
+            &world,
+            &track,
+            &connected,
+            &controls,
+            &mut fence,
+            &mut clocks,
+            Some((&client, &mut warming)),
+        );
+        let respond = async {
+            assert!(matches!(
+                events.recv().await,
+                Some(ClientEvent::VoiceBargeIn { .. })
+            ));
+            ack.send_replace(1);
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") {
+                header.push(socket.read_u8().await.unwrap());
+            }
+            assert!(header.starts_with(b"GET /responses "));
+            // Never answer the upgrade. The next onset must not start another one.
+            assert!(matches!(events.recv().await,
+                Some(ClientEvent::InputTextAppend { partial: false, steer: true, text, .. })
+                    if text == Case::Stop.audio(42)[0].2));
+            assert!(matches!(
+                events.recv().await,
+                Some(ClientEvent::VoiceBargeIn { .. })
+            ));
+            ack.send_replace(2);
+            assert!(matches!(
+                events.recv().await,
+                Some(ClientEvent::SessionStop)
+            ));
+            ack.send_replace(3);
+            socket
+        };
+        let (result, _socket) = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(play, respond)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert!(clocks.stopped);
+        assert_eq!(clocks.speech_prewarm_starts_us.len(), 1);
+        assert!(clocks.speech_prewarm_starts_us[0] < clocks.final_text.unwrap());
+        warming.shutdown().await;
+    }
 
     #[tokio::test]
     async fn first_input_follows_the_serving_attempt_through_sse_fallback_and_tail_flush() {
         use axum::http::{HeaderMap, StatusCode};
-        use skydive_copilot::{COPILOT_VISION_HEADER, StaticTokenProvider};
-        use skydive_proto::HostAuthLease;
+        use skydive_copilot::COPILOT_VISION_HEADER;
         use std::sync::atomic::AtomicUsize;
 
         // Refuse the WS upgrade. An empty model reply retries on the same
@@ -983,19 +1210,16 @@ mod tests {
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let provider = StaticTokenProvider::from_lease(HostAuthLease {
-            bearer_token: "test-lease".into(),
-            endpoint: Some(format!("http://{}", listener.local_addr().unwrap())),
-            expires_at_unix_ms: u64::MAX,
-            profile_generation: 1,
-        });
-        let client = CopilotResponsesClient::new(Arc::new(provider)).unwrap();
+        let client = loopback_client(&listener);
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let sample = replay(
             Case::Ready,
             42,
             Profile::Standard,
-            Some(client),
+            Some(LiveReplay {
+                client,
+                prewarm_on_speech: false,
+            }),
             "cold",
             &Track::reference(Case::Ready, 42),
         )
@@ -1246,6 +1470,8 @@ mod tests {
         assert!(decisions[1].dispatched_inputs.is_empty());
         assert_eq!(decisions[2].dispatched_inputs, ["click"]);
         assert!(decisions[2].applied_inputs.is_empty());
+        assert_eq!(decisions[2].dispatched_matches_receipt, [Some(true)]);
+        assert!(decisions[2].applied_matches_receipt.is_empty());
         assert!(decisions[3].done && !decisions[3].result_visible);
     }
 

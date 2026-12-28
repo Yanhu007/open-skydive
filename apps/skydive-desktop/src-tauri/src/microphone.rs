@@ -284,8 +284,8 @@ async fn listen(
                         if client.is_some() && target.is_some() && tasks.active_id().is_none() {
                             anchors.spawn(capture_anchor());
                         }
-                        if let Some(client) = client.clone() && prewarm.is_empty() {
-                            prewarm.spawn(async move { client.prewarm_ws().await });
+                        if let Some(client) = &client {
+                            client.prewarm_on_speech(&mut prewarm);
                         }
                     }
                     Some(SpeechEvent::Recognize(request)) if target.is_some() => {
@@ -324,11 +324,6 @@ async fn listen(
                         tasks.finish_speech(t, input)?;
                         emit(DesktopUiEvent::VoicePreview { text: String::new() });
                     }
-                }
-            }
-            Some(result) = prewarm.join_next(), if !prewarm.is_empty() => {
-                if !matches!(result, Ok(Ok(_))) {
-                    tracing::warn!("Speech prewarm unavailable; normal request transport will retry");
                 }
             }
         }

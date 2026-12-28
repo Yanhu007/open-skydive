@@ -4,7 +4,7 @@
 //! - `skydive-lab eval-grounding [--dataset <json> --images <dir> --live --limit <n>]`
 //! - `skydive-lab eval-safety [--corpus <json>]`
 //! - `skydive-lab eval-waa [--tasks <json> --live --record-video --limit <n>]`
-//! - `skydive-lab bench-realtime [--runs <rounds>] [--live] [--audio-dir <dir> | --readiness]`
+//! - `skydive-lab bench-realtime [--runs <rounds>] [--live [--prewarm-on-speech]] [--audio-dir <dir> | --readiness]`
 //! - `skydive-lab compare-desktop BASELINE CANDIDATE [--plan FILE] [--evidence DIR]`
 
 use std::path::{Path, PathBuf};
@@ -187,6 +187,7 @@ async fn run_realtime(args: &[String]) -> Result<bool, String> {
     let mut rounds = 3;
     let mut live = false;
     let mut readiness = false;
+    let mut prewarm_on_speech = false;
     let mut audio_dir = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -199,6 +200,7 @@ async fn run_realtime(args: &[String]) -> Result<bool, String> {
             }
             "--live" => live = true,
             "--readiness" => readiness = true,
+            "--prewarm-on-speech" => prewarm_on_speech = true,
             "--audio-dir" => {
                 audio_dir = Some(PathBuf::from(
                     args.next().ok_or("missing --audio-dir path")?,
@@ -207,7 +209,12 @@ async fn run_realtime(args: &[String]) -> Result<bool, String> {
             _ => return Err(format!("unknown bench-realtime argument: {arg}")),
         }
     }
-    let report = if readiness {
+    let report = if prewarm_on_speech {
+        if !live || readiness {
+            return Err("--prewarm-on-speech requires --live without --readiness".into());
+        }
+        skydive_lab::realtime::run_speech_prewarm(rounds, audio_dir.as_deref()).await?
+    } else if readiness {
         if audio_dir.is_some() {
             return Err("--readiness uses text only; remove --audio-dir".into());
         }
