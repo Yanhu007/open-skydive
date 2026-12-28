@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use reqwest::header::{ACCEPT, AUTHORIZATION, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use skydive_proto::HostAuthLease;
-use tokio::sync::RwLock;
+use tokio::sync::Mutex;
 
 use crate::auth::{
     AuthError, AuthFuture, CopilotAuthToken, DEFAULT_COPILOT_API_BASE, TokenProvider,
@@ -242,7 +242,7 @@ pub type HostLeaseFetcher = Arc<
 /// and honors `revoke_generation` immediately.
 pub struct HostRpcTokenProvider {
     fetcher: HostLeaseFetcher,
-    cached: RwLock<Option<HostAuthLease>>,
+    cached: Mutex<Option<HostAuthLease>>,
     revoked_through: AtomicU64,
 }
 
@@ -262,7 +262,7 @@ impl HostRpcTokenProvider {
     pub fn new(fetcher: HostLeaseFetcher) -> Self {
         Self {
             fetcher,
-            cached: RwLock::new(None),
+            cached: Mutex::new(None),
             revoked_through: AtomicU64::new(0),
         }
     }
@@ -271,21 +271,21 @@ impl HostRpcTokenProvider {
 impl TokenProvider for HostRpcTokenProvider {
     fn acquire_for_request(&self) -> AuthFuture<'_> {
         Box::pin(async move {
+            // A prewarm and an inference can arrive together at expiry. Only
+            // one of them should reopen the credential store or call the host.
+            let mut cached = self.cached.lock().await;
             let now_ms = current_unix_ms();
             let revoked = self.revoked_through.load(Ordering::Acquire);
 
+            if let Some(lease) = cached.as_ref()
+                && (revoked == 0 || lease.profile_generation > revoked)
+                && lease.expires_at_unix_ms > now_ms.saturating_add(TOKEN_REFRESH_LEAD_MS)
             {
-                let guard = self.cached.read().await;
-                if let Some(lease) = guard.as_ref()
-                    && (revoked == 0 || lease.profile_generation > revoked)
-                    && lease.expires_at_unix_ms > now_ms.saturating_add(TOKEN_REFRESH_LEAD_MS)
-                {
-                    return Ok(CopilotAuthToken::new(
-                        lease.bearer_token.clone(),
-                        lease.profile_generation,
-                        lease.endpoint.clone(),
-                    ));
-                }
+                return Ok(CopilotAuthToken::new(
+                    lease.bearer_token.clone(),
+                    lease.profile_generation,
+                    lease.endpoint.clone(),
+                ));
             }
 
             let fresh = (self.fetcher)().await?;
@@ -293,7 +293,7 @@ impl TokenProvider for HostRpcTokenProvider {
             if revoked_after > 0 && fresh.profile_generation <= revoked_after {
                 return Err(AuthError::Revoked(revoked_after));
             }
-            if fresh.expires_at_unix_ms <= now_ms {
+            if fresh.expires_at_unix_ms <= current_unix_ms() {
                 return Err(AuthError::Expired);
             }
 
@@ -302,14 +302,14 @@ impl TokenProvider for HostRpcTokenProvider {
                 fresh.profile_generation,
                 fresh.endpoint.clone(),
             );
-            *self.cached.write().await = Some(fresh);
+            *cached = Some(fresh);
             Ok(token)
         })
     }
 
     fn revoke_generation(&self, generation: u64) {
         self.revoked_through.fetch_max(generation, Ordering::AcqRel);
-        if let Ok(mut guard) = self.cached.try_write() {
+        if let Ok(mut guard) = self.cached.try_lock() {
             *guard = None;
         }
     }

@@ -1,5 +1,6 @@
 //! CLI runner for `skydive-lab` system acceptance benchmarks and community evaluation suites:
 //! - `skydive-lab` (default: 6 system acceptance benchmarks)
+//! - `skydive-lab authorize-keychain [--check]` (macOS only; use a saved login)
 //! - `skydive-lab eval-grounding [--dataset <json> --images <dir> --live --limit <n>]`
 //! - `skydive-lab eval-safety [--corpus <json>]`
 //! - `skydive-lab eval-waa [--tasks <json> --live --record-video --limit <n>]`
@@ -9,6 +10,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[cfg(target_os = "macos")]
+use security_framework::os::macos::keychain::{KeychainUserInteractionLock, SecKeychain};
 use skydive_copilot::{CopilotResponsesClient, TokenProvider, standalone};
 use skydive_lab::bench_speed::run_offline_speed_benchmark;
 use skydive_lab::comparison::{Verdict, compare_desktop};
@@ -39,7 +42,30 @@ use skydive_server::{CopilotTurnRunner, ScriptedTurnRunner, TurnRunner};
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "macos")]
+    let _keychain = keychain_policy(
+        &args,
+        std::env::var_os("SKYDIVE_COPILOT_TOKEN").is_some()
+            || std::env::var_os("SKYDIVE_COPILOT_ENDPOINT").is_some(),
+    )
+    .unwrap_or_else(|error| {
+        eprintln!("error: {error}");
+        std::process::exit(2);
+    });
     match args.first().map(String::as_str) {
+        #[cfg(target_os = "macos")]
+        Some("authorize-keychain") => {
+            if let Err(err) = standalone::check_keychain_access().await {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+            println!("This lab executable can read the saved login.");
+        }
+        #[cfg(not(target_os = "macos"))]
+        Some("authorize-keychain") => {
+            eprintln!("error: authorize-keychain is available only on macOS");
+            std::process::exit(2);
+        }
         Some("eval-grounding") => run_eval_grounding(&args[1..]).await,
         Some("eval-safety") => run_eval_safety(&args[1..]).await,
         Some("eval-waa") => run_eval_waa(&args[1..]).await,
@@ -63,6 +89,70 @@ async fn main() {
         },
         _ => run_system_benchmarks().await,
     }
+}
+
+#[cfg(target_os = "macos")]
+fn keychain_policy(
+    args: &[String],
+    explicit_config: bool,
+) -> Result<Option<KeychainUserInteractionLock>, &'static str> {
+    if args.first().is_some_and(|s| s == "authorize-keychain") {
+        match &args[1..] {
+            [] => {
+                eprintln!(
+                    "If prompted for the saved open-skydive login, choose Always Allow to trust this lab executable."
+                );
+                return Ok(None);
+            }
+            [flag] if flag == "--check" => {}
+            _ => return Err("Usage: skydive-lab authorize-keychain [--check]"),
+        }
+    } else if explicit_config || !args.iter().any(|s| s == "--live") {
+        return Ok(None);
+    }
+    // This setting is process-wide. Keep it in the lab executable, not a
+    // library shared by the desktop, and hold it through lease refreshes.
+    let guard = SecKeychain::disable_user_interaction()
+        .map_err(|_| "Cannot start a non-interactive Keychain session.")?;
+    Ok(Some(guard))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn live_and_check_never_prompt_but_authorization_is_explicit() {
+    let policy = |args: &[&str], explicit| {
+        keychain_policy(
+            &args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+            explicit,
+        )
+    };
+    for args in [
+        ["authorize-keychain", "--check"],
+        ["eval-waa", "--live"],
+        ["eval-grounding", "--live"],
+        ["bench-realtime", "--live"],
+    ] {
+        let _guard = policy(&args, false)
+            .expect("valid command")
+            .expect("silent mode");
+        assert!(!SecKeychain::user_interaction_allowed().expect("Keychain policy"));
+    }
+    assert!(
+        policy(&["authorize-keychain"], false)
+            .expect("explicit consent")
+            .is_none()
+    );
+    assert!(policy(&["authorize-keychain", "--live"], false).is_err());
+    assert!(
+        policy(&["bench-realtime"], false)
+            .expect("offline")
+            .is_none()
+    );
+    assert!(
+        policy(&["bench-realtime", "--live"], true)
+            .expect("explicit token")
+            .is_none()
+    );
 }
 
 fn run_comparison(args: &[String]) -> Result<Verdict, String> {

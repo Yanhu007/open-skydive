@@ -59,24 +59,42 @@ pub async fn provider() -> Result<Arc<dyn TokenProvider>, AuthError> {
     Err(AuthError::NotSignedIn)
 }
 
+#[cfg(target_os = "macos")]
+pub use native::check_keychain_access;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub use native::{forget, has_login, remember, saved_provider};
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod native {
     use keyring::{Entry, Error};
+    #[cfg(target_os = "macos")]
+    use security_framework::os::macos::keychain::SecKeychain;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{Arc, AuthError, TokenProvider};
     use crate::{GitHubDeviceAuthClient, HostRpcTokenProvider};
 
+    const SERVICE: &str = "dev.open-skydive.copilot";
+    const ACCOUNT: &str = "github.com";
+
+    fn unavailable() -> AuthError {
+        #[cfg(target_os = "macos")]
+        if matches!(SecKeychain::user_interaction_allowed(), Ok(false)) {
+            return AuthError::AcquisitionFailed(
+                "Saved login unavailable without Keychain interaction. Check that the login keychain is unlocked. For a new lab build, run `skydive-lab authorize-keychain` with the same executable.".into(),
+            );
+        }
+        AuthError::AcquisitionFailed(
+            "Cannot access the open-skydive login. Check the OS credential store and permissions."
+                .into(),
+        )
+    }
+
     fn store_error(error: &Error) -> AuthError {
         match error {
             Error::NoEntry => AuthError::NotSignedIn,
             // Native errors may carry credential bytes. Never format them in logs.
-            _ => AuthError::AcquisitionFailed(
-                "Cannot access the open-skydive login. Check the OS credential store and permissions.".into(),
-            ),
+            _ => unavailable(),
         }
     }
 
@@ -84,7 +102,7 @@ mod native {
         operation: impl FnOnce(Entry) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, AuthError> {
         tokio::task::spawn_blocking(move || {
-            Entry::new("dev.open-skydive.copilot", "github.com")
+            Entry::new(SERVICE, ACCOUNT)
                 .and_then(operation)
                 .map_err(|err| store_error(&err))
         })
@@ -92,6 +110,43 @@ mod native {
         .map_err(|_| AuthError::AcquisitionFailed("Credential store worker failed".into()))?
     }
 
+    /// Only probe metadata. Reading the password here would ask the user
+    /// to authorize every newly built diagnostic executable.
+    #[cfg(target_os = "macos")]
+    pub async fn has_login() -> Result<bool, AuthError> {
+        use security_framework::item::{ItemClass, ItemSearchOptions};
+        use security_framework::os::macos::keychain::SecPreferencesDomain;
+        use security_framework_sys::base::errSecItemNotFound;
+
+        tokio::task::spawn_blocking(|| {
+            let keychain = SecKeychain::default_for_domain(SecPreferencesDomain::User)
+                .map_err(|_| unavailable())?;
+            let result = ItemSearchOptions::new()
+                .keychains(&[keychain])
+                .class(ItemClass::generic_password())
+                .service(SERVICE)
+                .account(ACCOUNT)
+                .load_attributes(true)
+                .skip_authenticated_items(true)
+                .search();
+            match result {
+                Ok(items) => Ok(!items.is_empty()),
+                Err(err) if err.code() == errSecItemNotFound => Ok(false),
+                Err(_) => Err(unavailable()),
+            }
+        })
+        .await
+        .map_err(|_| AuthError::AcquisitionFailed("Credential store worker failed".into()))?
+    }
+
+    /// Exercise the same Keychain permission as a live run without exporting
+    /// the grant, requesting a lease, or starting device login.
+    #[cfg(target_os = "macos")]
+    pub async fn check_keychain_access() -> Result<(), AuthError> {
+        access(|entry| entry.get_password().map(drop)).await
+    }
+
+    #[cfg(target_os = "windows")]
     pub async fn has_login() -> Result<bool, AuthError> {
         match access(|entry| entry.get_password().map(drop)).await {
             Ok(()) => Ok(true),

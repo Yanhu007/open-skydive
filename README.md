@@ -147,8 +147,9 @@ cargo run -p skydive-desktop --bin skydive-desktop -- --goal "Open Calculator an
 macOS Keychain or Windows Credential Manager, **not** a shell export.
 The CLI, standalone desktop and explicit `skydive-lab --live` runs reuse
 it. Copilot API leases stay in memory and refresh on demand starting
-60 seconds before expiry. The OS may ask you to allow access for a new
-or rebuilt executable. Offline lab runs do not read the saved login.
+60 seconds before expiry. Concurrent requests share one refresh.
+Offline lab runs do not read the saved login. On macOS `skydive-cli doctor`
+checks only whether the item exists, not permission to read it or API access.
 
 Use `skydive-cli logout` to remove this application's saved login. Stop
 running clients before switching accounts; a previously issued lease can
@@ -161,6 +162,29 @@ An explicit `SKYDIVE_COPILOT_TOKEN` takes precedence. Custom
 authorization is never paired with an environment endpoint. The remote
 server, MCP and host delegation do not inherit this login. Use the
 environment or host credentials for those clients and on other platforms.
+
+#### Reuse Keychain access in local macOS experiments
+
+Live lab runs never open Keychain dialogs, including during a lease
+refresh. To grant access, use the same trusted executable for setup
+and experiments. For example, keep one build outside Cargo's output:
+
+```sh
+cargo build --locked -p skydive-lab
+mkdir -p .skydive-local/bin
+install -m 700 target/debug/skydive-lab .skydive-local/bin/skydive-lab
+.skydive-local/bin/skydive-lab authorize-keychain
+.skydive-local/bin/skydive-lab authorize-keychain --check
+```
+
+Choose **Always Allow** for this executable and the open-skydive login
+if you want macOS to remember your decision. **Allow** is one-time only.
+Neither command contacts GitHub or prints the grant. `--check` tests
+access without prompting. Use `.skydive-local/bin/skydive-lab` for later
+runs, not `cargo run`. A locked keychain, a revoked grant or a different
+code signature can require attention. After replacing the binary, run
+`--check` again. Identify the actual build in benchmark reports; a
+pinned copy is not automatically updated by a source change.
 
 ### Local button requests
 

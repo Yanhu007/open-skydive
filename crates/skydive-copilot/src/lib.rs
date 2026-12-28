@@ -429,6 +429,7 @@ mod tests {
         let provider = HostRpcTokenProvider::new(Arc::new(move || {
             let n = calls_clone.fetch_add(1, Ordering::SeqCst) + 1;
             Box::pin(async move {
+                tokio::task::yield_now().await;
                 Ok(HostAuthLease {
                     bearer_token: format!("tok-{n}"),
                     profile_generation: n as u64,
@@ -438,10 +439,12 @@ mod tests {
             })
         }));
 
-        let t1 = provider.acquire_for_request().await.unwrap();
-        let t2 = provider.acquire_for_request().await.unwrap();
-        assert_eq!(t1.bearer_secret(), "tok-1");
-        assert_eq!(t2.bearer_secret(), "tok-1");
+        let (t1, t2) = tokio::join!(
+            provider.acquire_for_request(),
+            provider.acquire_for_request()
+        );
+        assert_eq!(t1.unwrap().bearer_secret(), "tok-1");
+        assert_eq!(t2.unwrap().bearer_secret(), "tok-1");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // Revoking generation 1 forces a fresh fetch of generation 2.
@@ -450,6 +453,27 @@ mod tests {
         assert_eq!(t3.bearer_secret(), "tok-2");
         assert_eq!(t3.profile_generation(), 2);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn revocation_during_a_refresh_fences_the_pending_lease() {
+        use std::sync::Arc;
+        let provider = HostRpcTokenProvider::new(Arc::new(|| {
+            Box::pin(async {
+                tokio::task::yield_now().await;
+                Ok(HostAuthLease {
+                    bearer_token: "fixture".into(),
+                    profile_generation: 1,
+                    expires_at_unix_ms: u64::MAX,
+                    endpoint: None,
+                })
+            })
+        }));
+        let (lease, ()) = tokio::join!(biased;
+            provider.acquire_for_request(),
+            async { provider.revoke_generation(1) },
+        );
+        assert!(matches!(lease, Err(AuthError::Revoked(1))));
     }
 
     #[test]

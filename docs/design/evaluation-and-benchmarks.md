@@ -196,7 +196,10 @@ experimenter's responsibility.
 `native/windows/`. In each directory set `SKYDIVE_LAB_BUILD_ID` to the
 candidate ID, run `skydive-lab eval-waa --live --record-video > waa.json`
 and `skydive-desktop --record-video`, and retain the default relative
-`.skydive-local/` paths. Keep all artifacts local. Only the built-in live
+`.skydive-local/` paths. On macOS, [authorize the chosen lab executable](../../README.md#reuse-keychain-access-in-local-macos-experiments)
+before starting the suite. `authorize-keychain --check` is non-interactive
+and checks local access only. A setup error is not a failed task or a reason
+to rerun a started sample. Keep all artifacts local. Only the built-in live
 runner retaining recordings emits `recorded_run`. The comparator checks its
 build, platform and model, the exact 15 distinct task IDs, each result and
 executor status, and re-audits the actual JSONL files. It checks the replay
