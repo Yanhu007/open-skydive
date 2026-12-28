@@ -220,6 +220,24 @@ mod tests {
     }
 
     #[test]
+    fn settlement_sampling_does_not_restart_at_uneven_tile_edges() {
+        let (w, h) = (1537, 1031);
+        let mut frame = vec![0; w * h * 4];
+        let mut detector = SettlementDetector::default();
+        detector.push_rgba_frame(w, h, &frame);
+        // The grid splits at x=97 and y=65, but sampling stays on a 3x2 lattice.
+        for (x, y) in [(96, 64), (99, 66), (1536, 1030), (193, 0), (0, 65)] {
+            frame[4 * (y * w + x)] = 255;
+        }
+        let report = detector.push_rgba_frame(w, h, &frame);
+        let mut expected = [0; 32];
+        for index in [0, 17, 255] {
+            expected[index / 8] |= 1 << (index % 8);
+        }
+        assert_eq!(report.dirty_grid_256bit, expected);
+    }
+
+    #[test]
     fn yield_detector_distinguishes_synthetic_events_and_double_esc() {
         let tag = SyntheticEventTag::from_nonce(0xDEAD_BEEF);
         let mut detector = YieldDetector::new(tag);

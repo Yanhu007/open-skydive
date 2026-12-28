@@ -143,33 +143,50 @@ impl SettlementDetector {
     }
 }
 
-/// Computes fast FNV-1a perceptual luma hashes for each tile in a `16x16` grid.
+// Exclusive edge i is ceil((i + 1) * size / 16). Split the product to
+// avoid overflow, including on narrow targets with very long rows.
+fn tile_ends(size: usize) -> [usize; TILE_GRID_DIM] {
+    let whole = size / TILE_GRID_DIM;
+    let remainder = size % TILE_GRID_DIM;
+    std::array::from_fn(|i| {
+        let n = i + 1;
+        n * whole + (n * remainder).div_ceil(TILE_GRID_DIM)
+    })
+}
+
+/// Computes FNV-1a hashes of six-bit luma samples for each tile in the grid.
 fn compute_tile_hashes_rgba(width: usize, height: usize, rgba: &[u8]) -> [u64; TOTAL_TILES] {
     let mut hashes = [0xcbf2_9ce4_8422_2325_u64; TOTAL_TILES];
     if width == 0 || height == 0 || rgba.len() < width.saturating_mul(height).saturating_mul(4) {
         return hashes;
     }
 
-    // Subsample every 2nd pixel in X and Y for < 0.3 ms throughput on 1440x900 frames.
-    let step_x = (width / 512).max(1);
+    let stride = width * 4;
+    let column_ends = tile_ends(width).map(|x| x * 4);
+    let step_bytes = (width / 512).max(1) * 4;
     let step_y = (height / 512).max(1);
-
-    for y in (0..height).step_by(step_y) {
-        let ty = (y * TILE_GRID_DIM) / height;
-        let row_offset = y * width * 4;
-        for x in (0..width).step_by(step_x) {
-            let tx = (x * TILE_GRID_DIM) / width;
-            let px = row_offset + x * 4;
-            // Quantize luma to top 6 bits to ignore 1-LSB dithering noise.
-            let r = u32::from(rgba[px]);
-            let g = u32::from(rgba[px + 1]);
-            let b = u32::from(rgba[px + 2]);
-            let luma_q = u64::from((r * 77 + g * 150 + b * 29) >> 10);
-
-            let tile_idx = ty * TILE_GRID_DIM + tx;
-            let h = &mut hashes[tile_idx];
-            *h ^= luma_q;
-            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    // Carry the global sample positions across uneven tile boundaries.
+    let mut y = 0;
+    for (tiles, bottom) in hashes
+        .chunks_exact_mut(TILE_GRID_DIM)
+        .zip(tile_ends(height))
+    {
+        while y < bottom {
+            let row = &rgba[y * stride..(y + 1) * stride];
+            let mut px = 0;
+            for (tile, &end) in tiles.iter_mut().zip(&column_ends) {
+                let mut hash = *tile;
+                while px < end {
+                    let r = u32::from(row[px]);
+                    let g = u32::from(row[px + 1]);
+                    let b = u32::from(row[px + 2]);
+                    let luma = u64::from((r * 77 + g * 150 + b * 29) >> 10);
+                    hash = (hash ^ luma).wrapping_mul(0x0000_0100_0000_01b3);
+                    px += step_bytes;
+                }
+                *tile = hash;
+            }
+            y += step_y;
         }
     }
     hashes
