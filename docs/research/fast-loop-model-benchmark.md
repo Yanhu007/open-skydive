@@ -16,6 +16,13 @@ used sockets beat fresh prewarm on nine common correct proposals, but
 only two triples matched on cached tokens. No task-level speed claim or
 change to the connection policy.
 
+**After integrating independent review:** the [two-window repeat](miniskydive-realtime-comparison.md#socket-history-and-long-tails)
+directly counted prior responses on the serving socket. On eight cache-matched
+triples, median time to the first parsed mutation was 2,164 ms on new prewarm
+and 1,332 / 1,453 ms on two used sockets. Only one of six end-to-end tasks
+completed in both arms. Keep the transport default. A separate fix releases
+an abandoned stream without waiting for another upstream delta.
+
 ---
 
 ## 1. Model TTFT & DSL Compliance Benchmark

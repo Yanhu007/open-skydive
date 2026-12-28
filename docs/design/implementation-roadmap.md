@@ -292,15 +292,24 @@ recovery. Count false completions as well as false refusals. For ordinary
 goals, test explicit user confirmation of ambiguous repeats against both
 intents. Never infer a new grant from distance, wording or elapsed time.
 
-**Next latency comparison:** [previously used sockets](../research/miniskydive-realtime-comparison.md#socket-history-without-desktop-input)
-were faster to a parsed proposal on nine common successes, but only two
-matched on cache use. Repeat across independent time windows, stratifying
-by cache coverage and recording the full request lifecycle, including
-stalls before the first mutation and after dispatch. Compare both user
-clocks against pinned `main` and the preceding build on unseen tasks.
-Include actual retries, image parts and charges. Keep the existing pool,
-per-request authorization and socket retirement; do not spend a speculative
-model turn to prime a connection.
+**Socket history:** [two new measurement windows](../research/miniskydive-realtime-comparison.md#socket-history-and-long-tails)
+showed earlier parsed actions on eight cache-matched triples in one
+window. Only one browser task completed in both arms. Keep the existing
+pool and per-request authorization. Drop abandoned streams, but do not
+spend a speculative inference to prime a connection or shorten an active
+review based on a proposal clock.
+
+**Next latency comparison:** account for work after the last required
+application event. In six failed runs 44 of 51 subsequent client calls
+already had the expected visible count. Join the actor decision, the
+read-only review role and verdict, any held terminal or rejected input,
+and the next actual frame. Distinguish missing evidence from retries on
+an unchanged view. Exercise a valid result, a transient receipt, a wrong
+target and a withdrawn result on independent interfaces. Keep the
+reviewer isolated from actor claims and never replay delivered input.
+Reject a speedup that increases false completion or false refusal.
+Compare both clocks, first pass, images, retries and charges against
+pinned `main` and the preceding build before changing defaults.
 
 ### Visual reliability plan
 

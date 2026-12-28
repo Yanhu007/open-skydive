@@ -463,7 +463,9 @@ These fixtures do not replace real-device video, trace and behavior checks.
 In a live `bench-realtime` report, `samples[].action_source` describes
 the request that produced the first correct mutation. `transport` is
 `new_ws`, `reused_ws` or `http_sse`, not the trial's nominal cold/warm
-label. `attempts` includes connection retries and fallback within this
+label. `prior_ws_responses` counts prior response boundaries on the exact
+socket that delivered this input. It is zero on a new or merely prewarmed
+socket and null for HTTP. A ping is not a model call. `attempts` includes connection retries and fallback within this
 one call. It is not an extra model-request count. `from_tail` means the
 command needed the final DSL flush rather than a newline.
 
@@ -489,7 +491,7 @@ taking percentiles. Do not add these values to the existing user clocks.
 | `action_actor_checks` | Actor receipt through dispatch policy and Guardian approval |
 | `action_delivery` | Approval through command construction, local transport and executor receipt |
 
-Only the first parsed mutation of an attempt is instrumented. An earlier
+Only the first parsed mutation of an attempt supplies this breakdown. An earlier
 wait or malformed line is not the action. Match the active decision,
 capture and batch before using the result. A cancelled stream may lack
 completion telemetry. A withheld first proposal cannot supply timings
@@ -511,6 +513,34 @@ use, route, attempts, cached tokens and parse errors separately. Include
 all proposals in accuracy. Compare latency only on correct proposals
 with the intended transport in all arms. Do not execute them or count
 them as completed tasks. Report the subset with equal cache coverage.
+
+### Request lifetime and cancellation
+
+`samples[].decisions[].request` is the [live client trace](../research/miniskydive-realtime-comparison.md#socket-history-and-long-tails)
+for a single logical call, including read-only reviews. Scripted or
+unmatched decisions omit it. It is independent of `action_source`: a
+failed request with no valid input can still explain a long wait.
+
+- `end` is `response`, `error`, `receiver_closed` or `dropped`. These are
+  local transport outcomes, not task verdicts. `elapsed_us` includes
+  preparation, pool waits and any retries. `usage` is null when usable
+  provider counts were not observed. Never infer zero cost.
+- `attempts[]` records microsecond **offsets from the start of the same
+  request**. `started_us`, `authorized_us`, `sending_us`, `sent_us` and
+  `response_us` follow the boundaries above. HTTP `sent_us` includes the
+  wait for headers. `transport` and `prior_ws_responses` can be absent
+  before a send. Each attempt has its own `ended_us`.
+- Compare `first_text_us`, `first_command_us`, `first_mutation_us`,
+  `last_command_us` and `last_text_us`. Progress comments and parse
+  errors are not commands. A final line without a newline can be parsed
+  after the last text delta. The interval after the first mutation can
+  contain more commands, local channel backpressure or response finalization.
+  It is not a pure server processing time.
+- In a loopback control, close the receiver before the first delta or
+  after one complete mutation while withholding completion. A separate
+  request must not wait for the abandoned stream, inherit its output or
+  trigger a replay. Keep the receiver open in the control arm and require
+  the original usage and socket reuse. Record handshakes separately.
 
 ### Repeated activation controls
 

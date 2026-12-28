@@ -12,6 +12,13 @@ The [decision-age audit](#decision-age-audit) and
 [tracking handoff and position checks](#tracking-handoff-and-position-checks)
 inform the [visual reliability plan](../design/implementation-roadmap.md#visual-reliability-plan).
 
+**[Socket history and long tails](#socket-history-and-long-tails):**
+using a previously served socket brought the first callback forward in
+six browser pairs, but each arm completed only 3/6. Only one pair
+completed in both arms. The new client stops waiting on an abandoned
+response; this was a separate, reproducible queueing defect. No change
+to the default pool or review policy.
+
 **[Button intent and completion evidence](#button-intent-and-completion-evidence):**
 three premature completion proposals were rechecked without another
 click. The candidate still lost a different task to a timeout. First
@@ -2904,3 +2911,154 @@ Local SHA-256 prefixes, plan / ledger: four-arm intent `69fdb4e6c797` /
 `6d81081de449` / `e46f9ef9a577` plus `933872126d53`, takeover
 `47d0491c9f40` / `3e701c4fe5b8`, sockets `e17dffd40cbf` / `b10ba7df800d`
 (setup only `12a7be2790a8`).
+
+### Socket history and long tails
+
+**2026-12-28. Keep the pool. Fix abandoned streams. Do not claim a task
+speedup.** The [integration build](https://github.com/Yanhu007/open-skydive/tree/a1fd962e77f0d5b222dc18738c81614fa72f4d7c)
+combines `db2b642` with `main` at `4159b98`. Independent outcome checks
+now participate in interruption, call counts and replay. A reviewer cannot
+dispatch commands. A challenged completion does not pass on an empty
+retry. An empty settlement is not a new steering instruction. Typed
+button limits and the original window still apply.
+
+The [instrumented build](https://github.com/Yanhu007/open-skydive/tree/f28d7d5f05703723139d69cf0a0958637c62948e)
+records [request boundaries](../design/evaluation-and-benchmarks.md#request-lifetime-and-cancellation)
+even when an attempt has no mutation, fails, or is dropped. Each socket
+counts completed response boundaries. Neither handshake nor ping advances
+the count. The three builds matched on all 30 readiness and 36 standard
+offline replays, including requests / images (100 / 146 and 110 / 199).
+These comparisons were `INCONCLUSIVE` for promotion.
+
+#### A blocked next request
+
+An unfinished WS turn owns the pool lock. A producer previously noticed
+a missing receiver only when it tried to send another item. A silent
+provider could therefore block the next request long after the first
+consumer had left. The client now races the entire request against channel
+closure. It returns `ReceiverClosed`, drops the unfinished socket and
+does not retry the abandoned call. A consumer deliberately draining
+usage is still live.
+
+On loopback, acknowledge the first request at the test server, then
+hold back completion. Drop the receiver either before any delta or after
+it receives one complete `press` line. Start a second request on a clone
+of the same client. In the live-receiver control, collect completion and
+usage before the second request. Rotate order and run six pairs per cell.
+No proposed command is executed.
+
+| Held completion | Consumer leaves | Next request P50 before / after, ms |
+| --- | --- | ---: |
+| 160 ms | Before first delta | 163.1 / 0.9 |
+| 160 ms | After first mutation | 163.4 / 0.8 |
+| 480 ms | Before first delta | 483.5 / 1.9 |
+| 480 ms | After first mutation | 483.2 / 1.9 |
+
+All 24 interrupted pairs improved. Both builds sent exactly two requests
+per trial; only the replacement's own result reached its consumer.
+The fix required a fresh connection in those 24 trials. All 12 live
+controls retained their usage and reused the same socket. A real TLS
+handshake is not free. This does **not** explain the earlier 90.98 s
+timeout or show a faster active inference.
+
+#### Two windows of proposal timing
+
+Reuse the [earlier twelve first inputs](#socket-history-without-desktop-input),
+not their old request digests: the integrated system prompt changed.
+Freeze the rebuilt JSON hashes before running. In each process, use
+Terra at low effort with one image, rotate all six orders twice, and
+reverse the case order in the second window. Each window has three
+unscored priming calls plus 36 scored calls. This is an experiment only:
+production does not issue a priming inference.
+
+All 78 calls returned usage, with one WS attempt each. Prior responses
+were zero on each new prewarm and 1 through 12 on each used socket.
+Count a correct proposal only for one left click on the requested first
+button, no extra mutation, parse error or terminal. **Execute nothing.**
+All 72 scored first clicks were on target, but 15 responses contained
+a second click before another observation. They fail the one-step rule,
+even if a later click was part of the overall request.
+
+| Window | Correct: new / used / repeat used | Common correct | Also identical input and cached token counts |
+| --- | ---: | ---: | ---: |
+| 1 | 7 / 9 / 10 of 12 | 6 | 0 |
+| 2 | 10 / 11 / 10 of 12 | 8 | 8 |
+
+In window 1, the first call of 11/12 triples reported no cached tokens
+while both later calls reported cache hits. The six common successes are
+not a cache-controlled estimate. In window 2 every arm reported 20,070
+cached out of 20,106 input tokens over its twelve scored calls. On the
+eight eligible triples, the following times exclude prewarm. P95 is the
+maximum. Compute each clock separately, in milliseconds.
+
+| Socket | First text P50 / P95 | Parsed mutation P50 / P95 | Request end P50 / P95 | Earlier mutation than new |
+| --- | ---: | ---: | ---: | ---: |
+| New prewarm | 1,847 / 2,250 | 2,164 / 2,572 | 2,180 / 4,783 | - |
+| Used | 1,251 / 1,902 | 1,332 / 2,257 | 1,849 / 3,904 | 7/8 |
+| Repeat used | 1,289 / 1,854 | 1,453 / 2,184 | 1,560 / 3,062 | 8/8 |
+
+Median paired savings to a parsed mutation were 664 and 513 ms. Median
+new-socket prewarm was another 1,345 ms, measured separately. The two
+slowest first mutations in window 1 were on used sockets: 17.990 and
+24.681 s. The latter waited 23.315 s for the first response message.
+In a different request 5.134 s elapsed **after** the first mutation,
+including further proposed clicks and terminals. These are distinct
+waits. None isolates provider compute. A matched result in only one
+window is insufficient to change the pool policy.
+
+#### Does the first callback predict verified completion?
+
+Run the same instrumented binary in both arms. Use a fresh session and
+prefix for each task. Prewarm a new socket per task or carry a single
+pool between tasks, prewarming if necessary. The first pair is setup
+only: new prewarm timed out after one callback (10 requests / 17 images);
+carry completed (3 / 5). Keep both in the ledger. Alternate which arm
+goes first on the six scored pairs.
+
+Use three new first-party Chrome layouts: trail map, wide color palette
+and card index. Each has a single click with 1,050 ms feedback delay
+and an explicit two-click request with a 60 ms minimum gap. The isolated
+injector can only click the test page. Require the requested DOM callbacks
+on the original objects, correct order and spacing, `Completed`, the
+right visible count in the deciding actor and reviewer images and the
+final application state. Decode and compare the actual WebPs against
+independent renders; a page may change while the request is in flight.
+The scripted dry run delivered 6/6 in each arm with 21 calls and 36 image
+parts. Only live runs have independent model review.
+
+| Live Terra | Verified | Received clicks | Runner requests / images | Usage reports | First callback P50, all starts |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| New prewarm | 3/6 | 9/9 | 43 / 76 | 29 | 2.439 s |
+| Carry | 3/6 | 9/9 | 44 / 78 | 31 | 1.582 s |
+
+All first requests matched within pairs. All six carry requests used
+previously served sockets and reached the first callback sooner. The
+table includes failed tasks for this diagnostic only. **One pair**,
+the delayed card-index task, completed in both arms. Its first callback
+moved from 2.010 to 1.582 s but verified return moved from 7.787 to
+7.850 s. Its first requests differed in cache coverage. Do not estimate
+completion percentiles or a causal speedup from one pair.
+
+`compare-desktop`: **`FAIL` on first pass**. Carry gained both trail-map
+tasks but lost the palette and card-index repeats. The other gates were
+`INCONCLUSIVE`. Five failures reached the eight-turn limit. One further
+actor call hit the local ten-call cap; count that runner input without
+claiming it reached the provider. The other 86 calls comprised 60 with
+usage and 26 dropped streams. None reported `receiver_closed`. The
+observed charges are incomplete. The two socket arms are not before
+and after the cancellation fix.
+
+The six failures made **51 client calls after the last required callback**
+versus 17 on the six successes. Of those 51, **44** already contained the
+correct visible count. Eight further click commands reached the executor
+on failed tasks; none reached a button. Median time from last required
+callback to return was 27.056 s on failures versus 5.777 s on successes.
+This locates the delay, not its cause. The ledger cannot attribute every
+withheld claim to a particular review finding. Do not accept a count or
+an injection receipt as proof. [Next: separate post-delivery decisions
+and review outcomes](../design/implementation-roadmap.md#general-desktop-optimization-goals).
+
+Local SHA-256 prefixes: loopback source `b02c14607d3e`, before / after
+`95f957ae8b0b` / `88dd7321150d`; proposal plan `9d29a4ba1edb`, windows
+`2da8e3cfe6d0` / `ce0153e82128`; browser plan / ledger, dry
+`5948691edbf7` / `0deb8282c06c`, live `3ae6e1a99293` / `45fbe8b73b16`.
