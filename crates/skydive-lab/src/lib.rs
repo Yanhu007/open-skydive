@@ -237,6 +237,7 @@ pub async fn run_local_sidecar_ttfa_benchmark() -> Duration {
             visual_control: false,
             target_os: None,
             desktop_state: None,
+            max_steps: None,
         })
         .await
         .expect("send goal");
@@ -425,12 +426,12 @@ mod tests {
 
     mod executor {
         use std::sync::Mutex;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         use skydive_platform::{
             AccessibilityProvider, AccessibilitySnapshot, CapturedRgbaFrame, ClientExecutor,
-            DragPhase, ExecutorConfig, ExecutorStatus, InputInjector, PlatformError,
-            ScreenCaptureProvider,
+            DragEvent, ExecutorConfig, ExecutorOutcome, ExecutorStatus, InputInjector,
+            PlatformError, ScreenCaptureProvider,
         };
         use skydive_proto::MouseButton;
         use skydive_transport::ServerTransport;
@@ -443,7 +444,9 @@ mod tests {
             events: Mutex<Vec<String>>,
             released: Mutex<usize>,
             pointer: Option<(f32, f32)>,
-            drag: Mutex<Vec<(DragPhase, (f32, f32))>>,
+            drag: Mutex<Vec<DragEvent>>,
+            pressed: Notify,
+            interrupt_on_move: Option<Arc<AtomicBool>>,
             moved: Notify,
             fail_motion: bool,
             fail_after_click: bool,
@@ -472,14 +475,20 @@ mod tests {
                 }
                 Ok(())
             }
-            fn drag_event(&self, phase: DragPhase, at: (f32, f32)) -> Result<(), PlatformError> {
-                if phase == DragPhase::Move {
+            fn drag_event(&self, event: DragEvent) -> Result<(), PlatformError> {
+                if matches!(event, DragEvent::Press(..)) {
+                    self.pressed.notify_one();
+                }
+                if matches!(event, DragEvent::Move(..)) {
                     self.moved.notify_one();
+                    if let Some(flag) = &self.interrupt_on_move {
+                        flag.store(true, Ordering::Release);
+                    }
                     if self.fail_motion {
                         return Err(PlatformError::InputInjection("drag motion failed".into()));
                     }
                 }
-                self.drag.lock().unwrap().push((phase, at));
+                self.drag.lock().unwrap().push(event);
                 Ok(())
             }
             fn scroll(&self, _dy: i32, _dx: i32) -> Result<(), PlatformError> {
@@ -527,6 +536,8 @@ mod tests {
         struct MockA11y {
             app: String,
             button: &'static str,
+            role: &'static str,
+            center: (i32, i32),
         }
         impl AccessibilityProvider for MockA11y {
             fn element_at_point(
@@ -535,11 +546,11 @@ mod tests {
                 _y: f32,
             ) -> Result<Option<InteractiveNode>, PlatformError> {
                 Ok(Some(InteractiveNode {
-                    role: "Button".to_owned(),
+                    role: self.role.to_owned(),
                     name: self.button.to_owned(),
                     bounds: RectPx {
-                        x: 956,
-                        y: 536,
+                        x: self.center.0 - 5,
+                        y: self.center.1 - 5,
                         width: 10,
                         height: 10,
                     },
@@ -550,6 +561,7 @@ mod tests {
             fn inspect_frontmost(&self) -> Result<AccessibilitySnapshot, PlatformError> {
                 Ok(AccessibilitySnapshot {
                     frontmost_app: self.app.clone(),
+                    interactive_nodes: self.element_at_point(0.0, 0.0)?.into_iter().collect(),
                     ..AccessibilitySnapshot::default()
                 })
             }
@@ -587,6 +599,8 @@ mod tests {
         fn boundary(frame_id: u64) -> ServerEvent {
             ServerEvent::TelemetryFrame {
                 frame_id,
+                outcome_signals: Vec::new(),
+                model_calls: Vec::new(),
                 capture_to_first_action_ms: 0,
                 ttft_ms: 0,
                 cached_input_tokens: 0,
@@ -749,11 +763,168 @@ mod tests {
             }
         }
 
+        async fn run_gesture(
+            injector: Arc<RecordingInjector>,
+            role: &'static str,
+            gesture: CommandBody,
+        ) -> ExecutorOutcome {
+            let runner = ScriptedTurnRunner::new(vec![
+                vec![
+                    gesture,
+                    CommandBody::Text {
+                        content: "blind".into(),
+                    },
+                    CommandBody::Press {
+                        key: "Return".into(),
+                    },
+                ],
+                vec![CommandBody::Text {
+                    content: "confirmed".into(),
+                }],
+                vec![CommandBody::Done {
+                    summary: "complete".into(),
+                }],
+            ]);
+            let (mut client, server) = in_memory_pair(32);
+            let task = tokio::spawn(
+                SessionActor::new(
+                    SessionConfig::sidecar("gesture").with_instant_router(false),
+                    server,
+                    Arc::new(runner),
+                )
+                .run(),
+            );
+            let mapper = CoordinateMapper::new(vec![DisplayInfo {
+                id: 0,
+                origin_x: -1001,
+                origin_y: 0,
+                logical_width: 1001,
+                logical_height: 501,
+                scale_factor: 2.0,
+                is_primary: true,
+            }]);
+            let mut executor = ClientExecutor::new(
+                ExecutorConfig {
+                    initial_settle_wait_ms: 0,
+                    settle_poll_interval_ms: 1,
+                    ..ExecutorConfig::default()
+                },
+                mapper,
+                injector.clone(),
+                Some(Arc::new(MockA11y {
+                    app: "Editor".into(),
+                    role,
+                    button: "OK",
+                    center: (-501, 250),
+                })),
+                Some(Arc::new(StaticCapture)),
+            );
+            if let Some(flag) = &injector.interrupt_on_move {
+                executor = executor.with_human_interrupt_flag(Arc::clone(flag));
+            }
+            let outcome = executor
+                .run_goal(&mut client, "Edit a range", ExecutionMode::Act, 5)
+                .await;
+            client.send_event(ClientEvent::SessionStop).await.unwrap();
+            task.await.unwrap().unwrap();
+            outcome
+        }
+
+        #[tokio::test]
+        async fn drag_maps_both_endpoints_and_releases_in_place_on_takeover() {
+            let drag = CommandBody::Drag {
+                from: Point::new(100.0, 200.0),
+                to: Point::new(900.0, 800.0),
+            };
+            let recorder = Arc::new(RecordingInjector::default());
+            let outcome = run_gesture(recorder.clone(), "Edit", drag.clone()).await;
+            assert_eq!(outcome.status, ExecutorStatus::Completed);
+            assert_eq!(*recorder.events.lock().unwrap(), ["text(confirmed)"]);
+            {
+                let events = recorder.drag.lock().unwrap();
+                assert_eq!(events.first(), Some(&DragEvent::Press(-901.0, 100.0)));
+                assert!(events.len() > 3);
+                assert_eq!(events[events.len() - 2], DragEvent::Move(-101.0, 400.0));
+                assert_eq!(
+                    events.last(),
+                    Some(&DragEvent::Release(Some((-101.0, 400.0))))
+                );
+            }
+
+            let interrupted = Arc::new(RecordingInjector {
+                interrupt_on_move: Some(Arc::new(AtomicBool::new(false))),
+                ..RecordingInjector::default()
+            });
+            let outcome = run_gesture(interrupted.clone(), "Edit", drag).await;
+            assert_eq!(outcome.status, ExecutorStatus::PausedByUser);
+            assert!(interrupted.events.lock().unwrap().is_empty());
+            assert!(matches!(
+                interrupted.drag.lock().unwrap().as_slice(),
+                [
+                    DragEvent::Press(..),
+                    DragEvent::Move(..),
+                    DragEvent::Release(None)
+                ]
+            ));
+        }
+
+        #[tokio::test]
+        async fn cancelling_the_executor_during_a_drag_releases_the_button() {
+            let recorder = Arc::new(RecordingInjector::default());
+            let drag = CommandBody::Drag {
+                from: Point::new(50.0, 150.0),
+                to: Point::new(950.0, 850.0),
+            };
+            tokio::select! {
+                biased;
+                () = recorder.pressed.notified() => {}
+                _ = run_gesture(recorder.clone(), "Edit", drag) => panic!("drag never pressed"),
+            }
+            assert!(matches!(
+                recorder.drag.lock().unwrap().as_slice(),
+                [DragEvent::Press(..), DragEvent::Release(None)]
+            ));
+            assert!(recorder.events.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn native_menu_hit_holds_blind_input_and_its_tail_until_reobserved() {
+            for (role, click) in [
+                (
+                    "AXMenuItem",
+                    CommandBody::Click {
+                        button: MouseButton::Left,
+                        point: Some(Point::new(500.0, 500.0)),
+                    },
+                ),
+                (
+                    "MenuItem",
+                    CommandBody::ClickElement {
+                        button: MouseButton::Left,
+                        element_id: 1,
+                    },
+                ),
+            ] {
+                let recorder = Arc::new(RecordingInjector::default());
+                let outcome = run_gesture(recorder.clone(), role, click).await;
+                assert_eq!(outcome.status, ExecutorStatus::Completed);
+                let events = recorder.events.lock().unwrap();
+                assert!(events[0].starts_with("click("));
+                assert_eq!(&events[1..], ["text(confirmed)"]);
+                assert!(
+                    outcome
+                        .trace
+                        .iter()
+                        .any(|line| line.contains("menu selection"))
+                );
+            }
+        }
+
         async fn drag_trial(
             injector: &Arc<RecordingInjector>,
             mode: ExecutionMode,
             interrupt: bool,
-        ) -> skydive_platform::ExecutorOutcome {
+        ) -> ExecutorOutcome {
             let mut commands = vec![CommandBody::Drag {
                 from: Point::new(0.0, 0.0),
                 to: Point::new(1000.0, 1000.0),
@@ -808,18 +979,20 @@ mod tests {
             let result = drag_trial(&injector, ExecutionMode::Act, false).await;
             assert_eq!(result.status, ExecutorStatus::Completed);
             let events = injector.drag.lock().unwrap();
-            assert_eq!(events.first(), Some(&(DragPhase::Down, (0.0, 0.0))));
+            assert_eq!(events.first(), Some(&DragEvent::Press(0.0, 0.0)));
             assert!(events.len() > 3);
             let motion = &events[1..events.len() - 1];
-            assert!(motion.iter().all(|(phase, _)| *phase == DragPhase::Move));
             assert!(motion.windows(2).all(|pair| {
-                let [(_, (x1, y1)), (_, (x2, y2))] = pair else {
-                    unreachable!()
+                let [DragEvent::Move(x1, y1), DragEvent::Move(x2, y2)] = pair else {
+                    return false;
                 };
                 x1 < x2 && y1 < y2
             }));
-            assert_eq!(motion.last(), Some(&(DragPhase::Move, (1919.0, 1079.0))));
-            assert_eq!(events.last(), Some(&(DragPhase::Up, (1919.0, 1079.0))));
+            assert_eq!(motion.last(), Some(&DragEvent::Move(1919.0, 1079.0)));
+            assert_eq!(
+                events.last(),
+                Some(&DragEvent::Release(Some((1919.0, 1079.0))))
+            );
             assert!(injector.events.lock().unwrap().is_empty());
         }
 
@@ -830,9 +1003,8 @@ mod tests {
             assert_eq!(result.status, ExecutorStatus::PausedByUser);
             let events = injector.drag.lock().unwrap();
             let last_move = events[events.len() - 2];
-            assert_eq!(last_move.0, DragPhase::Move);
-            assert!(last_move.1.0 < 1919.0);
-            assert_eq!(events.last(), Some(&(DragPhase::Up, last_move.1)));
+            assert!(matches!(last_move, DragEvent::Move(x, _) if x < 1919.0));
+            assert_eq!(events.last(), Some(&DragEvent::Release(None)));
             assert!(injector.events.lock().unwrap().is_empty());
         }
 
@@ -851,7 +1023,7 @@ mod tests {
             );
             assert_eq!(
                 *injector.drag.lock().unwrap(),
-                [(DragPhase::Down, (0.0, 0.0)), (DragPhase::Up, (0.0, 0.0)),]
+                [DragEvent::Press(0.0, 0.0), DragEvent::Release(None)]
             );
             assert!(injector.events.lock().unwrap().is_empty());
         }
@@ -1010,7 +1182,7 @@ mod tests {
                 server,
                 Arc::new(runner),
             )
-            .with_turn_policy(skydive_server::TurnPolicy::Standard);
+            .with_turn_profile(skydive_server::TurnProfile::Standard);
             let task = tokio::spawn(async move {
                 let mut stats = skydive_server::SessionMetrics::default();
                 actor.run_with_metrics(&mut stats).await.unwrap();
@@ -1433,12 +1605,20 @@ mod tests {
                 actor.await.unwrap().unwrap();
                 assert_eq!(outcome.status, ExecutorStatus::Completed);
                 let events = injector.drag.lock().unwrap();
-                for phase in [DragPhase::Down, DragPhase::Up] {
-                    assert_eq!(
-                        events.iter().filter(|e| e.0 == phase).count(),
-                        expected_drags
-                    );
-                }
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| matches!(e, DragEvent::Press(..)))
+                        .count(),
+                    expected_drags
+                );
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| matches!(e, DragEvent::Release(..)))
+                        .count(),
+                    expected_drags
+                );
             }
         }
 
@@ -1509,7 +1689,7 @@ mod tests {
 
         struct ReorderableList {
             button: MovingPatch,
-            reordered: std::sync::atomic::AtomicBool,
+            reordered: AtomicBool,
         }
 
         impl ScreenCaptureProvider for ReorderableList {
@@ -1982,10 +2162,10 @@ mod tests {
                 .unwrap();
                 drop(client);
                 actor.await.unwrap().unwrap();
-                assert_eq!(
-                    injector.drag.lock().unwrap().last().unwrap().0,
-                    DragPhase::Up
-                );
+                assert!(matches!(
+                    injector.drag.lock().unwrap().last(),
+                    Some(DragEvent::Release(_))
+                ));
                 let events = injector.events.lock().unwrap();
                 if second_transition {
                     assert_eq!(
@@ -2271,7 +2451,7 @@ mod tests {
 
             struct Panel {
                 nodes: Vec<InteractiveNode>,
-                clicked: std::sync::atomic::AtomicBool,
+                clicked: AtomicBool,
                 replacement_checks: AtomicUsize,
                 completions: AtomicUsize,
                 after: AfterClick,
@@ -2468,7 +2648,7 @@ mod tests {
                     server,
                     Arc::new(runner),
                 )
-                .with_turn_policy(skydive_server::TurnPolicy::Standard);
+                .with_turn_profile(skydive_server::TurnProfile::Standard);
                 let task = tokio::spawn(async move {
                     let mut stats = skydive_server::SessionMetrics::default();
                     let result = actor.run_with_metrics(&mut stats).await;
@@ -2480,7 +2660,7 @@ mod tests {
                 });
                 let panel = Arc::new(Panel {
                     nodes,
-                    clicked: std::sync::atomic::AtomicBool::new(false),
+                    clicked: AtomicBool::new(false),
                     replacement_checks: AtomicUsize::default(),
                     completions: AtomicUsize::default(),
                     after,
@@ -3058,6 +3238,8 @@ mod tests {
                 Some(Arc::new(MockA11y {
                     app: "Editor".into(),
                     button: "Sign Out",
+                    role: "Button",
+                    center: (961, 541),
                 })),
                 None,
             )
@@ -3073,6 +3255,7 @@ mod tests {
                         visual_control: false,
                         target_os: None,
                         desktop_state: None,
+                        max_steps: None,
                     })
                     .unwrap();
             }));
@@ -3265,6 +3448,8 @@ mod tests {
                 Some(Arc::new(MockA11y {
                     app: "Excel".to_owned(),
                     button: "OK",
+                    role: "Button",
+                    center: (961, 541),
                 })),
                 Some(Arc::new(StaticCapture)),
             );

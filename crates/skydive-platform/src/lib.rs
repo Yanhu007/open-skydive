@@ -97,7 +97,7 @@ pub use trace_log::{
 };
 pub use traits::{
     AccessibilityId, AccessibilityProvider, AccessibilitySnapshot, DisplayTopologyProvider,
-    DragPhase, InputInjector, PlatformError, ScreenCaptureProvider,
+    DragEvent, InputInjector, PlatformError, ScreenCaptureProvider,
 };
 pub use voice::{
     AUDIO_SAMPLE_RATE_48K, LocalSttClient, LoopbackTarget, NoiseEscapingVad, OnnxSttModel,
@@ -798,6 +798,8 @@ mod tests {
             .send_event(ServerEvent::TelemetryFrame {
                 frame_id: 1,
                 capture_to_first_action_ms: 1,
+                outcome_signals: vec![],
+                model_calls: vec![],
                 ttft_ms: 1,
                 cached_input_tokens: 0,
                 input_tokens: 1,
@@ -834,6 +836,8 @@ mod tests {
             .send_event(ServerEvent::TelemetryFrame {
                 frame_id: 2,
                 capture_to_first_action_ms: 1,
+                outcome_signals: vec![],
+                model_calls: vec![],
                 ttft_ms: 1,
                 cached_input_tokens: 0,
                 input_tokens: 1,

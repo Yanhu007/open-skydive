@@ -22,6 +22,11 @@ pub trait TurnRunner: Send + Sync + fmt::Debug {
         None
     }
 
+    /// Whether the backend supports an independent, observation-only turn.
+    fn supports_review(&self) -> bool {
+        false
+    }
+
     /// Streams commands for the current `prefix` and `tail` observation bundle.
     fn stream_turn<'a>(
         &'a self,
@@ -88,6 +93,10 @@ impl TurnRunner for CopilotTurnRunner {
         self.fast_watch.as_ref().map(|watch| watch.model)
     }
 
+    fn supports_review(&self) -> bool {
+        true
+    }
+
     fn stream_turn<'a>(
         &'a self,
         prefix: &'a ConversationPrefix,
@@ -149,6 +158,10 @@ impl MultiProviderTurnRunner {
 }
 
 impl TurnRunner for MultiProviderTurnRunner {
+    fn supports_review(&self) -> bool {
+        true
+    }
+
     fn stream_turn<'a>(
         &'a self,
         prefix: &'a ConversationPrefix,

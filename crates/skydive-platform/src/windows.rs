@@ -32,7 +32,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::held_key::KeyLatch;
 use crate::magic_tag::SyntheticEventTag;
-use crate::traits::{DragPhase, InputInjector, PlatformError};
+use crate::traits::{DragEvent, InputInjector, PlatformError};
 
 /// Enables `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` for the current process.
 pub fn enable_per_monitor_dpi_v2() -> bool {
@@ -259,18 +259,26 @@ impl InputInjector for Win32InputInjector {
         Self::dispatch(&[absolute_move(x, y, self.tag)])
     }
 
-    fn drag_event(&self, phase: DragPhase, (x, y): (f32, f32)) -> Result<(), PlatformError> {
+    fn drag_event(&self, event: DragEvent) -> Result<(), PlatformError> {
         let extra = self.tag.as_usize();
-        match phase {
-            DragPhase::Down => Self::dispatch(&[
-                absolute_move(x, y, self.tag),
-                make_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTDOWN, extra),
-            ]),
-            DragPhase::Move => self.move_cursor(x, y),
-            DragPhase::Up => {
-                Self::dispatch(&[make_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP, extra)])
+        let input = match event {
+            DragEvent::Press(x, y) => {
+                let (x, y) = logical_to_win32_virtual_desktop(x, y);
+                make_mouse_input(
+                    x,
+                    y,
+                    0,
+                    MOUSEEVENTF_MOVE
+                        | MOUSEEVENTF_ABSOLUTE
+                        | MOUSEEVENTF_VIRTUALDESK
+                        | MOUSEEVENTF_LEFTDOWN,
+                    extra,
+                )
             }
-        }
+            DragEvent::Move(x, y) => return self.move_cursor(x, y),
+            DragEvent::Release(_) => make_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP, extra),
+        };
+        Self::dispatch(&[input])
     }
 
     fn click(&self, button: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError> {

@@ -216,8 +216,8 @@ fn check_physical_move_exceeds_deadzone(x: i32, y: i32) -> bool {
     let Some(state) = guard.as_mut() else {
         return false;
     };
-    // During a drag every step refreshes the rebound timer. Do not mask a
-    // physical takeover for the entire gesture.
+    // During a drag every synthetic move restarts the rebound window.
+    // Never let it mask physical takeover while the button is held.
     if state.injected_left_down {
         return true;
     }

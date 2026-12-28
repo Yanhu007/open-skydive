@@ -220,7 +220,7 @@ async fn cmd_login(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     use std::time::{Duration, Instant};
 
     let client_id = match args {
-        [] => "Iv1.b507a08c87ecfe98",
+        [] => skydive_copilot::device_auth::DEFAULT_OAUTH_CLIENT_ID,
         [flag, id] if flag == "--client-id" && !id.trim().is_empty() => id.as_str(),
         _ => return Err("Usage: skydive-cli login [--client-id <id>]".into()),
     };

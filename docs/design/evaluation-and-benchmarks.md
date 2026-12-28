@@ -1,6 +1,9 @@
 # Community Computer Use Evaluation & `skydive-lab` Integration Plan
 
-<!-- Last verified: 2026-12-18 -->
+<!-- Original baselines: 2026-12-18; OSWorld and WAA closeout: 2026-12-27 -->
+
+> **Targeted OSWorld and WAA experiments are closed.** See the [final policy and results](#6-osworld-and-waa-closeout).
+> The original full runs in section 5 and the later cross-run coverage figures are different measurements.
 
 ## 1. Four-Tier Community Evaluation Taxonomy
 
@@ -23,7 +26,7 @@ Modern Computer Use evaluation in the open-source community is organized into fo
 | **OSWorld-G** | [xlang-ai/OSWorld-G](https://github.com/xlang-ai/OSWorld-G) | Apache-2.0 | Fine-grained desktop grounding extracted from OSWorld | **L1** A/B testing for `2x` cursor crop & dense-toolbar precision |
 | **RedTeamCUA** | [OSU-NLP-Group/RedTeamCUA](https://github.com/OSU-NLP-Group/RedTeamCUA) | Open-source | Adversarial hybrid Web + OS safety scenarios (ICLR 2026 Oral) | **L4** regression testing for `skydive-guardian` Tier-1 & Tier-2 |
 | **Windows Agent Arena (WAA)** | [microsoft/WindowsAgentArena](https://github.com/microsoft/WindowsAgentArena) | MIT | **154 real Windows 11 tasks** (Edge/Chrome, VS Code, Calc/Writer, Explorer, Settings, Notepad, VLC, Paint) with deterministic evaluators | **L2** primary end-to-end Windows benchmark |
-| **OSWorld-Verified & OSWorld 2.0** | [xlang-ai/OSWorld](https://github.com/xlang-ai/OSWorld) / [xlang-ai/OSWorld-V2](https://github.com/xlang-ai/OSWorld-V2) | Apache-2.0 | 369 tasks (1.0 Verified) + 108 long-horizon workflows (2.0, >250 avg steps, 27.25 avg checkpoints) | **L2/L3** long-horizon KV-cache compaction (`K=24`) and cross-app evaluation |
+| **OSWorld-Verified & OSWorld 2.0** | [xlang-ai/OSWorld](https://github.com/xlang-ai/OSWorld) / [xlang-ai/OSWorld-V2](https://github.com/xlang-ai/OSWorld-V2) | Apache-2.0 | 368 tasks (pinned 1.0 Verified revision) + 108 long-horizon workflows (2.0, >250 avg steps, 27.25 avg checkpoints) | **L2/L3** long-horizon KV-cache compaction (`K=24`) and cross-app evaluation |
 | **WebArena / WorkArena** | [web-arena-x/webarena](https://github.com/web-arena-x/webarena) / [ServiceNow/WorkArena](https://github.com/ServiceNow/WorkArena) | Apache-2.0 / Open | Browser & enterprise knowledge-worker workflows | Supplemental web-centric regression |
 
 ---
@@ -399,8 +402,11 @@ Offline cold/warm labels denote order, not network connections.
   executor return from a mutation, not batch settlement or a WebSocket round trip.
   Visual confirmation requires a later frame with the expected result.
 - `samples[].decisions` records the runner's current WebP **before** each
-  decision: `at_us`, effort, previous keyframe age when present, preview
+  decision: `at_us`, `role` (`actor`, `watch` or `review`), effort, previous keyframe age when present, preview
   count, crop presence and whether the rendered confirmation is visible.
+  Live replays honor the runner's independent review capability. Count
+  review requests, images and usage in total work, but attribute dispatched
+  commands and terminal evidence to the actor, not its read-only reviewer.
   No image contents are logged. A matching dispatched command adds its
   `batch_seq` and `done` indicates a dispatched terminal, not a proposal
   withheld by the actor. A null batch can also mean interruption or an
@@ -605,7 +611,7 @@ To catch real OS, IME, focus, and visual regressions before merging, `open-skydi
 | **G0. Static & System Gate** | Local host (macOS & Windows) | `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `skydive-lab` 6 system benchmarks, `eval-safety` (14 RedTeamCUA-style cases) | Fast per-change regression gate |
 | **G1. L1 Offline Grounding** | Local host (zero VM) | Public **ScreenSpot-Pro** / **OSWorld-G** high-resolution dataset subsets (100–200 samples via `eval-grounding --live`) | Community-comparable **Acc@1**, OOB rate, and TTFT gate |
 | **G2. Dual-OS Native Real-Device Suite** | **macOS real host** + **Windows 11 real host** | 1. Built-in 15-task deterministic suite (`eval-waa --live --record-video`)<br>2. **Pure-GUI suite** (Finder/Explorer, TextEdit/Notepad, Safari/Edge, System Settings, menus & drag)<br>3. **Active CJK IME adversarial suite** (e.g., Sogou / Pinyin / MS Pinyin enabled: mixed CJK+Emoji, ASCII paths/punctuation `'"|&$`, >200-char pacing, no stale modifier flags)<br>4. **Desktop shell & cooperative UX suite** (`skydive-desktop` HUD pill, virtual cursor/annotations, `< 5 ms` physical yield, double-`Esc` abort + `release_all`, mid-flight HUD `steer`) | Real desktop perception, input, focus, and end-user UX validation |
-| **G3. Official L2/L3 VM Benchmarks** | 1 x86_64 Ubuntu host with KVM + Docker (e.g., 8–16 vCPU, 32 GB+ RAM, 200 GB SSD) | **OSWorld-Verified** (369 Ubuntu tasks) and **WAA 154** (154 Win11 tasks via `dockurr/windows`), wired through `benchmarks/osworld_adapter/` | Self-hosted official snapshot-reset Pass@1 scoring |
+| **G3. Official L2/L3 VM Benchmarks** | 1 x86_64 Ubuntu host with KVM + Docker (e.g., 8–16 vCPU, 32 GB+ RAM, 200 GB SSD) | **OSWorld-Verified** (368 Ubuntu tasks in the pinned revision) and **WAA 154** (154 Win11 tasks via `dockurr/windows`), wired through `benchmarks/osworld_adapter/` | Self-hosted official snapshot-reset Pass@1 scoring |
 
 > **Pure-GUI Test Constraint Principle**: Any "use GUI only, do not use Terminal/PowerShell" rule MUST live strictly inside the test task prompt, never inside `open-skydive`'s production system prompt. In real usage, the agent remains free to pick the fastest optimal path (including Terminal/PowerShell).
 
@@ -671,3 +677,65 @@ Code Change
 | Suite | Scope | Result | Key Metrics |
 | --- | --- | --- | --- |
 | **G3. `WAA 154` (full 154 tasks, converged)** | All 154 Windows 11 tasks across 12 domains (`1280×800`, `max_steps=30`, `OpenSkydiveOSWorldAgent` + `skydive-server` on Azure `Standard_D8s_v5` KVM, full `trace.jsonl` + `replay.html`) | **`55 / 154` (`35.71% Pass@1`)** (improved from `46 / 154 = 29.87%` Pass-1 after installing LibreOffice 26.8 + Chrome 136+ `--user-data-dir` CDP fix) | `settings` 5/5 (100%), `notepad` 2/2 (100%), `windows_calc` 2/3 (66.7%), `file_explorer` 12/19 (63.2%), `msedge` 6/13 (46.2%), `vs_code` 10/24 (41.7%), `microsoft_paint` 1/3 (33.3%), `chrome` 5/17 (29.4%, up from 1/17), `vlc` 6/21 (28.6%), `clock` 1/4 (25.0%), `libreoffice_writer` 3/19 (15.8%, up from 0/19), `libreoffice_calc` 2/24 (8.3%, up from 0/24) |
+
+## 6. OSWorld and WAA closeout
+
+**2026-12-27: stop the convergence campaign.** Keep [baseline A](../../benchmarks/osworld_adapter/baseline.json):
+`gpt-6.1-terra`, `low` actor, `low` independent review, 50 observations and
+a 50-observation planning window. Recovery may temporarily raise the actor to
+`medium`; it does not change the reviewer or authorize another attempt. The
+agent uses screenshots and keyboard/mouse actions, including in the guest
+terminal. The resident model service is independent of benchmark workers.
+
+Do not resume interrupted trials, fill unused slots, rerun the suites, schedule
+polling, or start model substitution (E) or combinations (F). Preserve the
+original scores, holds and exclusions. The remaining cases are regression
+evidence, not a work queue. A model upgrade, material architecture change or
+reproducible cross-task defect can justify a **separately approved** targeted
+check with affected tasks, controls and a fixed budget. Do not tune to task IDs
+or change an evaluator to obtain credit.
+
+### Evidence for retaining A
+
+| Round | Official scores / planned slots | First full scores | Decision evidence |
+| --- | ---: | ---: | --- |
+| `conv18` budget and review | 50/50 | 0 | Neither 100-step variant increased the number of passes on its seven matched OSWorld tasks. High review recovered two previously solved tasks. |
+| `conv19` delivery verification (P0) | 14/14 | 0 | All three targets scored zero in both builds. One control improved and one regressed; no expansion of P0. |
+| `conv20` high review (D2) | 28/30 | 1 | All 12 targets paired. Only A solved W17 for the first time. The O50 control pair was lost to one stream interruption and one unstarted trial. |
+| `conv21` actor effort (C, including R1) | 25/30 | 0 | All 20 target and five control scores were zero. Six targets had results at all three efforts. Two streams failed, one setup was blocked before inference and two slots never started. |
+
+The **117 scored attempts** across 124 planned slots consumed **21.78 worker-hours** and
+**26,629,787 input plus output tokens** (cached input counted once). This
+excludes unscored attempts and is neither wall time nor a bill. The only new
+solve came from A. This supports stopping the experiments, not a claim that
+the model cannot improve.
+
+### Historical coverage, not Pass@1
+
+Count each `(suite, domain, task_id)` once by its best valid official score
+across versions and attempts. Missing scores stay missing. The pinned
+[OSWorld manifest](https://github.com/xlang-ai/OSWorld/blob/e6ff336cbe8be672bfc48c1293ae9ee72684916f/evaluation_examples/test_all.json)
+has 368 tasks; its [non-Drive subset](https://github.com/xlang-ai/OSWorld/blob/e6ff336cbe8be672bfc48c1293ae9ee72684916f/evaluation_examples/test_nogdrive.json)
+and the eight exclusions below are disjoint. [WAA](https://github.com/microsoft/WindowsAgentArena/tree/eb220c4dcf64babefc1bfc287edda91ab04132ed)
+is a separate Windows VM suite, not the 15-task local harness.
+
+| Scope | Tasks | Ever full | Best partial | Best zero | No score | Never full |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| OSWorld without Google Drive | 360 | 312 | 12 | 35 | 1 | 48 |
+| OSWorld Google Drive, excluded | 8 | 0 | 0 | 0 | 8 | 8 |
+| WAA | 154 | 120 | 4 | 29 | 1 | 34 |
+| **Total** | **522** | **432** | **16** | **64** | **10** | **90** |
+
+On the 360-task subset, **312/360 (86.67%)** earned full credit at least
+once. The 12 partial scores add about 11.24 points, giving **89.79%** of
+available points across attempts. The unscored task remains in the denominator.
+This is **not** a leaderboard submission or a single-run score. Earlier passes
+were not systematically retested. Current full-suite Pass@1 is unknown.
+
+The final 97-task audit retained seven previously solved controls. The other
+**90** (56 OSWorld, 34 WAA) comprise 24 confirmed delivery gaps, 30 with
+insufficient evidence, 24 task/evaluator discrepancies, four environment or
+dependency blockers and eight exclusions. For example, both platforms missed
+required pivot tables, while a notebook reference included docstrings the task
+asked to omit. These diagnoses explain different failure modes; none changes
+an official score.

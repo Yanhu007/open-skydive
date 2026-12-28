@@ -469,6 +469,7 @@ impl DesktopCommandHandle {
                 visual_control: false,
                 target_os: Some(std::env::consts::OS.to_owned()),
                 desktop_state: None,
+                max_steps: None,
             })
             .await
             .map_err(|_| TransportError::Closed)
@@ -598,6 +599,7 @@ impl DesktopSessionController {
                 visual_control: false,
                 target_os: Some(std::env::consts::OS.to_owned()),
                 desktop_state: None,
+                max_steps: None,
             })
             .await
     }

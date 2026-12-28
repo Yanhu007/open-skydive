@@ -30,6 +30,14 @@ pub const WS_IDLE_KEEPALIVE_SECS: u64 = 25;
 /// Maximum age (seconds) for an idle pooled `ws:/responses` connection before proactive recycle.
 pub const WS_MAX_IDLE_SECS: u64 = 240;
 
+/// Transport that delivered a logical turn, after any pre-command fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResponseTransport {
+    WebSocket,
+    Sse,
+}
+
 /// Errors returned by [`CopilotResponsesClient`].
 #[derive(Debug, Error)]
 pub enum CopilotClientError {
@@ -47,7 +55,10 @@ pub enum CopilotClientError {
         /// Bounded response error body.
         body: String,
     },
-    /// Upstream SSE emitted an explicit error event.
+    /// The provider sent `error` or `response.failed`, not a transport failure.
+    #[error("upstream error event on the {0:?} response stream")]
+    Upstream(ResponseTransport),
+    /// The response stream could not be established or ended unexpectedly.
     #[error("upstream stream error: {0}")]
     StreamError(String),
 }
@@ -55,6 +66,8 @@ pub enum CopilotClientError {
 /// Items emitted by a streaming `/responses` turn.
 #[derive(Debug, Clone)]
 pub enum StreamedTurnItem {
+    /// Bounded, non-executable observation of remaining work.
+    Progress(crate::progress::Checkpoint),
     /// A single parsed DSL command ready for immediate Guardian Tier-1 check and client dispatch.
     Command(CommandBody),
     /// A line that failed DSL parsing (logged / escalated without crashing the stream).
@@ -69,6 +82,20 @@ pub enum StreamedTurnItem {
         /// `between_tokens_ms`, `line_ready_ms`).
         stage_timings: StageTimings,
     },
+}
+
+pub(crate) fn parse_turn_line(line: &str) -> Option<StreamedTurnItem> {
+    if let Some(json) = line.trim().strip_prefix("#progress ") {
+        if let Some(state) = crate::progress::Checkpoint::parse(json) {
+            return Some(StreamedTurnItem::Progress(state));
+        }
+        tracing::warn!("Ignoring invalid progress checkpoint");
+        return None;
+    }
+    match skydive_proto::parse_dsl_line(line) {
+        Ok(cmd) => cmd.map(StreamedTurnItem::Command),
+        Err(err) => Some(StreamedTurnItem::ParseError(err)),
+    }
 }
 
 struct PersistentWs {
@@ -239,6 +266,18 @@ impl CopilotResponsesClient {
         tail: &TemporalVisionBundle,
         tx: mpsc::Sender<StreamedTurnItem>,
     ) -> Result<(), CopilotClientError> {
+        self.stream_turn_with_transport(prefix, tail, tx)
+            .await
+            .map(|_| ())
+    }
+
+    /// As [`Self::stream_turn`], with the observed transport for evaluator accounting.
+    pub async fn stream_turn_with_transport(
+        &self,
+        prefix: &ConversationPrefix,
+        tail: &TemporalVisionBundle,
+        tx: mpsc::Sender<StreamedTurnItem>,
+    ) -> Result<ResponseTransport, CopilotClientError> {
         let mut probe = self
             .input_observer
             .as_ref()
@@ -254,7 +293,7 @@ impl CopilotResponsesClient {
                     .stream_via_ws(&create, has_vision, &tx, &mut emitted_any, probe.as_mut())
                     .await
                 {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => return Ok(ResponseTransport::WebSocket),
                     Err(err) if !emitted_any && ws_attempt == 0 && had_warm => {
                         tracing::debug!(error = %err, "pooled ws:/responses expired; retrying once with fresh socket");
                     }
@@ -272,14 +311,14 @@ impl CopilotResponsesClient {
                 .stream_once(&payload, has_vision, &tx, &mut emitted_any, probe.as_mut())
                 .await
             {
-                Ok(()) => return Ok(()),
+                Ok(()) => break,
                 Err(err) if attempt == 0 && !emitted_any && is_retryable(&err) => {
                     tracing::warn!(error = %err, "transient HTTP/2 error before first command; retrying once");
                 }
                 Err(err) => return Err(err),
             }
         }
-        Ok(())
+        Ok(ResponseTransport::Sse)
     }
 
     async fn connect_ws(
@@ -445,9 +484,15 @@ impl CopilotResponsesClient {
                                 if let Some(timing) = &mut timing {
                                     timing.text(delta);
                                 }
-                                let lines = dsl.push_chunk(delta);
+                                let lines = dsl.push_lines(delta, parse_turn_line);
                                 record_input(&mut timing, &lines, &send, None);
-                                for parsed in lines {
+                                for item in lines {
+                                    if matches!(item, StreamedTurnItem::Progress(_)) {
+                                        if tx.send(item).await.is_err() {
+                                            return Ok(());
+                                        }
+                                        continue;
+                                    }
                                     if first_line_ms.is_none() {
                                         first_line_ms = Some(
                                             u32::try_from(started.elapsed().as_millis())
@@ -455,10 +500,6 @@ impl CopilotResponsesClient {
                                         );
                                     }
                                     *emitted_any = true;
-                                    let item = match parsed {
-                                        Ok(cmd) => StreamedTurnItem::Command(cmd),
-                                        Err(e) => StreamedTurnItem::ParseError(e),
-                                    };
                                     if tx.send(item).await.is_err() {
                                         return Ok(());
                                     }
@@ -492,13 +533,7 @@ impl CopilotResponsesClient {
                             break;
                         }
                         "error" | "response.failed" => {
-                            let message = val
-                                .get("error")
-                                .and_then(|e| e.get("message"))
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("upstream ws:/responses error")
-                                .to_owned();
-                            return Err(CopilotClientError::StreamError(message));
+                            return Err(CopilotClientError::Upstream(ResponseTransport::WebSocket));
                         }
                         _ => {}
                     }
@@ -525,7 +560,6 @@ impl CopilotResponsesClient {
 
         let flush = timing.as_ref().map(|_| Instant::now());
         if let Some(tail_cmd) = dsl.finish() {
-            record_input(&mut timing, std::slice::from_ref(&tail_cmd), &send, flush);
             if first_line_ms.is_none() {
                 first_line_ms =
                     Some(u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX));
@@ -535,6 +569,7 @@ impl CopilotResponsesClient {
                 Ok(cmd) => StreamedTurnItem::Command(cmd),
                 Err(e) => StreamedTurnItem::ParseError(e),
             };
+            record_input(&mut timing, std::slice::from_ref(&item), &send, flush);
             let _ = tx.send(item).await;
         }
 
@@ -623,7 +658,7 @@ impl CopilotResponsesClient {
         let mut ttft_ms: Option<u64> = None;
         let mut first_token_at: Option<Instant> = None;
         let mut first_line_ms: Option<u32> = None;
-        let mut usage = ResponseUsage::default();
+        let mut usage = None;
         let mut byte_stream = resp.bytes_stream();
         let turn_deadline = tokio::time::Instant::now() + Duration::from_secs(120);
 
@@ -655,9 +690,15 @@ impl CopilotResponsesClient {
                         if let Some(timing) = &mut timing {
                             timing.text(&delta);
                         }
-                        let lines = dsl.push_chunk(&delta);
+                        let lines = dsl.push_lines(&delta, parse_turn_line);
                         record_input(&mut timing, &lines, &send, None);
-                        for parsed in lines {
+                        for item in lines {
+                            if matches!(item, StreamedTurnItem::Progress(_)) {
+                                if tx.send(item).await.is_err() {
+                                    return Ok(());
+                                }
+                                continue;
+                            }
                             if first_line_ms.is_none() {
                                 first_line_ms = Some(
                                     u32::try_from(started.elapsed().as_millis())
@@ -665,31 +706,29 @@ impl CopilotResponsesClient {
                                 );
                             }
                             *emitted_any = true;
-                            let item = match parsed {
-                                Ok(cmd) => StreamedTurnItem::Command(cmd),
-                                Err(e) => StreamedTurnItem::ParseError(e),
-                            };
                             if tx.send(item).await.is_err() {
                                 return Ok(());
                             }
                         }
                     }
                     SseResponseEvent::Completed(u) => {
-                        usage = u;
+                        usage = Some(u);
                         // The DSL tail belongs to this response. A delayed HTTP
                         // trailer or another text event must not extend it.
                         break 'response;
                     }
-                    SseResponseEvent::Error(msg) => {
-                        return Err(CopilotClientError::StreamError(msg));
+                    SseResponseEvent::Error(_) => {
+                        return Err(CopilotClientError::Upstream(ResponseTransport::Sse));
                     }
                 }
             }
         }
 
+        let usage = usage.ok_or_else(|| {
+            CopilotClientError::StreamError("sse stream ended before response.completed".to_owned())
+        })?;
         let flush = timing.as_ref().map(|_| Instant::now());
         if let Some(tail_cmd) = dsl.finish() {
-            record_input(&mut timing, std::slice::from_ref(&tail_cmd), &send, flush);
             if first_line_ms.is_none() {
                 first_line_ms =
                     Some(u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX));
@@ -699,6 +738,7 @@ impl CopilotResponsesClient {
                 Ok(cmd) => StreamedTurnItem::Command(cmd),
                 Err(e) => StreamedTurnItem::ParseError(e),
             };
+            record_input(&mut timing, std::slice::from_ref(&item), &send, flush);
             let _ = tx.send(item).await;
         }
 

@@ -19,7 +19,7 @@ use crate::macos_capture::{CGPoint, MacOsDesktopCapture, MacOsDisplayTopology};
 use crate::magic_tag::SyntheticEventTag;
 use crate::traits::{
     AccessibilityId, AccessibilityProvider, AccessibilitySnapshot, DisplayTopologyProvider,
-    DragPhase, InputInjector, PlatformError, ScreenCaptureProvider,
+    DragEvent, InputInjector, PlatformError, ScreenCaptureProvider,
 };
 
 type CGEventRef = *mut c_void;
@@ -453,18 +453,24 @@ impl InputInjector for MacOsInputInjector {
         self.post_left_mouse(K_CG_EVENT_MOUSE_MOVED, (x, y))
     }
 
-    fn drag_event(&self, phase: DragPhase, at: (f32, f32)) -> Result<(), PlatformError> {
+    fn drag_event(&self, event: DragEvent) -> Result<(), PlatformError> {
         let mut held = self
             .drag_position
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let kind = match phase {
-            DragPhase::Down => K_CG_EVENT_LEFT_MOUSE_DOWN,
-            DragPhase::Move => K_CG_EVENT_LEFT_MOUSE_DRAGGED,
-            DragPhase::Up => K_CG_EVENT_LEFT_MOUSE_UP,
+        let (kind, at) = match event {
+            DragEvent::Press(x, y) => (K_CG_EVENT_LEFT_MOUSE_DOWN, (x, y)),
+            DragEvent::Move(x, y) => (K_CG_EVENT_LEFT_MOUSE_DRAGGED, (x, y)),
+            DragEvent::Release(Some(at)) => (K_CG_EVENT_LEFT_MOUSE_UP, at),
+            DragEvent::Release(None) => (
+                K_CG_EVENT_LEFT_MOUSE_UP,
+                self.cursor_position()?.ok_or_else(|| {
+                    PlatformError::InputInjection("Missing drag release position".into())
+                })?,
+            ),
         };
         self.post_left_mouse(kind, at)?;
-        *held = (phase != DragPhase::Up).then_some(at);
+        *held = (kind != K_CG_EVENT_LEFT_MOUSE_UP).then_some(at);
         Ok(())
     }
 
@@ -978,8 +984,8 @@ impl InputInjector for MacOsPlatform {
         self.injector.click(button, at)
     }
 
-    fn drag_event(&self, phase: DragPhase, at: (f32, f32)) -> Result<(), PlatformError> {
-        self.injector.drag_event(phase, at)
+    fn drag_event(&self, event: DragEvent) -> Result<(), PlatformError> {
+        self.injector.drag_event(event)
     }
 
     fn scroll(&self, dy: i32, dx: i32) -> Result<(), PlatformError> {

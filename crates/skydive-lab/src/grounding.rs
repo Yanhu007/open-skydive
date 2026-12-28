@@ -300,7 +300,7 @@ pub async fn evaluate_grounding_live(
                 StreamedTurnItem::Completed { ttft_ms: t, .. } => {
                     ttft_ms = t;
                 }
-                StreamedTurnItem::ParseError(_) => {}
+                StreamedTurnItem::ParseError(_) | StreamedTurnItem::Progress(_) => {}
             }
         }
         let _ = handle.await;

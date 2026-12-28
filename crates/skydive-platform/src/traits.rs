@@ -1,6 +1,6 @@
 //! Cross-platform OS abstraction traits and deterministic simulated backend.
 
-use skydive_proto::{InteractiveNode, MouseButton, RectPx};
+use skydive_proto::{InteractiveNode, MouseButton, NackReason, RectPx};
 use thiserror::Error;
 
 use crate::capture::CapturedRgbaFrame;
@@ -10,6 +10,9 @@ use crate::magic_tag::SyntheticEventTag;
 /// Errors returned by OS platform backends.
 #[derive(Debug, Error)]
 pub enum PlatformError {
+    /// An in-flight gesture lost its input or display precondition.
+    #[error("input interrupted: {0:?}")]
+    Interrupted(NackReason),
     /// OS rejected or failed an input injection call.
     #[error("input injection failed: {0}")]
     InputInjection(String),
@@ -33,6 +36,18 @@ pub enum PlatformError {
     /// Feature is not supported on the current platform.
     #[error("unsupported on this platform: {0}")]
     Unsupported(&'static str),
+}
+
+/// One phase of a left-button drag in global logical coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "phase", content = "at", rename_all = "snake_case")]
+pub enum DragEvent {
+    #[serde(rename = "down")]
+    Press(f32, f32),
+    Move(f32, f32),
+    /// On cancellation release in place, never jump to the intended destination.
+    #[serde(rename = "up")]
+    Release(Option<(f32, f32)>),
 }
 
 /// Snapshot of frontmost window & interactive accessibility controls.
@@ -72,15 +87,6 @@ impl std::fmt::Debug for AccessibilityId {
     }
 }
 
-/// One left-button transition of a drag, in global logical coordinates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DragPhase {
-    Down,
-    Move,
-    Up,
-}
-
 /// Abstraction over OS synthetic pointer and keyboard injection.
 ///
 /// Implementations MUST stamp every injected event with [`SyntheticEventTag`].
@@ -100,8 +106,8 @@ pub trait InputInjector: Send + Sync {
     /// Performs a mouse click at the current or specified global logical coordinate.
     fn click(&self, button: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError>;
 
-    /// Post a single transition. `Move` must preserve the press, not simulate a hover.
-    fn drag_event(&self, _phase: DragPhase, _at: (f32, f32)) -> Result<(), PlatformError> {
+    /// Dispatches a tagged drag phase. Cursor moves alone cannot implement a drag.
+    fn drag_event(&self, _event: DragEvent) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported("left-button drag"))
     }
 

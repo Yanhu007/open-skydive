@@ -2,21 +2,25 @@
 //! mid-flight steering preemption, `nack` -> `inspect` escalation, and `Guardian` approvals.
 
 use std::collections::HashSet;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use serde::Serialize;
+use skydive_copilot::progress::ActionEvidence;
 use skydive_copilot::{
     ConversationPrefix, DEFAULT_COPILOT_MODEL, StreamedTurnItem, TemporalVisionBundle,
     VisualWarning,
 };
 use skydive_guardian::{ActionContext, GuardianEngine};
+use skydive_proto::dsl::primary_modifier;
 use skydive_proto::{
     AxDiffTracker, ClientEvent, CommandBody, CommandUpdate, CommandUpdateOp, DragFeedback,
-    InspectScope, MAX_TRACK_AGE_MS, MOTION_HORIZON_MS, MouseButton, Point, ReasoningEffort,
-    SafetyOutcome, SafetyTier, ScreenFramePayload, ServerEvent, ServerMode, SessionCapabilities,
-    TRACK_REST_MS, TrackedTarget, VisualBatch, VisualGesture, format_ax_diff, format_dsl_line,
+    InspectScope, MAX_TRACK_AGE_MS, MOTION_HORIZON_MS, ModelCall, MouseButton, OutcomeSignal,
+    Point, ReasoningEffort, SafetyOutcome, SafetyTier, ScreenFramePayload, ServerEvent, ServerMode,
+    SessionCapabilities, TRACK_REST_MS, TrackedTarget, VisualBatch, VisualGesture, format_ax_diff,
+    format_dsl_line,
 };
 use skydive_transport::{ServerTransport, TransportError};
 use tokio::sync::mpsc;
@@ -24,6 +28,7 @@ use tokio::task::JoinSet;
 
 use crate::instant_router::InstantRouter;
 use crate::turn_runner::TurnRunner;
+use crate::verification::{self, Check, EditReference, Finding};
 
 /// Hard per-turn cap on mutating desktop actions to prevent blind speculative over-batching.
 const MAX_MUTATING_ACTIONS_PER_TURN: usize = 6;
@@ -58,6 +63,74 @@ fn is_address_bar_hotkey(keys: &[String]) -> bool {
     let lower: Vec<String> = keys.iter().map(|k| k.to_ascii_lowercase()).collect();
     let has = |k: &str| lower.iter().any(|x| x == k);
     (has("ctrl") || has("cmd") || has("command")) && has("l")
+}
+
+#[derive(Debug, Default)]
+struct SelectionGuard {
+    from_ms: Option<u64>,
+    context_menu: bool,
+}
+
+impl SelectionGuard {
+    // The menu may have opened on a previous observation. Its screenshot
+    // precedes the choice, so it cannot establish what that choice selected.
+    fn dispatched(&mut self, cmd: &CommandBody, capture_ms: u64) {
+        if matches!(cmd, CommandBody::Scroll { .. }) {
+            return;
+        }
+        let in_menu = std::mem::take(&mut self.context_menu);
+        let selected = match cmd {
+            CommandBody::Drag { .. } => true,
+            CommandBody::Click { button, .. } | CommandBody::ClickElement { button, .. } => {
+                self.context_menu = *button == MouseButton::Right;
+                *button == MouseButton::Double || (in_menu && *button == MouseButton::Left)
+            }
+            CommandBody::FocusElement { .. } => in_menu,
+            _ => {
+                let Some(chord) = cmd.key_chord() else {
+                    return;
+                };
+                let (mods, key) = chord.rsplit_once('+').unwrap_or(("", &chord));
+                let navigation = matches!(
+                    key,
+                    "up" | "down"
+                        | "left"
+                        | "right"
+                        | "arrowup"
+                        | "arrowdown"
+                        | "arrowleft"
+                        | "arrowright"
+                        | "home"
+                        | "end"
+                        | "pageup"
+                        | "pagedown"
+                        | "page_up"
+                        | "page_down"
+                );
+                self.context_menu = matches!(
+                    chord.as_str(),
+                    "shift+f10" | "apps" | "menu" | "contextmenu"
+                ) || (in_menu && navigation);
+                (primary_modifier(mods) && key == "a")
+                    || (navigation && mods.split('+').any(|m| m == "shift"))
+                    || (in_menu
+                        && mods.is_empty()
+                        && (matches!(key, "enter" | "return" | "space") || key.len() == 1))
+            }
+        };
+        if selected {
+            self.from_ms = Some(capture_ms.max(self.from_ms.unwrap_or_default()));
+        }
+    }
+}
+
+fn is_save_shortcut(line: &str) -> bool {
+    let Some(("hotkey" | "press", keys)) = line.split_once(' ') else {
+        return false;
+    };
+    keys.split_once('+').is_some_and(|(modifier, key)| {
+        key.eq_ignore_ascii_case("s") && primary_modifier(&modifier.to_ascii_lowercase())
+    })
 }
 
 /// Counts embedded `\t` / `\n` cell/line transitions inside a `text` payload toward the per-turn
@@ -103,12 +176,16 @@ fn normalize_hotkey(keys: &[String]) -> Vec<String> {
     keys.iter().map(|k| k.to_ascii_lowercase()).collect()
 }
 
-/// Returns true for hotkeys where consecutive repetition in one turn is legitimate (e.g. undo/redo/zoom).
+/// Returns true for hotkeys where consecutive repetition in one turn is legitimate (e.g. undo/redo/zoom/paste/nav).
 fn is_repeatable_hotkey(norm_keys: &[String]) -> bool {
     norm_keys.iter().any(|k| {
         matches!(
             k.as_str(),
             "z" | "y"
+                | "v"
+                | "tab"
+                | "backspace"
+                | "delete"
                 | "+"
                 | "-"
                 | "="
@@ -146,6 +223,24 @@ fn compact_dsl_for_history(cmd: &CommandBody) -> Option<String> {
     }
 }
 
+/// Operator-controlled policy. Neither model output nor client events can change it.
+#[derive(Debug, Clone, Copy)]
+pub struct TurnPolicy {
+    pub actor_effort: ReasoningEffort,
+    pub review_effort: ReasoningEffort,
+    pub check_window: Option<NonZeroU32>,
+}
+
+impl Default for TurnPolicy {
+    fn default() -> Self {
+        Self {
+            actor_effort: ReasoningEffort::Low,
+            review_effort: ReasoningEffort::Low,
+            check_window: None,
+        }
+    }
+}
+
 /// Configuration for a [`SessionActor`].
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -155,6 +250,7 @@ pub struct SessionConfig {
     pub server_mode: ServerMode,
     /// Upstream model identifier (`gpt-6.1-terra`).
     pub model: String,
+    pub policy: TurnPolicy,
     /// Advertised session capabilities.
     pub capabilities: SessionCapabilities,
     /// Enables the zero-model `< 25 ms` [`InstantRouter`] fast path before invoking `TurnRunner`.
@@ -173,6 +269,7 @@ impl SessionConfig {
                 .ok()
                 .filter(|m| !m.trim().is_empty())
                 .unwrap_or_else(|| DEFAULT_COPILOT_MODEL.to_owned()),
+            policy: TurnPolicy::default(),
             capabilities: SessionCapabilities {
                 supports_shm_frames: true,
                 ..SessionCapabilities::default()
@@ -193,7 +290,7 @@ impl SessionConfig {
 /// the combined profile explicitly; no profile disables existing safety checks.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TurnPolicy {
+pub enum TurnProfile {
     #[default]
     Standard,
     CurrentFrame,
@@ -253,10 +350,37 @@ pub struct SessionMetrics {
     pub output_tokens: u64,
 }
 
+impl SessionMetrics {
+    pub(crate) fn begin_request(
+        &mut self,
+        prefix: &ConversationPrefix,
+        tail: &TemporalVisionBundle,
+    ) {
+        self.requests += 1;
+        self.images += tail.context_frames.len()
+            + usize::from(!tail.curr_screen_webp.is_empty())
+            + usize::from(tail.prev_keyframe_webp.is_some())
+            + usize::from(tail.cursor_crop_2x_webp.is_some());
+        match prefix.reasoning_effort() {
+            ReasoningEffort::Minimal => self.minimal += 1,
+            ReasoningEffort::Medium | ReasoningEffort::High => self.deliberate += 1,
+            ReasoningEffort::Low => {}
+        }
+    }
+
+    pub(crate) fn complete_request(&mut self, usage: &skydive_copilot::ResponseUsage) {
+        self.completed += 1;
+        self.usage_reports += usize::from(usage.input_tokens > 0);
+        self.input_tokens += usage.input_tokens;
+        self.cached_tokens += usage.cached_input_tokens;
+        self.output_tokens += usage.output_tokens;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionState {
     Idle,
-    StartTurn,
+    StartTurn { interacted: bool },
     Streaming,
     AwaitingResults,
     AwaitingInspect,
@@ -274,9 +398,10 @@ impl SessionState {
         match self {
             Self::Paused { resume_turn } | Self::Listening { resume_turn } => resume_turn,
             Self::Idle | Self::Closed => false,
-            Self::StartTurn | Self::Streaming | Self::AwaitingResults | Self::AwaitingInspect => {
-                true
-            }
+            Self::StartTurn { .. }
+            | Self::Streaming
+            | Self::AwaitingResults
+            | Self::AwaitingInspect => true,
         }
     }
 }
@@ -439,17 +564,21 @@ pub struct SessionActor {
     guardian: GuardianEngine,
     interactive_approvals: bool,
     held_telemetry: Option<ServerEvent>,
-    policy: TurnPolicy,
+    profile: TurnProfile,
     verification: Verification,
     instant_router: InstantRouter,
     prefix: Option<ConversationPrefix>,
     prev_keyframe: Option<ScreenFramePayload>,
     visual: VisualControl,
     watch_timeouts: u8,
+    origin_reference: EditReference,
+    idle_rejection: Option<Finding>,
+    selection: SelectionGuard,
     latest_action_ctx: ActionContext,
     ax_diff_tracker: AxDiffTracker,
     pending_inspect_summary: Option<String>,
-    last_turn_dsl: Vec<String>,
+    last_turn_dsl: Vec<(String, String, ActionEvidence)>,
+    unresolved_batch: Option<u64>,
     last_turn_truncated_count: usize,
     total_mutating_actions_emitted: usize,
     last_turn_nav_only_count: u8,
@@ -480,10 +609,10 @@ impl SessionActor {
             guardian: GuardianEngine::new(),
             interactive_approvals: false,
             held_telemetry: None,
-            policy: if std::env::var("SKYDIVE_ADAPTIVE_LOOP").is_ok_and(|v| v == "1") {
-                TurnPolicy::Adaptive
+            profile: if std::env::var("SKYDIVE_ADAPTIVE_LOOP").is_ok_and(|v| v == "1") {
+                TurnProfile::Adaptive
             } else {
-                TurnPolicy::Standard
+                TurnProfile::Standard
             },
             verification: Verification::Clear,
             instant_router: InstantRouter::for_current_os(),
@@ -491,10 +620,14 @@ impl SessionActor {
             prev_keyframe: None,
             visual: VisualControl::default(),
             watch_timeouts: 0,
+            origin_reference: EditReference::default(),
+            idle_rejection: None,
+            selection: SelectionGuard::default(),
             latest_action_ctx: ActionContext::default(),
             ax_diff_tracker: AxDiffTracker::new(),
             pending_inspect_summary: None,
             last_turn_dsl: Vec::new(),
+            unresolved_batch: None,
             last_turn_truncated_count: 0,
             total_mutating_actions_emitted: 0,
             last_turn_nav_only_count: 0,
@@ -513,8 +646,8 @@ impl SessionActor {
     }
 
     #[must_use]
-    pub const fn with_turn_policy(mut self, policy: TurnPolicy) -> Self {
-        self.policy = policy;
+    pub const fn with_turn_profile(mut self, profile: TurnProfile) -> Self {
+        self.profile = profile;
         self
     }
 
@@ -544,8 +677,8 @@ impl SessionActor {
             .await?;
 
         while self.state != SessionState::Closed {
-            if self.state == SessionState::StartTurn {
-                self.execute_streaming_turn(metrics).await?;
+            if let SessionState::StartTurn { interacted } = self.state {
+                self.execute_streaming_turn(metrics, interacted).await?;
             } else {
                 let event = self.transport.recv_event().await;
                 self.handle_event(event).await?;
@@ -595,6 +728,10 @@ impl SessionActor {
         {
             let resume_turn = self.state.can_resume();
             self.cancel_batch(timestamp_ms).await?;
+            self.goal_completed = false;
+            self.origin_reference = EditReference::default();
+            self.idle_rejection = None;
+            self.selection.context_menu = false;
             self.state = SessionState::Listening { resume_turn };
         }
         Ok(())
@@ -676,11 +813,13 @@ impl SessionActor {
                     partial,
                     visual_control,
                     target_os,
+                    max_steps,
                 } => {
                     self.submission_seq += 1;
                     if self.state.has_outstanding_batch() {
                         self.transport.retire_through(self.batch_seq);
                     }
+                    self.selection.context_menu = false;
                     let sub_id = if submission_id.is_empty() {
                         format!("sub-{}", self.submission_seq)
                     } else {
@@ -698,6 +837,9 @@ impl SessionActor {
                         return Ok(());
                     }
                     self.cancel_batch(0).await?;
+                    let refresh = self.prev_keyframe.take().is_some() && steer;
+                    self.origin_reference = EditReference::default();
+                    self.idle_rejection = None;
                     self.verification = Verification::Clear;
                     self.goal_completed = false;
                     self.total_mutating_actions_emitted = 0;
@@ -709,7 +851,7 @@ impl SessionActor {
                     if steer && let Some(prefix) = &mut self.prefix {
                         prefix.append_steer(&text);
                     } else {
-                        self.prev_keyframe = None;
+                        self.unresolved_batch = None;
                         self.watch_timeouts = 0;
                         self.visual.enabled =
                             visual_control && mode == skydive_proto::ExecutionMode::Act;
@@ -719,17 +861,22 @@ impl SessionActor {
                             goal.push_str(&state);
                             goal.push(']');
                         }
-                        self.prefix = Some(ConversationPrefix::new_for_os(
+                        let mut prefix = ConversationPrefix::new_for_os(
                             self.config.model.clone(),
                             &goal,
                             mode,
                             target_os.as_deref(),
-                        ));
+                        );
+                        let policy = self.config.policy;
+                        prefix.set_efforts(policy.actor_effort, policy.review_effort);
+                        prefix.progress.set_budget(max_steps);
+                        prefix.progress.set_check_window(policy.check_window);
+                        self.prefix = Some(prefix);
                     }
 
                     if matches!(self.state, SessionState::Paused { .. }) {
                         self.state = SessionState::Paused { resume_turn: true };
-                    } else if steer && self.prev_keyframe.is_some() {
+                    } else if refresh {
                         // An interrupted batch may already have changed the target.
                         self.request_observation().await?;
                     } else if self.config.enable_instant_router
@@ -743,7 +890,7 @@ impl SessionActor {
                     {
                         self.execute_instant_batch(instant_cmds).await?;
                     } else {
-                        self.state = SessionState::StartTurn;
+                        self.state = SessionState::StartTurn { interacted: false };
                     }
                 }
                 ClientEvent::VoiceBargeIn {
@@ -756,20 +903,72 @@ impl SessionActor {
                     settled_in_ms,
                     results,
                 } => {
-                    if batch_seq != self.batch_seq || self.state != SessionState::AwaitingResults {
+                    // Older clients have no command ID to advance on a held, empty turn.
+                    let empty = self.last_turn_dsl.is_empty()
+                        && results.is_empty()
+                        && batch_seq < self.batch_seq;
+                    if self.state != SessionState::AwaitingResults
+                        || (batch_seq != self.batch_seq && !empty)
+                    {
                         tracing::debug!(batch_seq, "ignoring results outside the active batch");
                         return Ok(());
                     }
+                    let mut interacted = false;
                     if let Some(prefix) = &mut self.prefix {
                         let ok_count = results.iter().filter(|r| r.ok).count();
+                        let failed_count = results.len().saturating_sub(ok_count);
                         let errors: Vec<String> = results
                             .iter()
                             .filter_map(|r| {
                                 r.error.as_ref().map(|e| format!("{}:{e}", r.command_id))
                             })
                             .collect();
-                        let status_part = if errors.is_empty() {
+                        let mut actions = std::mem::take(&mut self.last_turn_dsl);
+                        let missing = actions
+                            .iter()
+                            .filter(|(id, ..)| !results.iter().any(|r| r.command_id == *id))
+                            .count();
+                        let has_failure = failed_count > 0 || !errors.is_empty() || missing > 0;
+                        if !has_failure {
+                            interacted = !actions.is_empty();
+                            if let [.., (_, _, evidence), (_, _, last)] = actions.as_mut_slice()
+                                && last.is_enter()
+                            {
+                                evidence.mark_submitted();
+                            }
+                            prefix.progress.observe_navigation_run(
+                                actions.iter().map(|(_, line, _)| line.as_str()),
+                            );
+                            for sequence in actions.windows(3) {
+                                let [(_, chord, _), (_, _, text), (_, submit, _)] = sequence else {
+                                    continue;
+                                };
+                                if matches!(
+                                    chord.to_ascii_lowercase().as_str(),
+                                    "hotkey ctrl+l" | "hotkey cmd+l" | "hotkey command+l"
+                                ) && matches!(
+                                    submit.to_ascii_lowercase().as_str(),
+                                    "press enter" | "press return"
+                                ) {
+                                    prefix.progress.address_submission(*text);
+                                }
+                            }
+                        }
+                        if !actions.is_empty() || has_failure {
+                            self.unresolved_batch = has_failure.then_some(batch_seq);
+                        }
+                        let status_part = if results.is_empty() && actions.is_empty() {
+                            "No commands dispatched".to_owned()
+                        } else if !has_failure {
                             format!("{ok_count}/{} ok", results.len())
+                        } else if missing > 0 {
+                            format!(
+                                "{ok_count}/{} ok, {missing} unacknowledged, errors=[{}]",
+                                results.len(),
+                                errors.join("; ")
+                            )
+                        } else if errors.is_empty() {
+                            format!("{ok_count}/{} ok ({failed_count} failed)", results.len())
                         } else {
                             format!(
                                 "{ok_count}/{} ok, errors=[{}]",
@@ -777,12 +976,37 @@ impl SessionActor {
                                 errors.join("; ")
                             )
                         };
-                        let actions = std::mem::take(&mut self.last_turn_dsl);
                         let was_truncated = std::mem::take(&mut self.last_turn_truncated_count) > 0;
+                        // Align dispatched commands with per-command execution receipts when
+                        // command IDs match so failed/skipped actions are never logged as succeeded.
                         let summary = if actions.is_empty() {
                             status_part
                         } else {
-                            let mut actions_str = actions.join("; ");
+                            let mut aborted = false;
+                            let formatted_actions: Vec<String> = actions
+                                .into_iter()
+                                .map(|(id, dsl, evidence)| {
+                                    match results.iter().find(|r| r.command_id == id) {
+                                        Some(r) if r.ok && r.error.is_none() => {
+                                            prefix.progress.acknowledge(evidence);
+                                            if is_save_shortcut(&dsl) {
+                                                prefix.note_save_attempt();
+                                            }
+                                            dsl
+                                        }
+                                        Some(r) => {
+                                            aborted = true;
+                                            match &r.error {
+                                                Some(err) => format!("{dsl} [FAILED: {err}]"),
+                                                None => format!("{dsl} [FAILED]"),
+                                            }
+                                        }
+                                        None if aborted => format!("{dsl} [SKIPPED]"),
+                                        None => format!("{dsl} [UNKNOWN]"),
+                                    }
+                                })
+                                .collect();
+                            let mut actions_str = formatted_actions.join("; ");
                             if was_truncated {
                                 actions_str.push_str(" [truncated]");
                             }
@@ -795,11 +1019,12 @@ impl SessionActor {
                             .unwrap_or("unknown");
                         prefix.append_completed_step(app, &summary, settled_in_ms);
                         prefix.compact_if_due(16);
-                        if errors.is_empty() {
-                            prefix.reset_effort();
-                        } else {
+                        if has_failure {
                             self.goal_completed = false;
+                            prefix.progress.require_readback();
                             prefix.escalate_effort();
+                        } else {
+                            prefix.reset_effort();
                         }
                     }
                     let next = self.visual.next;
@@ -840,7 +1065,7 @@ impl SessionActor {
                     self.state = if self.goal_completed {
                         SessionState::Idle
                     } else {
-                        SessionState::StartTurn
+                        SessionState::StartTurn { interacted }
                     };
                 }
                 ClientEvent::ComputerInputNack {
@@ -856,6 +1081,7 @@ impl SessionActor {
                     // so the goal is not completed and must continue on the recovery turn.
                     self.goal_completed = false;
                     if let Some(prefix) = &mut self.prefix {
+                        prefix.progress.require_readback();
                         prefix.append_nack(&format!("{reason:?}"), &aborted_from_command_id);
                     }
                     let interrupted_gesture = self.visual.batch.gesture != VisualGesture::Idle;
@@ -900,7 +1126,7 @@ impl SessionActor {
                     }
                     self.pending_inspect_summary = Some(context);
                     if self.state == SessionState::AwaitingInspect {
-                        self.state = SessionState::StartTurn;
+                        self.state = SessionState::StartTurn { interacted: false };
                     }
                 }
                 ClientEvent::ComputerSafetyDecision {
@@ -1049,6 +1275,8 @@ impl SessionActor {
 
         self.finish_batch(ServerEvent::TelemetryFrame {
             frame_id: self.batch_seq,
+            outcome_signals: Vec::new(),
+            model_calls: Vec::new(),
             capture_to_first_action_ms: 0,
             ttft_ms: 0,
             cached_input_tokens: 0,
@@ -1062,10 +1290,52 @@ impl SessionActor {
         .await
     }
 
+    /// Read-only reviews share the actor's cancellation boundary. Never apply a
+    /// verdict to a new goal or wait for a reviewer to finish before stopping.
+    async fn review(
+        &mut self,
+        check: Check,
+        current: &Bytes,
+        calls: &mut Vec<ModelCall>,
+        metrics: &mut SessionMetrics,
+    ) -> Result<Option<Finding>, TransportError> {
+        let runner = self.runner.clone();
+        let request = verification::prepare(
+            self.prefix
+                .as_ref()
+                .expect("review requires an active goal"),
+            check,
+            &self.origin_reference,
+            current.clone(),
+            calls,
+        );
+        let pending = verification::review(runner.as_ref(), request, metrics);
+        tokio::pin!(pending);
+        let verdict = loop {
+            tokio::select! {
+                biased;
+                event = self.transport.recv_event() => {
+                    self.handle_event(event).await?;
+                    if self.state != SessionState::Streaming {
+                        return Ok(None);
+                    }
+                }
+                verdict = &mut pending => break verdict,
+            }
+        };
+        Ok(Some(verification::apply(
+            self.prefix.as_mut().expect("reviewed goal is still active"),
+            &mut self.origin_reference,
+            check,
+            verdict,
+        )))
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn execute_streaming_turn(
         &mut self,
         metrics: &mut SessionMetrics,
+        interacted: bool,
     ) -> Result<(), TransportError> {
         let observation = self.transport.try_take_observation();
         let frame = observation.as_ref().map(|obs| &obs.current);
@@ -1133,9 +1403,68 @@ impl SessionActor {
                     && old.webp_bytes != current.webp_bytes
             })
             .map(|(old, _)| (old.capture_ntp_ms, old.webp_bytes.clone()));
-        if let Some(current) = frame
-            && !curr_webp.is_empty()
+        let prev_webp = self
+            .prev_keyframe
+            .as_ref()
+            .map(|frame| frame.webp_bytes.clone());
+        let is_act = self.prefix.as_ref().is_some_and(ConversationPrefix::is_act);
+        let needs_review = self.runner.supports_review() && is_act;
+        // A replay of a stamped pre-selection frame cannot establish focus.
+        // For unstamped clients require another actual frame, not just a receipt.
+        if !curr_webp.is_empty()
+            && self
+                .selection
+                .from_ms
+                .is_some_and(|at| at == 0 || capture_ntp_ms > at)
         {
+            self.selection.from_ms = None;
+        }
+        let needs_distinct_view = self.idle_rejection == Some(Finding::CountUnconfirmed)
+            || (self.idle_rejection.is_some() && !interacted)
+            || self
+                .prefix
+                .as_ref()
+                .is_some_and(|p| p.progress.awaiting_destination_view());
+        // A reordered frame must neither release a read-back nor replace its comparison view.
+        let review_fresh = !curr_webp.is_empty()
+            && (!needs_review
+                || !needs_distinct_view
+                || self
+                    .prev_keyframe
+                    .as_ref()
+                    .is_none_or(|f| f.capture_ntp_ms == 0 || capture_ntp_ms > f.capture_ntp_ms));
+        let can_review = needs_review && review_fresh && self.selection.from_ms.is_none();
+        let changed = match &prev_webp {
+            Some(previous)
+                if review_fresh
+                    && previous != &curr_webp
+                    && needs_review
+                    && needs_distinct_view =>
+            {
+                Some(verification::distinct_view(previous.clone(), curr_webp.clone()).await)
+            }
+            Some(previous) if review_fresh => Some(previous != &curr_webp),
+            _ => None,
+        };
+        if can_review && changed == Some(true) {
+            self.idle_rejection = None;
+        }
+        if let Some(prefix) = &mut self.prefix {
+            if prefix.is_act() && !curr_webp.is_empty() && prefix.progress.needs_submission_view() {
+                let frame = curr_webp.clone();
+                if let Ok(Ok(view)) = tokio::task::spawn_blocking(move || {
+                    skydive_copilot::kv_cache::ViewFingerprint::from_webp(&frame)
+                })
+                .await
+                {
+                    prefix.progress.record_submission_view(view);
+                } else {
+                    tracing::warn!("Submission outcome unavailable; not inferring a loop");
+                }
+            }
+            prefix.progress.observe(changed);
+        }
+        if review_fresh && let Some(current) = frame {
             self.prev_keyframe = Some(current.clone());
         }
         let context_frames = observation.map(|obs| obs.context).unwrap_or_default();
@@ -1169,14 +1498,70 @@ impl SessionActor {
             0
         };
         let mut first_action_ms: Option<u64> = None;
-        let mut fallback_challenged_done: Option<CommandBody> = None;
+        let mut signals = Vec::new();
+        let mut calls = Vec::new();
+        let mut verdict = None;
+        let retrying_rejection = self.idle_rejection.is_some();
+        let redirect = self
+            .prefix
+            .as_mut()
+            .and_then(|p| p.progress.take_redirect());
+        if let Some(reason) = redirect {
+            signals.push(reason);
+            let prior = self.pending_inspect_summary.take().unwrap_or_default();
+            self.pending_inspect_summary =
+                Some(format!("{}\n{prior}", verification::intervention(reason)));
+        } else if let Some(finding) = self.idle_rejection {
+            self.pending_inspect_summary.get_or_insert_with(|| format!(
+                "No new evidence since the last check. Inspect the requested result without repeating the edit. {}", finding.correction()
+            ));
+        } else if can_review
+            && self.unresolved_batch.is_none()
+            && self.pending_inspect_summary.is_none()
+            && let Some(prefix) = self.prefix.as_mut()
+            && prefix.progress.take_delivery_check()
+        {
+            // An inventory can redirect work, never approve a terminal command.
+            let Some(finding) = self
+                .review(Check::Delivery, &curr_webp, &mut calls, metrics)
+                .await?
+            else {
+                return Ok(());
+            };
+            if matches!(
+                finding.signal(),
+                OutcomeSignal::WrongTarget | OutcomeSignal::Incomplete
+            ) || finding == Finding::CountUnconfirmed
+            {
+                signals.push(finding.signal());
+                self.pending_inspect_summary = Some(finding.correction().to_owned());
+                verdict = Some(finding);
+                self.idle_rejection = Some(finding);
+            } else if finding.signal() == OutcomeSignal::ReviewUnavailable {
+                signals.push(OutcomeSignal::ReviewUnavailable);
+            }
+        }
 
         for attempt in usize::from(next == NextObservation::Retry)..2 {
             let primary = self
                 .prefix
                 .as_ref()
                 .expect("turn requires a submitted goal");
+            let replanning = redirect.is_some()
+                || verdict.is_some()
+                || self.idle_rejection.is_some()
+                || signals.contains(&OutcomeSignal::TerminalHeld)
+                || signals.contains(&OutcomeSignal::InputHeld);
+            let mut pending_claim = None;
+            let mut held_input = None;
+            let mut first_contact = None;
+            let repair = self
+                .origin_reference
+                .for_repair()
+                .filter(|_| !curr_webp.is_empty());
             let routine = attempt == 0
+                && !replanning
+                && repair.is_none()
                 && !checkpoint
                 && !lost
                 && primary.reasoning_effort() == ReasoningEffort::Low
@@ -1186,8 +1571,8 @@ impl SessionActor {
             let verification_pending = self.verification != Verification::Clear
                 && (checkpoint
                     || matches!(
-                        self.policy,
-                        TurnPolicy::SelectiveVerification | TurnPolicy::Adaptive
+                        self.profile,
+                        TurnProfile::SelectiveVerification | TurnProfile::Adaptive
                     ));
             let routine_visual = visual_control
                 && routine
@@ -1207,8 +1592,14 @@ impl SessionActor {
             metrics.fast_skipped += usize::from(observer.is_some() && after_wait && !budget_left);
             let watch_model = observer.filter(|_| after_wait && budget_left);
             let fast_watch = watch_model.is_some();
-            let mut prefix =
-                watch_model.map_or_else(|| primary.clone(), |model| primary.for_fast_watch(model));
+            let mut prefix = if replanning {
+                primary.replan_view()
+            } else {
+                watch_model.map_or_else(|| primary.clone(), |model| primary.for_fast_watch(model))
+            };
+            if retrying_rejection {
+                prefix.escalate_effort();
+            }
             if resume_check && attempt == 0 {
                 prefix.escalate_effort();
                 metrics.verification_followups += 1;
@@ -1222,7 +1613,7 @@ impl SessionActor {
                     && !speech_anchor
                     && !verification_pending);
             let refresh_stalled_motion =
-                visual_motion || (self.policy == TurnPolicy::Adaptive && routine_motion);
+                visual_motion || (self.profile == TurnProfile::Adaptive && routine_motion);
             let motion_budget = if visual_motion {
                 // Sidecar timestamps share a clock. A remote capture clock may be
                 // skewed; bound server time and leave the final age check local.
@@ -1240,8 +1631,8 @@ impl SessionActor {
             }
             if static_turn
                 && matches!(
-                    self.policy,
-                    TurnPolicy::MinimalEffort | TurnPolicy::Adaptive
+                    self.profile,
+                    TurnProfile::MinimalEffort | TurnProfile::Adaptive
                 )
             {
                 prefix.prefer_fast_action();
@@ -1249,9 +1640,9 @@ impl SessionActor {
             // The lab's single-frame ablation must actually change animated
             // trials. Production adaptive turns retain all temporal evidence.
             let single_frame = !curr_webp.is_empty()
-                && match self.policy {
-                    TurnPolicy::CurrentFrame => routine && !speech_anchor,
-                    TurnPolicy::Adaptive => static_turn,
+                && match self.profile {
+                    TurnProfile::CurrentFrame => routine && !speech_anchor,
+                    TurnProfile::Adaptive => static_turn,
                     _ => false,
                 };
             self.last_turn_dsl.clear();
@@ -1269,6 +1660,16 @@ impl SessionActor {
                     .is_some_and(|(ts, _)| capture_ntp_ms.saturating_sub(*ts) > MOTION_HORIZON_MS);
             let prev = previous.as_ref().filter(|_| !single_frame && !trim_history);
             metrics.omitted_keyframes += usize::from(trim_history);
+            let (prev_capture_ntp_ms, prev_keyframe_webp) = if let Some((original, check)) = repair
+            {
+                prefix.compare_original(check);
+                (None, Some(original))
+            } else {
+                (
+                    prev.map(|(ts, _)| *ts),
+                    prev.map(|(_, image)| image.clone()),
+                )
+            };
             let tail = TemporalVisionBundle {
                 visual_control,
                 visual_warning: if lost {
@@ -1282,32 +1683,27 @@ impl SessionActor {
                 prewarm_watch: observer.is_some() && !after_wait && budget_left,
                 fast_watch,
                 capture_ntp_ms,
-                prev_capture_ntp_ms: prev.map(|(ts, _)| *ts),
+                prev_capture_ntp_ms,
                 context_frames: if single_frame {
                     Vec::new()
                 } else {
                     context_frames.clone()
                 },
-                prev_keyframe_webp: prev.map(|(_, image)| image.clone()),
+                prev_keyframe_webp,
                 curr_screen_webp: curr_webp.clone(),
                 cursor_crop_2x_webp: crop_webp.clone(),
                 inspect_summary: self.pending_inspect_summary.take(),
             };
 
-            metrics.requests += 1;
+            metrics.begin_request(&prefix, &tail);
             if let Some(model) = watch_model {
                 metrics.fast_model.get_or_insert_with(|| model.to_owned());
                 metrics.fast_watches += 1;
             }
             metrics.retries += usize::from(attempt > 0);
-            metrics.images += tail.context_frames.len()
-                + usize::from(!tail.curr_screen_webp.is_empty())
-                + usize::from(tail.prev_keyframe_webp.is_some())
-                + usize::from(tail.cursor_crop_2x_webp.is_some());
-            metrics.minimal += usize::from(prefix.reasoning_effort() == ReasoningEffort::Minimal);
-            metrics.deliberate += usize::from(prefix.reasoning_effort() == ReasoningEffort::Medium);
             let (tx, mut rx) = mpsc::channel(32);
             let runner = Arc::clone(&self.runner);
+            calls.push(ModelCall::Actor(prefix.reasoning_effort()));
             // Dropping this set aborts the worker on preemption, disconnect or actor shutdown.
             let mut worker = JoinSet::new();
             worker.spawn(async move { runner.stream_turn(&prefix, &tail, tx).await });
@@ -1322,6 +1718,7 @@ impl SessionActor {
             let mut saw_non_nav_edit = false;
             let mut challenged_terminal_reason: Option<String> = None;
             let mut checking_edit = false;
+            let mut truncated_text_tail: Option<String> = None;
             let mut mutating_action_count: usize = 0;
             let mut awaiting_run_dialog_enter = false;
             let mut saw_text_this_turn = false;
@@ -1338,6 +1735,9 @@ impl SessionActor {
                 } else {
                     motion_budget
                 };
+            // A retry sees the same observation, not evidence that an earlier gap was fixed.
+            let mut accepting_checkpoint =
+                !fast_watch && !signals.contains(&OutcomeSignal::PendingWork);
 
             let mut upstream_err = None;
             let mut receiving = true;
@@ -1376,6 +1776,8 @@ impl SessionActor {
                         let first_ms = first_action_ms.expect("observation command was dispatched");
                         completed_telemetry = Some(ServerEvent::TelemetryFrame {
                             frame_id: self.batch_seq,
+                            outcome_signals: Vec::new(),
+                            model_calls: Vec::new(),
                             capture_to_first_action_ms: first_ms,
                             ttft_ms: 0,
                             cached_input_tokens: 0,
@@ -1409,6 +1811,16 @@ impl SessionActor {
                     }
                 };
                 match item {
+                    StreamedTurnItem::Progress(state) => {
+                        if accepting_checkpoint && let Some(prefix) = &mut self.prefix {
+                            prefix.progress.report(state);
+                            signals.push(OutcomeSignal::Checkpoint);
+                            if prefix.progress.completion_conflict() {
+                                signals.push(OutcomeSignal::PendingWork);
+                            }
+                            accepting_checkpoint = false;
+                        }
+                    }
                     StreamedTurnItem::Command(mut cmd) => {
                         let received = if observe_first_input && cmd.mutates_desktop() {
                             observe_first_input = false;
@@ -1426,6 +1838,10 @@ impl SessionActor {
                             && !speech_anchor
                             && !saw_inspect
                             && !saw_mutating_action;
+                        if pending_claim.is_some() {
+                            continue;
+                        }
+                        accepting_checkpoint = false;
                         if first_action_ms.is_none() {
                             first_action_ms = Some(
                                 u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -1482,24 +1898,109 @@ impl SessionActor {
                             truncated_commands_dropped = true;
                             continue;
                         }
-                        // Hard guard: never accept a speculative `done` or `fail` in the same turn as
-                        // mutating desktop actions unless `done` is preceded by an explicit local
-                        // `verify_uia` assertion.
-                        if let CommandBody::Fail { ref reason } = cmd {
-                            if saw_mutating_action {
-                                continue;
+                        if is_act && self.selection.from_ms.is_some() && cmd.replaces_selection() {
+                            if !signals.contains(&OutcomeSignal::InputHeld) {
+                                signals.push(OutcomeSignal::InputHeld);
                             }
-                            if attempt == 0 && self.fail_challenge_count == 0 {
-                                self.fail_challenge_count += 1;
-                                checking_edit = false;
-                                challenged_terminal_reason = Some(format!(
-                                    "Guard: you emitted `fail` ({reason}). Before giving up, double-check you did not miss a file/setting due to case-sensitive search, a different folder (check open windows and list Desktop/Documents/Downloads), or an alternative GUI/shortcut/CLI path. If you have thoroughly verified the task is genuinely impossible, emit `fail` again now; otherwise continue with an alternative approach."
-                                ));
+                            let message = "Replacement and subsequent input were withheld after a possible selection change. Check the target and selected range on the new screen. If correct, issue only the edit without reselecting; otherwise cancel the selection and refocus.";
+                            if saw_non_inspect || saw_inspect {
+                                self.pending_inspect_summary = Some(message.to_owned());
+                            } else {
+                                challenged_terminal_reason = Some(message.to_owned());
+                            }
+                            batch_truncated = true;
+                            truncated_commands_dropped = true;
+                            continue;
+                        }
+                        // Never send the Enter or speculative tail of a withheld submission.
+                        if matches!(
+                            cmd,
+                            CommandBody::Text { .. } | CommandBody::TextElement { .. }
+                        ) && let Some(prefix) = self.prefix.as_mut().filter(|p| p.is_act())
+                        {
+                            let evidence = ActionEvidence::from_command(&cmd);
+                            let guard = if prefix.progress.blocks_replay(evidence) {
+                                Some(OutcomeSignal::InputHeld)
+                            } else {
+                                prefix.progress.check_destination(evidence)
+                            };
+                            if let Some(reason) = guard {
+                                if reason == OutcomeSignal::DestinationChanged
+                                    && self.runner.supports_review()
+                                {
+                                    prefix
+                                        .progress
+                                        .record_destination_review(OutcomeSignal::Unverified);
+                                }
+                                if reason != OutcomeSignal::InputHeld {
+                                    signals.push(reason);
+                                }
+                                signals.push(OutcomeSignal::InputHeld);
+                                held_input = Some(reason);
+                                batch_truncated = true;
                                 continue;
                             }
                         }
-                        if matches!(cmd, CommandBody::Done { .. }) {
-                            if saw_mutating_action && !saw_local_verify {
+                        // Hard guard: never accept a speculative `done` or `fail` in the same turn
+                        // as mutating desktop actions; the client must execute and report receipts
+                        // plus a fresh settled screenshot before the session may terminate.
+                        let terminal =
+                            matches!(cmd, CommandBody::Done { .. } | CommandBody::Fail { .. });
+                        if terminal && (saw_mutating_action || saw_inspect) {
+                            continue;
+                        }
+                        if terminal
+                            && let Some(result) = verdict
+                            && !verification::agrees(&cmd, result.signal())
+                        {
+                            if !signals.contains(&OutcomeSignal::TerminalHeld) {
+                                signals.push(OutcomeSignal::TerminalHeld);
+                            }
+                            challenged_terminal_reason = Some(result.correction().to_owned());
+                            continue;
+                        }
+                        if terminal
+                            && needs_review
+                            && (!can_review || self.idle_rejection.is_some())
+                        {
+                            if !signals.contains(&OutcomeSignal::TerminalHeld) {
+                                signals.push(OutcomeSignal::TerminalHeld);
+                                signals.push(if can_review {
+                                    OutcomeSignal::Unverified
+                                } else {
+                                    OutcomeSignal::ReviewUnavailable
+                                });
+                            }
+                            challenged_terminal_reason = Some(
+                                "A fresh observation of the actual result or limitation is required. Use a targeted read-only check; do not replay the edit.".to_owned()
+                            );
+                            continue;
+                        }
+                        if let CommandBody::Fail { ref reason } = cmd {
+                            if !can_review && attempt == 0 && self.fail_challenge_count == 0 {
+                                self.fail_challenge_count += 1;
+                                checking_edit = false;
+                                let review = self
+                                    .prefix
+                                    .as_ref()
+                                    .map_or("", |p| p.progress.refusal_review());
+                                challenged_terminal_reason = Some(format!(
+                                    "Guard: you emitted `fail` ({reason}). {review} If the task is genuinely impossible, emit `fail` again now; otherwise recover without bypassing permissions."
+                                ));
+                                continue;
+                            }
+                        } else if matches!(cmd, CommandBody::Done { .. }) {
+                            if self
+                                .prefix
+                                .as_ref()
+                                .is_some_and(|p| p.progress.blocks_completion(can_review))
+                            {
+                                if !signals.contains(&OutcomeSignal::TerminalHeld) {
+                                    signals.push(OutcomeSignal::TerminalHeld);
+                                }
+                                challenged_terminal_reason = Some(
+                                    "Guard: outstanding requirements or a barrier conflict with completion. Check the latest evidence and update the progress report. Verify each requested output before declaring success.".to_owned()
+                                );
                                 continue;
                             }
                             if attempt == 0
@@ -1517,23 +2018,31 @@ impl SessionActor {
                                 continue;
                             }
                             if attempt == 0
+                                && let Some(batch) = self.unresolved_batch
+                            {
+                                challenged_terminal_reason = Some(format!(
+                                    "Guard: batch {batch} failed or has missing receipts. Check the current screen for the requested outcome, including partial effects. Do not blindly repeat input. Emit `done` only if the goal is visibly satisfied; otherwise verify or recover the remaining work."
+                                ));
+                                continue;
+                            }
+                            if !can_review
+                                && attempt == 0
                                 && self.total_mutating_actions_emitted == 0
                                 && self.zero_action_done_challenge_count == 0
                             {
                                 self.zero_action_done_challenge_count += 1;
-                                fallback_challenged_done = Some(cmd);
                                 challenged_terminal_reason = Some(
                                     "Guard: you emitted `done` without performing any desktop action yet. Inspect the screenshot carefully: either perform the required actions to fulfill the user's request, or if the task is impossible/unsupported, emit `fail \"<reason>\"` instead of `done`. Emit `done` again ONLY if the goal was already completely satisfied on the initial screen."
                                         .to_owned(),
                                 );
                                 continue;
                             }
-                            if attempt == 0
+                            if !can_review
+                                && attempt == 0
                                 && self.last_turn_nav_only_count > 0
                                 && self.nav_done_challenge_count == 0
                             {
                                 self.nav_done_challenge_count += 1;
-                                fallback_challenged_done = Some(cmd);
                                 challenged_terminal_reason = Some(
                                     "Guard: the previous turn only opened/navigated to a URL, app, or settings page without changing any setting or saving any file. Inspect the current screenshot and perform the requested change (and verify/save it) before emitting `done`; emit `done` again ONLY if the goal was literally just opening that page."
                                         .to_owned(),
@@ -1541,44 +2050,26 @@ impl SessionActor {
                                 continue;
                             }
                         }
-                        if matches!(cmd, CommandBody::VerifyUia { .. }) {
-                            saw_local_verify = true;
-                        }
                         // Deduplicate consecutive near-identical clicks (prevents menu open/close
                         // self-cancellation) and non-repeatable hotkeys (e.g. double ctrl+shift+t).
-                        match &cmd {
-                            CommandBody::Click { button, point } => {
-                                if let Some(prev) = last_click
-                                    && is_near_duplicate_click(prev, *button, *point)
-                                {
-                                    continue;
-                                }
-                                last_click = Some((*button, *point));
-                                last_hotkey = None;
-                            }
-                            CommandBody::Hotkey { keys } => {
-                                let norm = normalize_hotkey(keys);
-                                if let Some(prev) = &last_hotkey
-                                    && *prev == norm
-                                    && !is_repeatable_hotkey(&norm)
-                                {
-                                    continue;
-                                }
-                                last_hotkey = Some(norm);
-                                last_click = None;
-                            }
-                            CommandBody::Sleep { .. }
-                            | CommandBody::Move { .. }
-                            | CommandBody::Label { .. }
-                            | CommandBody::Box { .. }
-                            | CommandBody::Ink { .. } => {}
-                            _ => {
-                                last_click = None;
-                                last_hotkey = None;
+                        if let CommandBody::Click { button, point } = &cmd
+                            && let Some(prev) = last_click
+                            && is_near_duplicate_click(prev, *button, *point)
+                        {
+                            continue;
+                        }
+                        if let CommandBody::Hotkey { keys } = &cmd {
+                            let norm = normalize_hotkey(keys);
+                            if let Some(prev) = &last_hotkey
+                                && *prev == norm
+                                && !is_repeatable_hotkey(&norm)
+                            {
+                                continue;
                             }
                         }
                         let is_mutating = cmd.mutates_desktop();
                         let mut text_truncated_here = false;
+                        let mut action_cost: usize = 0;
                         if is_mutating {
                             if mutating_action_count >= MAX_MUTATING_ACTIONS_PER_TURN {
                                 batch_truncated = true;
@@ -1586,7 +2077,7 @@ impl SessionActor {
                                 continue;
                             }
                             let remaining = MAX_MUTATING_ACTIONS_PER_TURN - mutating_action_count;
-                            let action_cost = match &mut cmd {
+                            action_cost = match &mut cmd {
                                 CommandBody::Scroll { dy, dx } => {
                                     *dy = (*dy).clamp(-MAX_SCROLL_NOTCHES, MAX_SCROLL_NOTCHES);
                                     *dx = (*dx).clamp(-MAX_SCROLL_NOTCHES, MAX_SCROLL_NOTCHES);
@@ -1594,7 +2085,6 @@ impl SessionActor {
                                 }
                                 CommandBody::Text { content }
                                 | CommandBody::TextElement { content, .. } => {
-                                    saw_text_this_turn = true;
                                     let (cost, was_trunc) = cap_text_separators(content, remaining);
                                     if was_trunc {
                                         text_truncated_here = true;
@@ -1603,45 +2093,20 @@ impl SessionActor {
                                             batch_truncated = true;
                                             continue;
                                         }
+                                        let tail: String = content
+                                            .chars()
+                                            .rev()
+                                            .take(40)
+                                            .collect::<String>()
+                                            .chars()
+                                            .rev()
+                                            .collect();
+                                        truncated_text_tail = Some(tail);
                                     }
                                     cost
                                 }
                                 _ => 1,
                             };
-                            mutating_action_count += action_cost;
-                            self.total_mutating_actions_emitted = self
-                                .total_mutating_actions_emitted
-                                .saturating_add(action_cost);
-                            saw_mutating_action = true;
-                            saw_local_verify = false;
-                            match &cmd {
-                                CommandBody::OpenApp { .. }
-                                | CommandBody::FocusApp { .. }
-                                | CommandBody::OpenUri { .. } => {
-                                    saw_nav_action = true;
-                                    saw_non_nav_edit = false;
-                                }
-                                CommandBody::Hotkey { keys }
-                                    if is_run_dialog_hotkey(keys)
-                                        || is_window_launch_hotkey(keys)
-                                        || is_address_bar_hotkey(keys) =>
-                                {
-                                    saw_nav_action = true;
-                                    saw_non_nav_edit = false;
-                                }
-                                CommandBody::Text { content }
-                                    if content.contains("://")
-                                        || content.to_ascii_lowercase().starts_with("shell:") =>
-                                {
-                                    saw_nav_action = true;
-                                    saw_non_nav_edit = false;
-                                }
-                                CommandBody::Press { key }
-                                    if saw_nav_action
-                                        && (key.eq_ignore_ascii_case("enter")
-                                            || key.eq_ignore_ascii_case("return")) => {}
-                                _ => saw_non_nav_edit = true,
-                            }
                         }
                         let triggers_boundary_after_emit = text_truncated_here
                             || match &cmd {
@@ -1693,23 +2158,25 @@ impl SessionActor {
                             if saw_inspect {
                                 continue;
                             }
-                            saw_inspect = true;
                             // Hard guard: suppress consecutive inspect-only loops after 2 turns.
                             if self.consecutive_inspect_turns >= 2 {
+                                saw_inspect = true;
                                 self.pending_inspect_summary = Some(
                                     "Guard: consecutive inspect limit reached. Rely on the current desktop screenshot and previously returned UIA nodes; perform the next action or emit `done` now."
                                         .to_owned(),
                                 );
                                 continue;
                             }
-                        } else {
-                            saw_non_inspect = true;
                         }
                         let (decision, maybe_check_id) = self
                             .guardian
                             .evaluate_and_register(&cmd, &self.latest_action_ctx);
                         match decision.outcome {
                             SafetyOutcome::Allowed => {
+                                if terminal && can_review && verdict.is_none() {
+                                    pending_claim = Some(cmd);
+                                    continue;
+                                }
                                 if recheck_alignment {
                                     worker.abort_all();
                                     metrics.alignment_rechecks += 1;
@@ -1719,6 +2186,97 @@ impl SessionActor {
                                     );
                                     self.visual.next = NextObservation::Retry;
                                     return self.request_observation().await;
+                                }
+                                // Only update per-turn & session accounting after Guardian allows
+                                // the command; blocked/held commands must never count as executed.
+                                match &cmd {
+                                    CommandBody::Click { button, point } => {
+                                        last_click = Some((*button, *point));
+                                        last_hotkey = None;
+                                    }
+                                    CommandBody::Hotkey { keys } => {
+                                        last_hotkey = Some(normalize_hotkey(keys));
+                                        last_click = None;
+                                    }
+                                    CommandBody::Sleep { .. }
+                                    | CommandBody::Move { .. }
+                                    | CommandBody::Label { .. }
+                                    | CommandBody::Box { .. }
+                                    | CommandBody::Ink { .. } => {}
+                                    _ => {
+                                        last_click = None;
+                                        last_hotkey = None;
+                                    }
+                                }
+                                if matches!(cmd, CommandBody::Inspect) {
+                                    saw_inspect = true;
+                                } else {
+                                    saw_non_inspect = true;
+                                }
+                                if matches!(cmd, CommandBody::Move { .. }) {
+                                    self.total_mutating_actions_emitted =
+                                        self.total_mutating_actions_emitted.saturating_add(1);
+                                }
+                                if is_mutating {
+                                    if is_act {
+                                        self.selection.dispatched(&cmd, capture_ntp_ms);
+                                    }
+                                    if !saw_mutating_action {
+                                        // A later click may already target a different surface.
+                                        first_contact = match &cmd {
+                                            CommandBody::Click { point, .. } => *point,
+                                            CommandBody::Drag { from, .. } => Some(*from),
+                                            _ => None,
+                                        };
+                                    }
+                                    if replanning
+                                        && !signals.contains(&OutcomeSignal::RecoveryAction)
+                                    {
+                                        signals.push(OutcomeSignal::RecoveryAction);
+                                    }
+                                    mutating_action_count += action_cost;
+                                    self.total_mutating_actions_emitted = self
+                                        .total_mutating_actions_emitted
+                                        .saturating_add(action_cost);
+                                    saw_mutating_action = true;
+                                    match &cmd {
+                                        CommandBody::Text { content }
+                                        | CommandBody::TextElement { content, .. } => {
+                                            saw_text_this_turn = true;
+                                            if content.contains("://")
+                                                || content
+                                                    .to_ascii_lowercase()
+                                                    .starts_with("shell:")
+                                            {
+                                                saw_nav_action = true;
+                                                saw_non_nav_edit = false;
+                                            } else {
+                                                saw_non_nav_edit = true;
+                                            }
+                                        }
+                                        CommandBody::OpenApp { .. }
+                                        | CommandBody::FocusApp { .. }
+                                        | CommandBody::OpenUri { .. } => {
+                                            saw_nav_action = true;
+                                            saw_non_nav_edit = false;
+                                        }
+                                        CommandBody::Hotkey { keys }
+                                            if is_run_dialog_hotkey(keys)
+                                                || is_window_launch_hotkey(keys)
+                                                || is_address_bar_hotkey(keys) =>
+                                        {
+                                            saw_nav_action = true;
+                                            saw_non_nav_edit = false;
+                                        }
+                                        CommandBody::Press { key }
+                                            if saw_nav_action
+                                                && (key.eq_ignore_ascii_case("enter")
+                                                    || key.eq_ignore_ascii_case("return")) => {}
+                                        _ => saw_non_nav_edit = true,
+                                    }
+                                }
+                                if matches!(cmd, CommandBody::VerifyUia { .. }) {
+                                    saw_local_verify = true;
                                 }
                                 let inspecting = matches!(cmd, CommandBody::Inspect);
                                 let visual_boundary = cmd.requires_visual_control();
@@ -1773,6 +2331,7 @@ impl SessionActor {
                                 }
                                 if fast_watch
                                     || passive_wait
+                                    || terminal
                                     || triggers_boundary_after_emit
                                     || (visual_boundary && !awaiting_cue_followup)
                                 {
@@ -1832,11 +2391,7 @@ impl SessionActor {
                         usage,
                         mut stage_timings,
                     } => {
-                        metrics.completed += 1;
-                        metrics.usage_reports += usize::from(usage.input_tokens > 0);
-                        metrics.input_tokens += usage.input_tokens;
-                        metrics.cached_tokens += usage.cached_input_tokens;
-                        metrics.output_tokens += usage.output_tokens;
+                        metrics.complete_request(&usage);
                         let first_ms = first_action_ms.unwrap_or(ttft_ms);
                         stage_timings.capture_ntp_ms = capture_ntp_ms;
                         stage_timings.queue_ms = queue_ms;
@@ -1844,6 +2399,8 @@ impl SessionActor {
                             queue_ms.saturating_add(u32::try_from(first_ms).unwrap_or(u32::MAX));
                         completed_telemetry = Some(ServerEvent::TelemetryFrame {
                             frame_id: self.batch_seq,
+                            outcome_signals: Vec::new(),
+                            model_calls: Vec::new(),
                             capture_to_first_action_ms: first_ms,
                             ttft_ms,
                             cached_input_tokens: usage.cached_input_tokens,
@@ -1853,6 +2410,12 @@ impl SessionActor {
                         });
                     }
                 }
+            }
+
+            if needs_review && saw_mutating_action {
+                self.origin_reference
+                    .capture_once(can_review.then(|| curr_webp.clone()), first_contact)
+                    .await;
             }
 
             if let Some(err_msg) = upstream_err {
@@ -1874,6 +2437,80 @@ impl SessionActor {
             if fast_watch && !saw_non_inspect {
                 return self.handoff_watch(metrics).await;
             }
+            if let Some(reason) = held_input {
+                let mut message = verification::intervention(reason);
+                if reason == OutcomeSignal::DestinationChanged && can_review {
+                    // Drain the actor first. A scope decision cannot approve a terminal claim.
+                    let Some(finding) = self
+                        .review(Check::Destination, &curr_webp, &mut calls, metrics)
+                        .await?
+                    else {
+                        return Ok(());
+                    };
+                    let scope = finding.signal();
+                    let prefix = self.prefix.as_mut().expect("active destination review");
+                    prefix.progress.record_destination_review(scope);
+                    match scope {
+                        OutcomeSignal::WrongTarget => {
+                            signals.push(scope);
+                            message = "The proposed separate save was not sent. The goal calls for changes inside the original document. Verify its identity and preserve unrelated content; do not substitute a copy.";
+                        }
+                        OutcomeSignal::Verified => {
+                            message = "The separate output appears intended. Nothing was submitted. Verify the destination before proposing the save again, and preserve the original.";
+                        }
+                        _ => {
+                            signals.push(if scope == OutcomeSignal::Unverified {
+                                scope
+                            } else {
+                                OutcomeSignal::ReviewUnavailable
+                            });
+                            message = "The intended destination is unclear. The input was not sent. Check the source and destination without writing, or ask for clarification.";
+                        }
+                    }
+                }
+                if saw_non_inspect || saw_inspect {
+                    self.pending_inspect_summary = Some(message.to_owned());
+                } else {
+                    challenged_terminal_reason = Some(message.to_owned());
+                }
+            }
+
+            if let Some(claim) = pending_claim {
+                let prefix = self
+                    .prefix
+                    .as_mut()
+                    .expect("only live Act sessions stage claims");
+                let check =
+                    if prefix.progress.requires_readback() || self.unresolved_batch.is_some() {
+                        Check::Readback
+                    } else {
+                        Check::Completion
+                    };
+                let Some(finding) = self.review(check, &curr_webp, &mut calls, metrics).await?
+                else {
+                    return Ok(());
+                };
+                let result = finding.signal();
+                signals.push(result);
+                verdict = Some(finding);
+                if verification::agrees(&claim, result) {
+                    self.emit_ready_command(claim, capture_ntp_ms, frame_generation)
+                        .await?;
+                    saw_non_inspect = true;
+                } else {
+                    signals.push(OutcomeSignal::TerminalHeld);
+                    if matches!(
+                        result,
+                        OutcomeSignal::Incomplete
+                            | OutcomeSignal::WrongTarget
+                            | OutcomeSignal::Unverified
+                    ) {
+                        self.idle_rejection = Some(finding);
+                    }
+                    challenged_terminal_reason = Some(finding.correction().to_owned());
+                }
+            }
+
             if saw_inspect && !saw_non_inspect {
                 self.consecutive_inspect_turns = self.consecutive_inspect_turns.saturating_add(1);
             } else if saw_non_inspect {
@@ -1882,27 +2519,22 @@ impl SessionActor {
                 if truncated_commands_dropped {
                     self.last_turn_truncated_count += 1;
                     if self.pending_inspect_summary.is_none() {
-                        self.pending_inspect_summary = Some(
+                        let msg = if let Some(tail) = truncated_text_tail {
+                            format!(
+                                "Guard: multi-cell/line text payload was truncated after `{tail}` at the per-turn batch limit. Inspect the updated screenshot and continue from the next cell or line."
+                            )
+                        } else {
                             "Guard: trailing speculative commands in the previous turn were truncated at a batch/window boundary. Inspect the updated screenshot before issuing the next atomic actions."
-                                .to_owned(),
-                        );
+                                .to_owned()
+                        };
+                        self.pending_inspect_summary = Some(msg);
                     }
                 }
             } else {
-                // If an earlier attempt in this turn challenged a `Done` and the retry runner
-                // returned empty (e.g. a single-turn scripted test), honor the held `Done`.
-                if attempt == 1
-                    && let Some(done_cmd) = fallback_challenged_done.take()
-                {
-                    self.emit_ready_command(done_cmd, capture_ntp_ms, frame_generation)
-                        .await?;
-                    if let Some(ev) = completed_telemetry {
-                        self.finish_batch(ev).await?;
-                    }
-                    break;
-                }
-                // Challenge a premature terminal or malformed response once. A moving
-                // desktop must be observed again, without replaying an earlier command.
+                // Never release a challenged terminal just because its retry was empty.
+                let awaiting_selection = is_act && self.selection.from_ms.is_some();
+                let repeated_claim =
+                    retrying_rejection && signals.contains(&OutcomeSignal::TerminalHeld);
                 if let Some(prefix) = &mut self.prefix {
                     prefix.escalate_effort();
                 }
@@ -1916,7 +2548,7 @@ impl SessionActor {
                         "Previous output contained no valid DSL commands ({err_hint}). Emit ONLY raw valid DSL lines (e.g. `click left 500,500`, `text \"...\"`, `hotkey ctrl+s`, `done \"...\"`) with zero prose or markdown."
                     )
                 }));
-                if attempt == 0 {
+                if attempt == 0 && !awaiting_selection && !repeated_claim {
                     if checking_edit
                         && !speech_anchor
                         && capture_ntp_ms != 0
@@ -1934,6 +2566,15 @@ impl SessionActor {
                 }
             }
 
+            if let Some(ServerEvent::TelemetryFrame {
+                outcome_signals,
+                model_calls,
+                ..
+            }) = &mut completed_telemetry
+            {
+                *outcome_signals = signals;
+                *model_calls = calls;
+            }
             if let Some(ev) = completed_telemetry {
                 self.finish_batch(ev).await?;
             }
@@ -1961,9 +2602,12 @@ impl SessionActor {
         self.verification.dispatched(&cmd, &cmd_id);
         if matches!(cmd, CommandBody::Done { .. } | CommandBody::Fail { .. }) {
             self.goal_completed = true;
+            self.origin_reference = EditReference::default();
+            self.idle_rejection = None;
         }
         if let Some(line) = compact_dsl_for_history(&cmd) {
-            self.last_turn_dsl.push(line);
+            self.last_turn_dsl
+                .push((cmd_id.clone(), line, ActionEvidence::from_command(&cmd)));
         }
         if let CommandBody::Label {
             ref title,

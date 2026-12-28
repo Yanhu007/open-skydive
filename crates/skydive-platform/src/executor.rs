@@ -241,6 +241,7 @@ pub struct ClientExecutor {
     speech_end_ms: Option<Arc<AtomicU64>>,
     ax_wakeup: Arc<Notify>,
     last_cursor_logical: (f32, f32),
+    menu_from_ms: Option<u64>,
     last_capture_ms: u32,
     last_encode_ms: u32,
     last_compacted_nodes: Vec<skydive_proto::InteractiveNode>,
@@ -295,6 +296,7 @@ impl ClientExecutor {
             speech_end_ms: None,
             ax_wakeup: Arc::new(Notify::new()),
             last_cursor_logical: (0.0, 0.0),
+            menu_from_ms: None,
             last_capture_ms: 0,
             last_encode_ms: 0,
             last_compacted_nodes: Vec::new(),
@@ -556,6 +558,7 @@ impl ClientExecutor {
         }
 
         transport.drain_stale_events();
+        self.menu_from_ms = None;
         self.decision_frame = None;
         self.crop_for = None;
         self.unconfirmed = None;
@@ -604,6 +607,7 @@ impl ClientExecutor {
                 partial: false,
                 visual_control,
                 target_os: Some(std::env::consts::OS.to_owned()),
+                max_steps: Some(max_steps),
             })
             .await
         {
@@ -1238,6 +1242,8 @@ impl ClientExecutor {
                                     batch_seq,
                                     &upd.id,
                                     &cmd,
+                                    upd.input_video_capture_ntp_ms,
+                                    upd.frame_generation,
                                     transport,
                                     &mut overlay_commands,
                                     observation.as_ref(),
@@ -1383,6 +1389,7 @@ impl ClientExecutor {
                                 }
                                 let err_str = err.to_string();
                                 let nack = match err {
+                                    PlatformError::Interrupted(reason) => Some(reason),
                                     PlatformError::WindowChanged => Some(NackReason::WindowChanged),
                                     PlatformError::StaleTarget => Some(NackReason::StaleFrame),
                                     _ => None,
@@ -1438,6 +1445,9 @@ impl ClientExecutor {
                                         .await
                                     {
                                         tracing::warn!(%err, "target invalidation was not delivered");
+                                    }
+                                    if reason == NackReason::HumanTakeover {
+                                        break 'events Some(err);
                                     }
                                     break;
                                 }
@@ -1520,48 +1530,25 @@ impl ClientExecutor {
                     });
                     failed_batch_seq = None;
                     if batch_results.is_empty() {
-                        if buttons.is_none() && consecutive_empty_turns < 2 {
-                            consecutive_empty_turns += 1;
-                            if let Some(frame) = self.capture_and_push_frame(transport) {
-                                latest_webp = Some(frame);
-                            }
-                            let reminder_id = format!("nudge-{turns}-{consecutive_empty_turns}");
-                            let reminder = "No action or `done` was emitted on the previous turn. \
-                                Inspect the current desktop screenshot: if any sub-goal of the user's request \
-                                is still incomplete, emit the next atomic DSL actions now; otherwise emit \
-                                `done \"<concise verified summary of all observed outcomes>\"`."
-                                .to_owned();
-                            if transport
-                                .send_event(ClientEvent::InputTextAppend {
-                                    client_event_id: reminder_id.clone(),
-                                    submission_id: reminder_id,
-                                    text: reminder,
-                                    desktop_state: None,
-                                    mode,
-                                    steer: true,
-                                    partial: false,
-                                    visual_control: false,
-                                    target_os: None,
-                                })
-                                .await
-                                .is_ok()
-                            {
-                                continue;
-                            }
+                        // An empty settlement is not user steering. Steering
+                        // clears the goal's inventory and rejected claims.
+                        consecutive_empty_turns += 1;
+                        if consecutive_empty_turns > 2 {
+                            let _ = self.injector.release_all();
+                            return self.finish_outcome(
+                                ExecutorStatus::Failed,
+                                "Model stopped without emitting actions or an explicit done verification."
+                                    .to_owned(),
+                                total_steps,
+                                started,
+                                latest_webp,
+                                overlay_commands,
+                                trace,
+                            );
                         }
-                        let _ = self.injector.release_all();
-                        return self.finish_outcome(
-                            ExecutorStatus::Failed,
-                            "Model stopped without emitting actions or an explicit done verification."
-                                .to_owned(),
-                            total_steps,
-                            started,
-                            latest_webp,
-                            overlay_commands,
-                            trace,
-                        );
+                    } else {
+                        consecutive_empty_turns = 0;
                     }
-                    consecutive_empty_turns = 0;
                     let batch_exec_ms: u32 = batch_results
                         .iter()
                         .fold(0u32, |acc, r| acc.saturating_add(r.timing.exec_ms));
@@ -1638,6 +1625,9 @@ impl ClientExecutor {
                         });
                     }
                     if webp.is_some() {
+                        if self.menu_from_ms == Some(0) {
+                            self.menu_from_ms = None;
+                        }
                         latest_webp = webp;
                     }
                     motion = self.motion_window(visual_control, track_motion);
@@ -1696,7 +1686,7 @@ impl ClientExecutor {
                     let results = std::mem::take(&mut batch_results);
                     if transport
                         .send_event(ClientEvent::ComputerCommandResults {
-                            batch_seq: current_batch_seq,
+                            batch_seq: frame_id,
                             settled_in_ms: settled_ms,
                             results,
                         })
@@ -1804,6 +1794,8 @@ impl ClientExecutor {
         batch_seq: u64,
         cmd_id: &str,
         cmd: &CommandBody,
+        capture_ms: u64,
+        generation: u64,
         transport: &ClientTransport,
         overlay_commands: &mut Vec<CommandBody>,
         observation: Option<&Observation>,
@@ -1813,6 +1805,16 @@ impl ClientExecutor {
         motion: Option<&mut MotionWindow>,
         feedback: Option<&mut VisualFeedback>,
     ) -> Result<Option<Point>, PlatformError> {
+        // Only the native hit test knows what a coordinate click actually hit.
+        if let Some(before) = self.menu_from_ms {
+            if capture_ms > before {
+                self.menu_from_ms = None;
+            } else if cmd.replaces_selection() {
+                return Err(PlatformError::InputInjection(
+                    "input withheld after menu selection; check the selection on a fresh screen before editing".into(),
+                ));
+            }
+        }
         // Synchronous accessibility calls can outlast a cancellation on another thread.
         // Recheck at the commit point, not just when the command was dequeued.
         let interrupted = self.human_interrupted.clone();
@@ -1826,9 +1828,7 @@ impl ClientExecutor {
                 ));
             }
             if interrupted.load(Ordering::Acquire) {
-                return Err(PlatformError::InputInjection(
-                    "physical input before dispatch".into(),
-                ));
+                return Err(PlatformError::Interrupted(NackReason::HumanTakeover));
             }
             Ok(())
         };
@@ -1958,6 +1958,11 @@ impl ClientExecutor {
                     }
                 }
 
+                if *button == MouseButton::Left
+                    && let Some(node) = &hit_node
+                {
+                    self.note_menu_item(node, capture_ms);
+                }
                 let point_to_check = final_logical.unwrap_or(self.last_cursor_logical);
                 // Only the typed sequence replaces proximity-based deduplication.
                 // The normal pixel preflight and cancellation fence still apply.
@@ -2034,6 +2039,9 @@ impl ClientExecutor {
             }
             CommandBody::ClickElement { button, element_id } => {
                 let node = self.resolve_indexed_element(*element_id)?;
+                if *button == MouseButton::Left {
+                    self.note_menu_item(&node, capture_ms);
+                }
                 let cx = (node.bounds.x as f32) + (node.bounds.width as f32) * 0.5;
                 let cy = (node.bounds.y as f32) + (node.bounds.height as f32) * 0.5;
                 self.last_cursor_logical = (cx, cy);
@@ -2056,6 +2064,7 @@ impl ClientExecutor {
             }
             CommandBody::FocusElement { element_id } => {
                 let node = self.resolve_indexed_element(*element_id)?;
+                self.note_menu_item(&node, capture_ms);
                 let cx = (node.bounds.x as f32) + (node.bounds.width as f32) * 0.5;
                 let cy = (node.bounds.y as f32) + (node.bounds.height as f32) * 0.5;
                 self.last_cursor_logical = (cx, cy);
@@ -2102,7 +2111,11 @@ impl ClientExecutor {
                 {
                     return Err(PlatformError::StaleTarget);
                 }
-                let generation = self.frame_fence.current_generation();
+                let generation = if generation == 0 {
+                    self.frame_fence.current_generation()
+                } else {
+                    generation
+                };
                 let start = self.map_point(*from)?;
                 let end = self.map_point(*to)?;
                 let before = self.check_target(start, None).await?;
@@ -2455,6 +2468,12 @@ impl ClientExecutor {
             return Ok(Some(mapped));
         }
         Ok(Some(self.map_point(point)?))
+    }
+
+    fn note_menu_item(&mut self, node: &skydive_proto::InteractiveNode, capture_ms: u64) {
+        if matches!(node.role.as_str(), "AXMenuItem" | "MenuItem") {
+            self.menu_from_ms = Some(capture_ms.max(self.menu_from_ms.unwrap_or_default()));
+        }
     }
 
     fn map_point(&self, point: Point) -> Result<(f32, f32), PlatformError> {

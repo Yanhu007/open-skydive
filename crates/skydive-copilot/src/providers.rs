@@ -797,15 +797,11 @@ where
                         Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
                     first_token_at = Some(Instant::now());
                 }
-                for parsed in dsl.push_chunk(&verified) {
-                    if first_line_ms.is_none() {
+                for item in dsl.push_lines(&verified, crate::client::parse_turn_line) {
+                    if first_line_ms.is_none() && !matches!(item, StreamedTurnItem::Progress(_)) {
                         first_line_ms =
                             Some(u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX));
                     }
-                    let item = match parsed {
-                        Ok(cmd) => StreamedTurnItem::Command(cmd),
-                        Err(e) => StreamedTurnItem::ParseError(e),
-                    };
                     if tx.send(item).await.is_err() {
                         return Ok(());
                     }

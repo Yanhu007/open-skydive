@@ -22,7 +22,7 @@ use skydive_proto::{
     ClientEvent, ExecutionMode, PassiveWaitTiming, PassiveWaitTrigger, ServerEvent,
 };
 use skydive_server::{
-    CopilotTurnRunner, SessionActor, SessionConfig, SessionMetrics, TurnFuture, TurnPolicy,
+    CopilotTurnRunner, SessionActor, SessionConfig, SessionMetrics, TurnFuture, TurnProfile,
     TurnRunner,
 };
 use skydive_transport::{ServerTransport, TaskControls, TransportError, in_memory_pair};
@@ -52,13 +52,13 @@ impl Profile {
         Self::Adaptive,
     ];
 
-    fn policy(self) -> TurnPolicy {
+    fn policy(self) -> TurnProfile {
         match self {
-            Self::Standard | Self::InstantRouter => TurnPolicy::Standard,
-            Self::CurrentFrame => TurnPolicy::CurrentFrame,
-            Self::MinimalEffort => TurnPolicy::MinimalEffort,
-            Self::SelectiveVerification => TurnPolicy::SelectiveVerification,
-            Self::Adaptive => TurnPolicy::Adaptive,
+            Self::Standard | Self::InstantRouter => TurnProfile::Standard,
+            Self::CurrentFrame => TurnProfile::CurrentFrame,
+            Self::MinimalEffort => TurnProfile::MinimalEffort,
+            Self::SelectiveVerification => TurnProfile::SelectiveVerification,
+            Self::Adaptive => TurnProfile::Adaptive,
         }
     }
 }
@@ -71,6 +71,12 @@ struct ReplayRunner {
 }
 
 impl TurnRunner for ReplayRunner {
+    fn supports_review(&self) -> bool {
+        self.upstream
+            .as_deref()
+            .is_some_and(TurnRunner::supports_review)
+    }
+
     fn fast_watch_model(&self) -> Option<&str> {
         self.upstream
             .as_deref()
@@ -350,7 +356,7 @@ fn start_actor(
     });
     let config =
         SessionConfig::sidecar("replay").with_instant_router(profile == Profile::InstantRouter);
-    let actor = SessionActor::new(config, server, runner).with_turn_policy(profile.policy());
+    let actor = SessionActor::new(config, server, runner).with_turn_profile(profile.policy());
     tokio::spawn(async move {
         let mut metrics = SessionMetrics {
             input_dispatches: Some(Vec::new()),
@@ -595,7 +601,10 @@ fn finish_sample(
                 .any(|d| d.batch_seq == Some(wait.batch_seq) && d.result_visible)
         })
         .count();
-    let result_request = decisions.iter().find(|d| d.result_visible).map(|d| d.at_us);
+    let result_request = decisions
+        .iter()
+        .find(|d| d.role != fixture::DecisionRole::Review && d.result_visible)
+        .map(|d| d.at_us);
     if let Some(at) = result_request {
         timings.insert("result_request", at);
         if let Some(gap) = state.confirmed.and_then(|seen| at.checked_sub(seen)) {
@@ -608,7 +617,10 @@ fn finish_sample(
         && state.ack.is_some()
         && state.confirmed.is_some()
         && (!case.requires_confirmation()
-            || decisions.last().is_some_and(|d| d.done && d.result_visible))
+            || decisions
+                .iter()
+                .rfind(|d| d.role != fixture::DecisionRole::Review)
+                .is_some_and(|d| d.done && d.result_visible))
         && state.stale == 0
         && state.duplicates == 0
         && state.incorrect == 0;
@@ -947,8 +959,9 @@ mod tests {
                     let text = match n {
                         0 => "",
                         1 => return (StatusCode::SERVICE_UNAVAILABLE, String::new()),
-                        2 => "sleep 10\nclick left 250,500",
-                        _ => "done \"Checked\"",
+                        2 => "#progress {\"remaining\":[],\"observed\":\"ready\",\"barrier\":\"none\"}\nsleep 10\nclick left 250,500",
+                        3 => "done \"Checked\"",
+                        _ => "done \"verified\"",
                     };
                     let event =
                         serde_json::json!({"type":"response.output_text.delta","delta":text});
@@ -978,7 +991,13 @@ mod tests {
         .await;
         server.abort();
         assert!(sample.passed, "{sample:?}");
-        assert_eq!((sample.calls.requests, sample.calls.retries), (3, 1));
+        assert_eq!((sample.calls.requests, sample.calls.retries), (4, 1));
+        assert!(
+            sample.decisions[2].done && sample.decisions[2].role == fixture::DecisionRole::Actor
+        );
+        assert!(
+            sample.decisions[3].role == fixture::DecisionRole::Review && !sample.decisions[3].done
+        );
         let source = sample.action_source.as_ref().unwrap();
         assert_eq!(source.transport, InputTransport::HttpSse);
         assert_eq!(source.attempts, 3);

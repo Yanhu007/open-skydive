@@ -5,6 +5,7 @@ pub mod instant_router;
 pub mod memory_vfs;
 pub mod session;
 pub mod turn_runner;
+mod verification;
 pub mod ws;
 
 pub use duplex::{
@@ -17,11 +18,11 @@ pub use memory_vfs::{
     AttachmentChunkAssembler, DEFAULT_ATTACHMENT_CHUNK_BYTES, EncryptedMemoryVfs, HistoryPage,
     MEMORY_VFS_SCHEMA_VERSION, MemoryVfsError, PendingMutation, VfsSearchHit, normalize_vfs_path,
 };
-pub use session::{SessionActor, SessionConfig, SessionMetrics, TurnPolicy};
+pub use session::{SessionActor, SessionConfig, SessionMetrics, TurnPolicy, TurnProfile};
 pub use turn_runner::{
     CopilotTurnRunner, MultiProviderTurnRunner, ScriptedTurnRunner, TurnFuture, TurnRunner,
 };
-pub use ws::{AppState, build_router};
+pub use ws::{AppState, build_router, build_router_with_policy};
 
 #[cfg(test)]
 mod tests {
@@ -89,6 +90,7 @@ mod tests {
                 visual_control: false,
                 target_os: None,
                 desktop_state: None,
+                max_steps: None,
             })
             .await
             .unwrap();
@@ -156,6 +158,7 @@ mod tests {
                 visual_control: false,
                 target_os: None,
                 desktop_state: None,
+                max_steps: None,
             })
             .await
             .unwrap();
@@ -249,6 +252,7 @@ mod tests {
                 visual_control: false,
                 target_os: None,
                 desktop_state: None,
+                max_steps: None,
             })
             .await
             .unwrap();
@@ -342,6 +346,7 @@ mod tests {
                 visual_control: false,
                 target_os: None,
                 desktop_state: None,
+                max_steps: None,
             })
             .await
             .unwrap();
@@ -393,6 +398,7 @@ mod tests {
                 visual_control: false,
                 target_os: None,
                 desktop_state: Some("frontmost=Browser | visible_windows=Editor, Calendar".into()),
+                max_steps: None,
             })
             .await
             .unwrap();
@@ -522,12 +528,13 @@ mod tests {
                 visual_control: false,
                 target_os: None,
                 desktop_state: None,
+                max_steps: None,
             }
         }
 
         async fn start_watch_test(
             visual: bool,
-            policy: TurnPolicy,
+            policy: TurnProfile,
         ) -> (
             ClientTransport,
             mpsc::UnboundedReceiver<GatedTurn>,
@@ -540,7 +547,7 @@ mod tests {
             config.server_mode = skydive_proto::ServerMode::Remote;
             config.model = DEFAULT_COPILOT_MODEL.into();
             let actor = SessionActor::new(config, server, Arc::new(GatedRunner(runner)))
-                .with_turn_policy(policy);
+                .with_turn_profile(policy);
             let task = tokio::spawn(async move {
                 let mut metrics = SessionMetrics::default();
                 actor.run_with_metrics(&mut metrics).await.unwrap();
@@ -660,7 +667,7 @@ mod tests {
                 (4_000, false, true, false),
             ] {
                 let (mut client, mut turns, task) =
-                    start_watch_test(true, TurnPolicy::Standard).await;
+                    start_watch_test(true, TurnProfile::Standard).await;
                 let first = turns.recv().await.unwrap();
                 let wait = CommandBody::Sleep { ms: 150 };
                 first.emit(wait.clone()).await;
@@ -697,7 +704,7 @@ mod tests {
 
         #[tokio::test(start_paused = true)]
         async fn visual_motion_expires_once_without_reusing_a_remote_clock() {
-            let (mut client, mut turns, task) = start_watch_test(true, TurnPolicy::Standard).await;
+            let (mut client, mut turns, task) = start_watch_test(true, TurnProfile::Standard).await;
             let mut first = turns.recv().await.unwrap();
             assert!(
                 timeout(Duration::from_millis(7_999), client.recv_event())
@@ -740,7 +747,7 @@ mod tests {
                 server,
                 Arc::new(GatedRunner(runner)),
             )
-            .with_turn_policy(TurnPolicy::Standard);
+            .with_turn_profile(TurnProfile::Standard);
             let task = tokio::spawn(actor.run());
             let _ = client.recv_event().await;
             let mut input = voice_input(false);
@@ -780,7 +787,7 @@ mod tests {
         async fn only_a_visual_wait_can_delegate_one_non_activating_step() {
             for visual in [true, false] {
                 let (mut client, mut turns, task) =
-                    start_watch_test(visual, TurnPolicy::Standard).await;
+                    start_watch_test(visual, TurnProfile::Standard).await;
                 let first = turns.recv().await.unwrap();
                 assert_eq!(first.model, DEFAULT_COPILOT_MODEL);
                 assert_eq!(first.observation.prewarm_watch, visual);
@@ -836,7 +843,7 @@ mod tests {
                 }),
             ] {
                 let (mut client, mut turns, task) =
-                    start_watch_test(true, TurnPolicy::Standard).await;
+                    start_watch_test(true, TurnProfile::Standard).await;
                 let first = turns.recv().await.unwrap();
                 let wait = CommandBody::Sleep { ms: 150 };
                 first.emit(wait.clone()).await;
@@ -872,7 +879,7 @@ mod tests {
 
         #[tokio::test(start_paused = true)]
         async fn slow_watches_stop_consuming_the_goal_budget() {
-            let (mut client, mut turns, task) = start_watch_test(true, TurnPolicy::Standard).await;
+            let (mut client, mut turns, task) = start_watch_test(true, TurnProfile::Standard).await;
             let wait = CommandBody::Sleep { ms: 150 };
             for at in [40, 100] {
                 let primary = turns.recv().await.unwrap();
@@ -925,7 +932,7 @@ mod tests {
         async fn visual_recovery_keeps_the_guard_and_rejects_an_old_frame() {
             for at in [20, 40] {
                 let (mut client, mut turns, task) =
-                    start_watch_test(true, TurnPolicy::Standard).await;
+                    start_watch_test(true, TurnProfile::Standard).await;
                 let first = turns.recv().await.unwrap();
                 first.finish();
                 reply_to_refresh(&mut client, at).await;
@@ -961,13 +968,13 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn a_read_requested_by_the_verifier_continues_the_same_check() {
             for (policy, visual, read) in [
-                (TurnPolicy::Adaptive, false, CommandBody::Sleep { ms: 150 }),
+                (TurnProfile::Adaptive, false, CommandBody::Sleep { ms: 150 }),
                 (
-                    TurnPolicy::SelectiveVerification,
+                    TurnProfile::SelectiveVerification,
                     false,
                     CommandBody::Inspect,
                 ),
-                (TurnPolicy::Adaptive, true, CommandBody::Sleep { ms: 150 }),
+                (TurnProfile::Adaptive, true, CommandBody::Sleep { ms: 150 }),
             ] {
                 let (mut client, mut turns, task) = start_watch_test(visual, policy).await;
                 let action = turns.recv().await.unwrap();
@@ -1031,7 +1038,7 @@ mod tests {
                 (60, 1, Some(CommandBody::Sleep { ms: 150 })),
             ] {
                 let (mut client, mut turns, task) =
-                    start_watch_test(false, TurnPolicy::Adaptive).await;
+                    start_watch_test(false, TurnProfile::Adaptive).await;
                 let action = turns.recv().await.unwrap();
                 let edit = CommandBody::Press { key: "Tab".into() };
                 action.emit(edit.clone()).await;
@@ -1083,7 +1090,7 @@ mod tests {
         async fn pending_verification_and_interrupted_watches_stay_with_the_primary() {
             for verify in [true, false] {
                 let (mut client, mut turns, task) =
-                    start_watch_test(true, TurnPolicy::SelectiveVerification).await;
+                    start_watch_test(true, TurnProfile::SelectiveVerification).await;
                 if verify {
                     let edit = turns.recv().await.unwrap();
                     let cmd = CommandBody::Press { key: "Tab".into() };
@@ -1147,9 +1154,9 @@ mod tests {
         #[tokio::test]
         async fn single_frame_ablation_only_drops_motion_without_speech() {
             for (policy, speech_onset, count) in [
-                (TurnPolicy::CurrentFrame, false, 0),
-                (TurnPolicy::CurrentFrame, true, 1),
-                (TurnPolicy::Adaptive, false, 1),
+                (TurnProfile::CurrentFrame, false, 0),
+                (TurnProfile::CurrentFrame, true, 1),
+                (TurnProfile::Adaptive, false, 1),
             ] {
                 let (probe, mut observed) = mpsc::unbounded_channel();
                 let (client, server) = in_memory_pair(8);
@@ -1158,7 +1165,7 @@ mod tests {
                     server,
                     Arc::new(FrameProbe(probe)),
                 )
-                .with_turn_policy(policy);
+                .with_turn_profile(policy);
                 let task = tokio::spawn(actor.run());
                 client.push_observation(frame(20, 1), vec![preview(10, speech_onset)]);
                 client.send_event(voice_input(false)).await.unwrap();
@@ -1246,7 +1253,7 @@ mod tests {
                 server,
                 Arc::new(GatedRunner(runner)),
             )
-            .with_turn_policy(TurnPolicy::Adaptive);
+            .with_turn_profile(TurnProfile::Adaptive);
             let task = tokio::spawn(async move {
                 let mut metrics = SessionMetrics::default();
                 actor.run_with_metrics(&mut metrics).await.unwrap();
@@ -1307,14 +1314,14 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn motion_refresh_preserves_standard_static_speech_and_dispatched_turns() {
             for (policy, context, dispatch) in [
-                (TurnPolicy::Standard, vec![preview(10, false)], false),
-                (TurnPolicy::Adaptive, vec![], false),
+                (TurnProfile::Standard, vec![preview(10, false)], false),
+                (TurnProfile::Adaptive, vec![], false),
                 (
-                    TurnPolicy::Adaptive,
+                    TurnProfile::Adaptive,
                     vec![preview(10, true), preview(15, false)],
                     false,
                 ),
-                (TurnPolicy::Adaptive, vec![preview(10, false)], true),
+                (TurnProfile::Adaptive, vec![preview(10, false)], true),
             ] {
                 let (runner, mut turns) = mpsc::unbounded_channel();
                 let (mut client, server) = in_memory_pair(16);
@@ -1323,7 +1330,7 @@ mod tests {
                     server,
                     Arc::new(GatedRunner(runner)),
                 )
-                .with_turn_policy(policy);
+                .with_turn_profile(policy);
                 let task = tokio::spawn(actor.run());
                 let _ = client.recv_event().await;
                 client.push_observation(frame(20, 1), context);
@@ -1358,7 +1365,7 @@ mod tests {
             use skydive_proto::{CommandExecutionResult, TrackedTarget};
             for sensor_time in [40, 41] {
                 let (mut client, mut turns, task) =
-                    start_watch_test(true, TurnPolicy::Standard).await;
+                    start_watch_test(true, TurnProfile::Standard).await;
                 let mut first = turns.recv().await.unwrap();
                 assert!(first.observation.visual_control);
                 assert!(first.observation.tracked_target.is_none());
@@ -1498,7 +1505,7 @@ mod tests {
 
         #[tokio::test(start_paused = true)]
         async fn a_gesture_cannot_be_verified_against_its_own_decision_frame() {
-            let (mut client, mut turns, task) = start_watch_test(true, TurnPolicy::Standard).await;
+            let (mut client, mut turns, task) = start_watch_test(true, TurnProfile::Standard).await;
             let first = turns.recv().await.unwrap();
             let drag = CommandBody::Drag {
                 from: Point::new(200.0, 510.0),
@@ -1519,7 +1526,7 @@ mod tests {
         async fn limited_drag_rechecks_activation_without_replaying_it() {
             for confirmed in [true, false] {
                 let (mut client, mut turns, task) =
-                    start_watch_test(true, TurnPolicy::Standard).await;
+                    start_watch_test(true, TurnProfile::Standard).await;
                 let to = Point::new(500.0, 500.0);
                 let mut from = Point::new(300.0, 300.0);
                 for (at, observed) in [
@@ -1599,7 +1606,7 @@ mod tests {
 
         #[tokio::test(start_paused = true)]
         async fn a_rejected_second_stroke_does_not_report_or_replay_the_first() {
-            let (mut client, mut turns, task) = start_watch_test(true, TurnPolicy::Standard).await;
+            let (mut client, mut turns, task) = start_watch_test(true, TurnProfile::Standard).await;
             let mut first = turns.recv().await.unwrap();
             for line in ["drag 100,100 300,100", "drag 600,400 750,420"] {
                 first
@@ -1647,7 +1654,7 @@ mod tests {
         async fn placement_needs_a_fresh_check_and_can_reacquire_instead_of_finishing() {
             use skydive_proto::VisualGesture;
 
-            let (mut client, mut turns, task) = start_watch_test(true, TurnPolicy::Standard).await;
+            let (mut client, mut turns, task) = start_watch_test(true, TurnProfile::Standard).await;
             let first = turns.recv().await.unwrap();
             let drag = CommandBody::Drag {
                 from: Point::new(160.0, 400.0),
@@ -1911,6 +1918,87 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn barge_in_retires_the_independent_review_without_dispatching_the_claim() {
+            #[derive(Debug)]
+            struct Reviewing(GatedRunner);
+            impl TurnRunner for Reviewing {
+                fn supports_review(&self) -> bool {
+                    true
+                }
+
+                fn stream_turn<'a>(
+                    &'a self,
+                    prefix: &'a ConversationPrefix,
+                    tail: &'a TemporalVisionBundle,
+                    commands: mpsc::Sender<StreamedTurnItem>,
+                ) -> TurnFuture<'a> {
+                    self.0.stream_turn(prefix, tail, commands)
+                }
+            }
+
+            let (runner, mut turns) = mpsc::unbounded_channel();
+            let (mut client, server) = in_memory_pair(16);
+            let actor = SessionActor::new(
+                SessionConfig::sidecar("interrupt-review").with_instant_router(false),
+                server,
+                Arc::new(Reviewing(GatedRunner(runner))),
+            );
+            let task = tokio::spawn(async move {
+                let mut metrics = SessionMetrics::default();
+                actor.run_with_metrics(&mut metrics).await.unwrap();
+                metrics
+            });
+            let _ = client.recv_event().await;
+            client.push_observation(frame(20, 1), vec![preview(10, false)]);
+            client.send_event(voice_input(false)).await.unwrap();
+            assert!(matches!(
+                client.recv_event().await,
+                Some(ServerEvent::InputAccepted { .. })
+            ));
+            let first = turns.recv().await.unwrap();
+            first
+                .emit(CommandBody::Done {
+                    summary: "Found".into(),
+                })
+                .await;
+            first
+                .commands
+                .send(StreamedTurnItem::Completed {
+                    ttft_ms: 1,
+                    usage: skydive_copilot::ResponseUsage::default(),
+                    stage_timings: skydive_proto::StageTimings::default(),
+                })
+                .await
+                .unwrap();
+            first.finish();
+            let review = timeout(Duration::from_secs(2), turns.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(review.observation.context_frames.is_empty());
+            client
+                .send_event(ClientEvent::VoiceBargeIn {
+                    speech_start_ntp_ms: 22,
+                })
+                .await
+                .unwrap();
+            assert!(matches!(
+                timeout(Duration::from_secs(2), client.recv_event()).await.unwrap(),
+                Some(ServerEvent::ComputerCommands { batch_seq: 1, updates })
+                    if updates.len() == 1 && updates[0].op == CommandUpdateOp::Cancelled
+            ));
+            timeout(Duration::from_secs(2), review.commands.closed())
+                .await
+                .unwrap();
+            client.send_event(ClientEvent::SessionStop).await.unwrap();
+            let metrics = task.await.unwrap();
+            assert_eq!(
+                (metrics.requests, metrics.completed, metrics.images),
+                (2, 1, 3)
+            );
+        }
+
+        #[tokio::test]
         async fn barge_in_retires_a_blocked_stream_and_its_pending_approval() {
             let (runner, mut turns) = mpsc::unbounded_channel();
             let (mut client, server) = in_memory_pair(16);
@@ -2115,6 +2203,7 @@ mod tests {
                 visual_control: false,
                 target_os: Some("windows".to_owned()),
                 desktop_state: None,
+                max_steps: None,
             })
             .await
             .unwrap();
@@ -2176,6 +2265,7 @@ mod tests {
                 visual_control: false,
                 target_os: Some("windows".to_owned()),
                 desktop_state: None,
+                max_steps: None,
             })
             .await
             .unwrap();
@@ -2250,6 +2340,7 @@ mod tests {
                 visual_control: false,
                 target_os: Some("windows".to_owned()),
                 desktop_state: None,
+                max_steps: None,
             })
             .await
             .unwrap();
@@ -2313,6 +2404,7 @@ mod tests {
                 visual_control: false,
                 target_os: Some("linux".to_owned()),
                 desktop_state: None,
+                max_steps: None,
             })
             .await
             .unwrap();
@@ -2430,6 +2522,7 @@ mod tests {
                 visual_control: false,
                 target_os: Some("windows".to_owned()),
                 desktop_state: None,
+                max_steps: None,
             })
             .await
             .unwrap();
@@ -2466,12 +2559,14 @@ mod tests {
         let _ = handle.await;
 
         let payloads = runner.seen_payloads.lock().unwrap();
-        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads.len(), 3);
         assert!(payloads[1].contains("click left 67,138"));
         assert!(payloads[1].contains("text \\\"A12\\\""));
         assert!(payloads[1].contains("press enter"));
         assert!(payloads[1].contains("[truncated]"));
-        assert!(payloads[1].contains("(1/1 ok)"));
+        assert!(payloads[1].contains("press enter [UNKNOWN]"));
+        assert!(payloads[1].contains("unacknowledged"));
+        assert!(payloads[2].contains("Do not blindly repeat input"));
     }
 
     #[tokio::test]
@@ -2530,6 +2625,7 @@ mod tests {
                 visual_control: false,
                 target_os: Some("windows".to_owned()),
                 desktop_state: None,
+                max_steps: None,
             })
             .await
             .unwrap();
@@ -2603,6 +2699,7 @@ mod tests {
                 visual_control: false,
                 target_os: Some("linux".to_owned()),
                 desktop_state: None,
+                max_steps: None,
             })
             .await
             .unwrap();
@@ -2675,6 +2772,7 @@ mod tests {
                 visual_control: false,
                 target_os: Some("windows".to_owned()),
                 desktop_state: None,
+                max_steps: None,
             })
             .await
             .unwrap();
@@ -2778,6 +2876,7 @@ mod tests {
                 visual_control: false,
                 target_os: Some("windows".to_owned()),
                 desktop_state: None,
+                max_steps: None,
             })
             .await
             .unwrap();
@@ -2815,6 +2914,290 @@ mod tests {
             Some(ServerEvent::ComputerCommands { ref updates, .. })
                 if matches!(updates[0].command, Some(CommandBody::Click { .. }))
         ));
+        assert!(matches!(
+            client.recv_event().await,
+            Some(ServerEvent::TelemetryFrame { .. })
+        ));
+
+        client.send_event(ClientEvent::SessionStop).await.unwrap();
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn session_actor_aligns_per_command_receipts_and_marks_failed_and_skipped_in_history() {
+        use skydive_copilot::{ResponseUsage, StreamedTurnItem};
+        use skydive_proto::{CommandExecutionResult, CommandTiming, StageTimings};
+        use std::sync::Mutex;
+
+        #[derive(Debug)]
+        struct ReceiptCapturingRunner {
+            seen_payloads: Mutex<Vec<String>>,
+        }
+
+        impl TurnRunner for ReceiptCapturingRunner {
+            fn stream_turn<'a>(
+                &'a self,
+                prefix: &'a skydive_copilot::ConversationPrefix,
+                tail: &'a skydive_copilot::TemporalVisionBundle,
+                tx: tokio::sync::mpsc::Sender<StreamedTurnItem>,
+            ) -> TurnFuture<'a> {
+                let (payload, _) = prefix.build_responses_payload(tail);
+                let turn_idx = {
+                    let mut guard = self.seen_payloads.lock().unwrap();
+                    guard.push(payload.to_string());
+                    guard.len()
+                };
+                Box::pin(async move {
+                    if turn_idx == 1 {
+                        let _ = tx
+                            .send(StreamedTurnItem::Command(CommandBody::Click {
+                                button: MouseButton::Left,
+                                point: Some(Point::new(100.0, 100.0)),
+                            }))
+                            .await;
+                        let _ = tx
+                            .send(StreamedTurnItem::Command(CommandBody::Text {
+                                content: "hello".to_owned(),
+                            }))
+                            .await;
+                        let _ = tx
+                            .send(StreamedTurnItem::Command(CommandBody::Hotkey {
+                                keys: vec!["ctrl".to_owned(), "s".to_owned()],
+                            }))
+                            .await;
+                    } else {
+                        let _ = tx
+                            .send(StreamedTurnItem::Command(CommandBody::Done {
+                                summary: "recovered".to_owned(),
+                            }))
+                            .await;
+                    }
+                    let _ = tx
+                        .send(StreamedTurnItem::Completed {
+                            ttft_ms: 8,
+                            usage: ResponseUsage::default(),
+                            stage_timings: StageTimings::default(),
+                        })
+                        .await;
+                    Ok(())
+                })
+            }
+        }
+
+        let runner = Arc::new(ReceiptCapturingRunner {
+            seen_payloads: Mutex::new(Vec::new()),
+        });
+        let (mut client, server) = in_memory_pair(32);
+        let actor = SessionActor::new(
+            SessionConfig::sidecar("sess-receipts"),
+            server,
+            Arc::clone(&runner) as Arc<dyn TurnRunner>,
+        );
+        let handle = tokio::spawn(actor.run());
+
+        let _ = client.recv_event().await; // SessionCreated
+        client
+            .send_event(ClientEvent::InputTextAppend {
+                client_event_id: "r1".to_owned(),
+                submission_id: "r1".to_owned(),
+                text: "Type and save".to_owned(),
+                mode: ExecutionMode::Act,
+                steer: false,
+                partial: false,
+                target_os: Some("linux".to_owned()),
+                visual_control: false,
+                desktop_state: None,
+                max_steps: None,
+            })
+            .await
+            .unwrap();
+        let _ = client.recv_event().await; // InputAccepted
+
+        let mut cmd_ids = Vec::new();
+        while let Some(ev) = client.recv_event().await {
+            match ev {
+                ServerEvent::ComputerCommands { updates, .. } => {
+                    cmd_ids.push(updates[0].id.clone());
+                }
+                ServerEvent::TelemetryFrame { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(cmd_ids.len(), 3);
+
+        // A stale receipt must not consume the pending command IDs.
+        client
+            .send_event(ClientEvent::ComputerCommandResults {
+                batch_seq: 0,
+                settled_in_ms: 0,
+                results: vec![],
+            })
+            .await
+            .unwrap();
+        // Command 1 succeeded, Command 2 failed, Command 3 was aborted/omitted -> must be [SKIPPED].
+        client
+            .send_event(ClientEvent::ComputerCommandResults {
+                batch_seq: 1,
+                settled_in_ms: 42,
+                results: vec![
+                    CommandExecutionResult {
+                        command_id: cmd_ids[0].clone(),
+                        ok: true,
+                        snapped_point: None,
+                        tracked_target: None,
+                        drag_feedback: None,
+                        error: None,
+                        timing: CommandTiming::default(),
+                    },
+                    CommandExecutionResult {
+                        command_id: cmd_ids[1].clone(),
+                        ok: false,
+                        snapped_point: None,
+                        tracked_target: None,
+                        drag_feedback: None,
+                        error: Some("clipboard_write_failed".to_owned()),
+                        timing: CommandTiming::default(),
+                    },
+                ],
+            })
+            .await
+            .unwrap();
+        while let Some(ev) = client.recv_event().await {
+            if matches!(ev, ServerEvent::TelemetryFrame { .. }) {
+                break;
+            }
+        }
+
+        client.send_event(ClientEvent::SessionStop).await.unwrap();
+        let _ = handle.await;
+
+        let payloads = runner.seen_payloads.lock().unwrap();
+        assert_eq!(payloads.len(), 3);
+        assert!(payloads[1].contains("click left 100,100;"));
+        assert!(payloads[1].contains("[FAILED: clipboard_write_failed]"));
+        assert!(payloads[1].contains("hotkey ctrl+s [SKIPPED]"));
+        assert!(payloads[2].contains("Do not blindly repeat input"));
+    }
+
+    #[tokio::test]
+    async fn completion_requires_resolving_reported_missing_outputs_even_on_retry() {
+        use skydive_copilot::{ResponseUsage, StreamedTurnItem, progress::Checkpoint};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct OutputRunner(AtomicUsize);
+        impl TurnRunner for OutputRunner {
+            fn stream_turn<'a>(
+                &'a self,
+                _: &'a skydive_copilot::ConversationPrefix,
+                _: &'a skydive_copilot::TemporalVisionBundle,
+                tx: tokio::sync::mpsc::Sender<StreamedTurnItem>,
+            ) -> TurnFuture<'a> {
+                let attempt = self.0.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async move {
+                    let report = if attempt < 2 {
+                        r#"{"remaining":[],"observed":"one file","outputs":[2,1],"barrier":"none"}"#
+                    } else {
+                        r#"{"remaining":[],"observed":"both files verified","outputs":[2,2],"barrier":"none"}"#
+                    };
+                    tx.send(StreamedTurnItem::Progress(
+                        Checkpoint::parse(report).unwrap(),
+                    ))
+                    .await
+                    .unwrap();
+                    tx.send(StreamedTurnItem::Command(CommandBody::Done {
+                        summary: "complete".into(),
+                    }))
+                    .await
+                    .unwrap();
+                    tx.send(StreamedTurnItem::Completed {
+                        ttft_ms: 1,
+                        usage: ResponseUsage::default(),
+                        stage_timings: skydive_proto::StageTimings::default(),
+                    })
+                    .await
+                    .unwrap();
+                    Ok(())
+                })
+            }
+        }
+        let (mut client, server) = in_memory_pair(32);
+        let actor = SessionActor::new(
+            SessionConfig::sidecar("outputs"),
+            server,
+            Arc::new(OutputRunner(AtomicUsize::new(0))),
+        );
+        let handle = tokio::spawn(actor.run());
+        client.recv_event().await.unwrap();
+        client
+            .send_event(ClientEvent::InputTextAppend {
+                client_event_id: "outputs".into(),
+                submission_id: "check".into(),
+                text: "Verify the two exported files".into(),
+                mode: ExecutionMode::Act,
+                steer: false,
+                partial: false,
+                target_os: None,
+                visual_control: false,
+                desktop_state: None,
+                max_steps: Some(50),
+            })
+            .await
+            .unwrap();
+        client.recv_event().await.unwrap();
+        assert!(matches!(
+            client.recv_event().await,
+            Some(ServerEvent::TelemetryFrame { .. })
+        ));
+        client
+            .send_event(ClientEvent::ComputerCommandResults {
+                batch_seq: 1,
+                settled_in_ms: 1,
+                results: vec![],
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(client.recv_event().await,Some(ServerEvent::ComputerCommands{updates,..}) if matches!(updates[0].command,Some(CommandBody::Done{..})))
+        );
+        client.send_event(ClientEvent::SessionStop).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_actor_does_not_release_challenged_done_on_empty_retry() {
+        let runner = Arc::new(ScriptedTurnRunner::new(vec![
+            // Attempt 0: zero-action Done is challenged.
+            vec![CommandBody::Done {
+                summary: "premature".to_owned(),
+            }],
+            // Attempt 1: empty retry must NOT release the held Done.
+            vec![],
+        ]));
+        let (mut client, server) = in_memory_pair(16);
+        let actor = SessionActor::new(SessionConfig::sidecar("sess-no-fallback"), server, runner);
+        let handle = tokio::spawn(actor.run());
+
+        let _ = client.recv_event().await; // SessionCreated
+        client
+            .send_event(ClientEvent::InputTextAppend {
+                client_event_id: "nf1".to_owned(),
+                submission_id: "nf1".to_owned(),
+                text: "Do work".to_owned(),
+                mode: ExecutionMode::Act,
+                steer: false,
+                partial: false,
+                target_os: Some("windows".to_owned()),
+                visual_control: false,
+                desktop_state: None,
+                max_steps: None,
+            })
+            .await
+            .unwrap();
+        let _ = client.recv_event().await; // InputAccepted
+
+        // Must go straight to TelemetryFrame without emitting Done.
         assert!(matches!(
             client.recv_event().await,
             Some(ServerEvent::TelemetryFrame { .. })

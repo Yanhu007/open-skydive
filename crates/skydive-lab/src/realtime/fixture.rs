@@ -135,12 +135,21 @@ pub(super) fn display() -> DisplayInfo {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum DecisionRole {
+    Actor,
+    Watch,
+    Review,
+}
+
 /// Only the current full screen can support a result claim, not a preview,
 /// cursor crop, or the final screenshot the executor takes *after* `done`.
 #[derive(Debug, Serialize)]
 pub(super) struct Decision {
     pub at_us: u64,
     pub effort: ReasoningEffort,
+    pub role: DecisionRole,
     pub previous_age_ms: Option<u64>,
     pub previews: usize,
     pub crop: bool,
@@ -165,6 +174,13 @@ impl Decision {
         Self {
             at_us: micros(started.elapsed()),
             effort: prefix.reasoning_effort(),
+            role: if prefix.is_review() {
+                DecisionRole::Review
+            } else if tail.fast_watch {
+                DecisionRole::Watch
+            } else {
+                DecisionRole::Actor
+            },
             previous_age_ms: tail
                 .prev_capture_ntp_ms
                 .and_then(|previous| tail.capture_ntp_ms.checked_sub(previous)),
@@ -282,11 +298,11 @@ impl World {
                     let mut state = self.state();
                     state.batch = *batch_seq;
                     state.capture_ms = update.input_video_capture_ntp_ms;
-                    // The actor runs one request at a time. A retry may use the
-                    // same screen; only the last attempt dispatched the command.
+                    // A reviewer may check the last actor proposal but cannot dispatch it.
                     let mut decisions = self.decisions.lock().expect("replay decisions");
                     let mut decision = decisions
-                        .last_mut()
+                        .iter_mut()
+                        .rfind(|d| d.role != DecisionRole::Review)
                         .filter(|d| d.capture_ms == state.capture_ms);
                     let kind = update.command.as_ref().and_then(mutation_kind);
                     // A ready mutation may be refused. Replace its clock until
@@ -316,8 +332,12 @@ impl World {
                         .get_or_insert_with(|| micros(self.started.elapsed()));
                 }
                 if let Some(kind) = mutation_kind(command)
-                    && let Some(decision) =
-                        self.decisions.lock().expect("replay decisions").last_mut()
+                    && let Some(decision) = self
+                        .decisions
+                        .lock()
+                        .expect("replay decisions")
+                        .iter_mut()
+                        .rfind(|d| d.role != DecisionRole::Review)
                     && decision.batch_seq == Some(state.batch)
                 {
                     decision.applied_inputs.push(kind);

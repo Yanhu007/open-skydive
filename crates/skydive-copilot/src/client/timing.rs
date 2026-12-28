@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use skydive_proto::{CommandBody, DslParseError};
+use super::StreamedTurnItem;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -128,12 +128,14 @@ impl Attempt<'_> {
 
 pub(super) fn record_input(
     probe: &mut Option<Attempt<'_>>,
-    lines: &[Result<CommandBody, DslParseError>],
+    lines: &[StreamedTurnItem],
     send: &SendTiming,
     tail: Option<Instant>,
 ) {
     if probe.is_some()
-        && lines.iter().flatten().any(CommandBody::mutates_desktop)
+        && lines
+            .iter()
+            .any(|line| matches!(line, StreamedTurnItem::Command(cmd) if cmd.mutates_desktop()))
         && let Some(probe) = probe.take()
     {
         probe.record(send, tail);

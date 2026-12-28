@@ -101,6 +101,7 @@ impl TaskControls {
             visual_control: false,
             target_os: None,
             desktop_state: None,
+            max_steps: None,
         })
     }
 

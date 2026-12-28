@@ -956,6 +956,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_observations_do_not_masquerade_as_user_steering() {
+        use skydive_platform::ExecutorStatus;
+        use skydive_proto::ServerEvent;
+
+        let (mut client, mut server) = in_memory_pair(8);
+        let mut executor = ClientExecutor::new(
+            ExecutorConfig::default(),
+            CoordinateMapper::new(vec![]),
+            Arc::new(NoopInjector),
+            None,
+            None,
+        );
+        let observe = async {
+            assert!(matches!(
+                server.recv_event().await,
+                Some(ClientEvent::InputTextAppend { steer: false, .. })
+            ));
+            for frame_id in 1..=3 {
+                server
+                    .send_event(ServerEvent::TelemetryFrame {
+                        frame_id,
+                        capture_to_first_action_ms: 0,
+                        ttft_ms: 1,
+                        cached_input_tokens: 0,
+                        input_tokens: 1,
+                        output_tokens: 1,
+                        stage_timings: None,
+                        outcome_signals: vec![skydive_proto::OutcomeSignal::TerminalHeld],
+                        model_calls: vec![],
+                    })
+                    .await
+                    .unwrap();
+                if frame_id < 3 {
+                    assert!(matches!(
+                        server.recv_event().await,
+                        Some(ClientEvent::ComputerCommandResults { results, .. }) if results.is_empty()
+                    ));
+                }
+            }
+        };
+        let (outcome, ()) = tokio::join!(
+            executor.run_goal(
+                &mut client,
+                "Check the current output",
+                ExecutionMode::Act,
+                5
+            ),
+            observe
+        );
+        assert_eq!(outcome.status, ExecutorStatus::Failed);
+    }
+
+    #[tokio::test]
     async fn waa_harness_runs_setup_executor_and_deterministic_evaluators() {
         let dir = std::env::temp_dir().join(format!(
             "skydive-waa-test-{}",
