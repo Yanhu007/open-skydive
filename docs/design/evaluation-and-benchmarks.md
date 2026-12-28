@@ -665,10 +665,11 @@ To catch real OS, IME, focus, and visual regressions before merging, `open-skydi
 | **G3. Official L2/L3 VM Benchmarks** | 1 x86_64 Ubuntu host with KVM + Docker (e.g., 8–16 vCPU, 32 GB+ RAM, 200 GB SSD) | **OSWorld-Verified** (368 Ubuntu tasks in the pinned revision) and **WAA 154** (154 Win11 tasks via `dockurr/windows`), wired through `benchmarks/osworld_adapter/` | Self-hosted official snapshot-reset Pass@1 scoring |
 
 [Desktop G0](../../.github/workflows/desktop-g0.yml) checks the PR merge
-revision on both hosted platforms. The workspace tests enforce the local
+revision independently on macOS arm64, macOS Intel and Windows x64.
+The workspace tests enforce the local
 benchmark thresholds; the lab also prints the measurements and checks
 the Guardian controls. Two rounds of [offline replay](#matched-realtime-replay)
-must pass in full (72 standard and 60 readiness starts per OS). These jobs
+must pass in full (72 standard and 60 readiness starts per job). These jobs
 do not use a model login, a real microphone or interactive desktop tasks.
 A green job is not G2 evidence or a `compare-desktop` promotion verdict.
 
