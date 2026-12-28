@@ -609,6 +609,50 @@ mod tests {
     }
 
     #[test]
+    fn recovery_keeps_only_the_latest_delivery_through_both_history_windows() {
+        let mut prefix = ConversationPrefix::new("test", "Navigate the form", ExecutionMode::Act);
+        let payload = |p: &ConversationPrefix| {
+            p.build_responses_payload(&TemporalVisionBundle::default())
+                .0
+        };
+        prefix.append_steer("Use the other view");
+        for step in 1..=DEFAULT_COMPACTION_INTERVAL {
+            if step == 10 || step == 46 {
+                prefix.append_input_step(step as u64, "Form", &format!("input {step} (1/1 ok)"), 4);
+            } else {
+                prefix.append_completed_step("Form", "inspect (1/1 ok)", 5);
+            }
+        }
+        let receipt = payload(&prefix)["input"][48].clone();
+        assert!(receipt.to_string().contains("input 46"));
+        for _ in 0..2 {
+            assert!(prefix.compact_if_due(16));
+            let primary = payload(&prefix);
+            let recovery = prefix.replan_view().replan_view();
+            let shortened = payload(&recovery);
+            assert_eq!(recovery.acknowledged_input_batch(), Some(46));
+            assert_eq!(
+                shortened["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|v| **v == receipt)
+                    .count(),
+                1
+            );
+            assert!(!shortened.to_string().contains("input 10"));
+            assert_eq!(payload(&prefix), primary);
+            for _ in 0..DEFAULT_COMPACTION_INTERVAL {
+                prefix.append_completed_step("Form", "No commands dispatched", 1);
+            }
+        }
+        prefix.append_steer("Start a different operation");
+        let recovery = prefix.replan_view();
+        assert_eq!(recovery.acknowledged_input_batch(), None);
+        assert!(!payload(&recovery).to_string().contains("input 46"));
+    }
+
+    #[test]
     fn compaction_retains_steering_and_save_evidence_across_windows() {
         let mut prefix = ConversationPrefix::new(DEFAULT_COPILOT_MODEL, "Edit", ExecutionMode::Act);
         prefix.append_steer("Keep the original");

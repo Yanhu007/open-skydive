@@ -300,6 +300,12 @@ enum Observation {
     CompareOriginal(OriginalCheck),
 }
 
+#[derive(Debug, Clone, Copy)]
+struct InputReceipt {
+    item: usize,
+    batch_seq: u64,
+}
+
 /// Append-only conversation prefix preserving byte-identical historical items for prompt caching.
 #[derive(Debug, Clone)]
 pub struct ConversationPrefix {
@@ -311,6 +317,7 @@ pub struct ConversationPrefix {
     /// Immutable serialized JSON items forming the append-only KV-cache prefix.
     prefix_items: Vec<Value>,
     step_count: usize,
+    last_input: Option<InputReceipt>,
     recent_clicks: [Option<String>; 3],
     last_save_attempt: Option<usize>,
     compaction_interval: usize,
@@ -356,6 +363,7 @@ impl ConversationPrefix {
             progress: crate::progress::GoalProgress::default(),
             prefix_items,
             step_count: 0,
+            last_input: None,
             recent_clicks: Default::default(),
             last_save_attempt: None,
             compaction_interval: DEFAULT_COMPACTION_INTERVAL,
@@ -411,11 +419,7 @@ impl ConversationPrefix {
             self.prefix_items
                 .iter()
                 .skip(2)
-                .filter(|item| {
-                    item["content"][0]["text"]
-                        .as_str()
-                        .is_some_and(|s| s.starts_with("[Steer] "))
-                })
+                .filter(|item| Self::is_steer(item))
                 .cloned(),
         );
         view
@@ -442,20 +446,37 @@ impl ConversationPrefix {
     pub fn replan_view(&self) -> Self {
         let mut view = self.clone();
         let split = self.prefix_items.len().saturating_sub(3).max(2);
-        view.prefix_items = self
-            .prefix_items
-            .iter()
-            .enumerate()
-            .filter(|(idx, item)| {
-                *idx < 2
-                    || *idx >= split
-                    || item["content"][0]["text"]
-                        .as_str()
-                        .is_some_and(|s| s.starts_with("[Steer] "))
-            })
-            .map(|(_, item)| item.clone())
-            .collect();
+        view.trim_history(split, None);
         view
+    }
+
+    fn is_steer(item: &Value) -> bool {
+        item["content"][0]["text"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("[Steer] "))
+    }
+
+    // Keep the original receipt in order, not a second copy or a claim
+    // that the application applied the input. Review views never use this.
+    fn trim_history(&mut self, split: usize, summary: Option<Value>) {
+        let mut kept = Vec::new();
+        for (offset, item) in self.prefix_items.drain(2..split).enumerate() {
+            if let Some(receipt) = &mut self.last_input
+                && receipt.item == 2 + offset
+            {
+                receipt.item = 2 + kept.len();
+            } else if !Self::is_steer(&item) {
+                continue;
+            }
+            kept.push(item);
+        }
+        kept.extend(summary);
+        if let Some(receipt) = &mut self.last_input
+            && receipt.item >= split
+        {
+            receipt.item = 2 + kept.len() + (receipt.item - split);
+        }
+        self.prefix_items.splice(2..2, kept);
     }
 
     /// Escalates reasoning effort on `nack`, `inspect`, or parse failure (`Low -> Medium`).
@@ -475,11 +496,33 @@ impl ConversationPrefix {
     /// Appends a mid-flight user steering instruction to the prefix.
     pub fn append_steer(&mut self, instruction: &str) {
         self.progress.clear_conditions();
+        self.last_input = None;
         self.recent_clicks = Default::default();
         self.prefix_items.push(json!({
             "role": "user",
             "content": [{ "type": "input_text", "text": format!("[Steer] {instruction}") }]
         }));
+    }
+
+    /// Record a batch with matched, successful desktop input receipts.
+    /// Observations alone must not displace it during recovery.
+    pub fn append_input_step(
+        &mut self,
+        batch_seq: u64,
+        app_name: &str,
+        summary: &str,
+        settled_in_ms: u32,
+    ) {
+        self.last_input = Some(InputReceipt {
+            item: self.prefix_items.len(),
+            batch_seq,
+        });
+        self.append_completed_step(app_name, summary, settled_in_ms);
+    }
+
+    /// Local correlation only. This is neither a new instruction nor evidence of success.
+    pub fn acknowledged_input_batch(&self) -> Option<u64> {
+        self.last_input.map(|r| r.batch_seq)
     }
 
     /// Appends a deterministic compact text record of a completed step.
@@ -549,12 +592,13 @@ impl ConversationPrefix {
         }
         let split_end = self.prefix_items.len() - keep_recent;
         let older = &self.prefix_items[header_len..split_end];
-        let is_steer = |item: &Value| {
-            item["content"][0]["text"]
-                .as_str()
-                .is_some_and(|text| text.starts_with("[Steer] "))
-        };
-        let compacted_count = older.iter().filter(|item| !is_steer(item)).count();
+        let compacted_count = older
+            .iter()
+            .enumerate()
+            .filter(|(i, item)| {
+                self.last_input.is_none_or(|r| r.item != header_len + i) && !Self::is_steer(item)
+            })
+            .count();
         if compacted_count <= 1 {
             return false;
         }
@@ -576,13 +620,7 @@ impl ConversationPrefix {
                 "text": summary
             }]
         });
-        let mut retained: Vec<_> = self
-            .prefix_items
-            .drain(header_len..split_end)
-            .filter(is_steer)
-            .collect();
-        retained.push(summary_item);
-        self.prefix_items.splice(header_len..header_len, retained);
+        self.trim_history(split_end, Some(summary_item));
         true
     }
 

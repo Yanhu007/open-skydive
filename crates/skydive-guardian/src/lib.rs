@@ -168,6 +168,39 @@ mod tests {
     }
 
     #[test]
+    fn disputed_replay_is_single_use_even_with_a_task_grant_and_never_overrides_a_block() {
+        let mut guardian = GuardianEngine::new();
+        let ctx = ActionContext {
+            target_app: Some("Mail".into()),
+            target_element: Some(sample_node("Send message", "Button", false)),
+            ..ActionContext::default()
+        };
+        let click = CommandBody::Click {
+            button: MouseButton::Left,
+            point: Some(Point::new(321.0, 456.0)),
+        };
+        let (_, first) = guardian.evaluate_and_register(&click, &ctx);
+        guardian
+            .resolve(&first.unwrap(), true, ApprovalScope::Session)
+            .unwrap();
+        for _ in 0..2 {
+            let (decision, id) = guardian.evaluate_disputed_replay(&click, &ctx);
+            assert_eq!(decision.outcome, SafetyOutcome::ConfirmRequired);
+            let id = id.unwrap();
+            let approved = guardian.resolve(&id, true, ApprovalScope::Session).unwrap();
+            assert_eq!(approved.command, click);
+            assert!(guardian.resolve(&id, true, ApprovalScope::Once).is_none());
+        }
+        let protected = ActionContext {
+            target_app: Some("Keychain Access".into()),
+            ..ctx
+        };
+        let (decision, id) = guardian.evaluate_disputed_replay(&click, &protected);
+        assert_eq!(decision.outcome, SafetyOutcome::Blocked);
+        assert!(id.is_none());
+    }
+
+    #[test]
     fn overlay_commands_are_always_allowed_even_on_protected_app() {
         let policy = Tier1Policy::new();
         let ctx = ActionContext {

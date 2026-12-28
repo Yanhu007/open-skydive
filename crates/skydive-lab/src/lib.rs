@@ -533,6 +533,160 @@ mod tests {
             }
         }
 
+        #[derive(Debug)]
+        struct CheckedScript(ScriptedTurnRunner);
+
+        impl skydive_server::TurnRunner for CheckedScript {
+            fn supports_review(&self) -> bool {
+                true
+            }
+            fn stream_turn<'a>(
+                &'a self,
+                prefix: &'a skydive_copilot::ConversationPrefix,
+                tail: &'a skydive_copilot::TemporalVisionBundle,
+                tx: tokio::sync::mpsc::Sender<skydive_copilot::StreamedTurnItem>,
+            ) -> skydive_server::TurnFuture<'a> {
+                self.0.stream_turn(prefix, tail, tx)
+            }
+        }
+
+        struct SecondInputView(Arc<RecordingInjector>);
+        impl ScreenCaptureProvider for SecondInputView {
+            fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+                let mut frame = StaticCapture.capture_display(display_id)?;
+                if self.0.events.lock().unwrap().len() == 2 {
+                    frame.rgba.fill(240);
+                }
+                Ok(frame)
+            }
+        }
+
+        fn repeat_script(disputed: bool, speculative_tail: bool) -> CheckedScript {
+            let key = CommandBody::Press { key: "Down".into() };
+            let done = CommandBody::Done {
+                summary: "Checked".into(),
+            };
+            let mut commands = vec![vec![key.clone()]];
+            if disputed {
+                commands.extend([
+                    vec![done.clone()],
+                    vec![CommandBody::Fail {
+                        reason: "unverified".into(),
+                    }],
+                    vec![CommandBody::Sleep { ms: 20 }],
+                ]);
+            }
+            let mut repeat = vec![key];
+            if speculative_tail {
+                repeat.push(CommandBody::Text {
+                    content: "unapproved tail".into(),
+                });
+            }
+            commands.extend([
+                repeat,
+                vec![done],
+                vec![CommandBody::Done {
+                    summary: "verified".into(),
+                }],
+            ]);
+            CheckedScript(ScriptedTurnRunner::new(commands))
+        }
+
+        #[tokio::test]
+        async fn repeat_confirmation_holds_only_the_replay_and_discards_its_tail() {
+            use skydive_platform::ExecutorEvent;
+            use skydive_proto::{ApprovalScope, SafetyOutcome};
+
+            for (disputed, ask_early, approve) in [
+                (true, false, None),
+                (true, true, None),
+                (true, false, Some(false)),
+                (true, false, Some(true)),
+                (false, true, Some(true)),
+                (false, false, None),
+            ] {
+                let needs_approval = ask_early || (disputed && approve.is_some());
+                let runner = Arc::new(repeat_script(disputed, needs_approval));
+                let (mut client, server) = in_memory_pair(32);
+                let mut actor = SessionActor::new(
+                    SessionConfig::sidecar("replay").with_instant_router(false),
+                    server,
+                    runner,
+                );
+                if ask_early {
+                    actor = actor.with_repeat_confirmation();
+                }
+                let injector = Arc::new(RecordingInjector::default());
+                let mut executor = ClientExecutor::new(
+                    ExecutorConfig::default(),
+                    mapper(),
+                    injector.clone(),
+                    None,
+                    Some(Arc::new(SecondInputView(injector.clone()))),
+                )
+                .with_isolated_desktop();
+                let recoveries = Arc::new(AtomicUsize::new(0));
+                if let Some(approved) = approve {
+                    actor = actor.with_interactive_approvals();
+                    let sender = client.control_sender();
+                    let observed = recoveries.clone();
+                    executor = executor.with_interactive_controls(Arc::new(move |event| {
+                        if let ExecutorEvent::Received(ServerEvent::TelemetryFrame {
+                            outcome_signals,
+                            ..
+                        }) = event
+                            && outcome_signals
+                                .contains(&skydive_proto::OutcomeSignal::RecoveryAction)
+                        {
+                            observed.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if let ExecutorEvent::Received(ServerEvent::ComputerSafetyFinished {
+                            check_id,
+                            outcome: SafetyOutcome::ConfirmRequired,
+                            ..
+                        }) = event
+                        {
+                            sender
+                                .try_send(ClientEvent::ComputerSafetyDecision {
+                                    check_id: check_id.clone(),
+                                    approved,
+                                    scope: ApprovalScope::Once,
+                                })
+                                .unwrap();
+                        }
+                    }));
+                }
+                let task = tokio::spawn(actor.run());
+                client.recv_event().await.unwrap();
+                let outcome = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    executor.run_goal(&mut client, "Navigate the view", ExecutionMode::Act, 8),
+                )
+                .await
+                .unwrap();
+                drop(executor);
+                drop(client);
+                assert!(matches!(
+                    task.await.unwrap(),
+                    Ok(()) | Err(skydive_transport::TransportError::Closed)
+                ));
+                let inputs = injector.events.lock().unwrap().clone();
+                assert_eq!(
+                    recoveries.load(Ordering::Relaxed),
+                    usize::from(disputed && approve == Some(true))
+                );
+                if approve == Some(true) || !needs_approval {
+                    assert_eq!(inputs, ["press(Down)", "press(Down)"]);
+                    assert_eq!(outcome.status, ExecutorStatus::Completed);
+                } else {
+                    assert_eq!(inputs, ["press(Down)"]);
+                    if approve.is_none() {
+                        assert_eq!(outcome.status, ExecutorStatus::NeedsConfirmation);
+                    }
+                }
+            }
+        }
+
         struct MockA11y {
             app: String,
             button: &'static str,

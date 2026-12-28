@@ -2,6 +2,7 @@
 //! mid-flight steering preemption, `nack` -> `inspect` escalation, and `Guardian` approvals.
 
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -174,6 +175,32 @@ fn is_near_duplicate_click(
 /// Normalizes a hotkey sequence to lowercase for same-turn duplicate detection.
 fn normalize_hotkey(keys: &[String]) -> Vec<String> {
     keys.iter().map(|k| k.to_ascii_lowercase()).collect()
+}
+
+// Match the dispatched arguments, not the truncated history line. An
+// implicit pointer or a renumbered AX index cannot identify the same input.
+fn replay_key(command: &CommandBody) -> Option<u64> {
+    let mut hash = DefaultHasher::new();
+    match command {
+        CommandBody::Press { .. } | CommandBody::Hotkey { .. } => {
+            ("key", command.key_chord()?).hash(&mut hash);
+        }
+        CommandBody::Click {
+            button,
+            point: Some(p),
+        } => {
+            (
+                "click",
+                std::mem::discriminant(button),
+                p.x.to_bits(),
+                p.y.to_bits(),
+            )
+                .hash(&mut hash);
+        }
+        CommandBody::Text { content } => ("text", content).hash(&mut hash),
+        _ => return None,
+    }
+    Some(hash.finish())
 }
 
 /// Returns true for hotkeys where consecutive repetition in one turn is legitimate (e.g. undo/redo/zoom/paste/nav).
@@ -408,6 +435,14 @@ enum Activity {
     Input,
 }
 
+#[derive(Debug)]
+struct SentAction {
+    id: String,
+    line: String,
+    evidence: ActionEvidence,
+    replay_key: Option<u64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionState {
     Idle,
@@ -594,6 +629,7 @@ pub struct SessionActor {
     runner: Arc<dyn TurnRunner>,
     guardian: GuardianEngine,
     interactive_approvals: bool,
+    confirm_repeats: bool,
     held_telemetry: Option<ServerEvent>,
     profile: TurnProfile,
     verification: Verification,
@@ -604,12 +640,14 @@ pub struct SessionActor {
     watch_timeouts: u8,
     origin_reference: EditReference,
     idle_rejection: Option<Rejection>,
+    last_sent_input: Option<u64>,
+    uncertain_inputs: Vec<u64>,
     selection: SelectionGuard,
     latest_action_ctx: ActionContext,
     ax_diff_tracker: AxDiffTracker,
     pending_inspect_summary: Option<String>,
     batch_activity: Activity,
-    last_turn_dsl: Vec<(String, String, ActionEvidence)>,
+    last_turn_dsl: Vec<SentAction>,
     unresolved_batch: Option<u64>,
     last_turn_truncated_count: usize,
     total_mutating_actions_emitted: usize,
@@ -640,6 +678,7 @@ impl SessionActor {
             runner,
             guardian: GuardianEngine::new(),
             interactive_approvals: false,
+            confirm_repeats: false,
             held_telemetry: None,
             profile: if std::env::var("SKYDIVE_ADAPTIVE_LOOP").is_ok_and(|v| v == "1") {
                 TurnProfile::Adaptive
@@ -654,6 +693,8 @@ impl SessionActor {
             watch_timeouts: 0,
             origin_reference: EditReference::default(),
             idle_rejection: None,
+            last_sent_input: None,
+            uncertain_inputs: Vec::new(),
             selection: SelectionGuard::default(),
             latest_action_ctx: ActionContext::default(),
             ax_diff_tracker: AxDiffTracker::new(),
@@ -688,6 +729,14 @@ impl SessionActor {
     #[must_use]
     pub const fn with_interactive_approvals(mut self) -> Self {
         self.interactive_approvals = true;
+        self
+    }
+
+    /// A trusted host can also require one-shot consent before an identical
+    /// input on a later batch, even before any disputed completion.
+    #[must_use]
+    pub const fn with_repeat_confirmation(mut self) -> Self {
+        self.confirm_repeats = true;
         self
     }
 
@@ -874,6 +923,8 @@ impl SessionActor {
                     let refresh = self.prev_keyframe.take().is_some() && steer;
                     self.origin_reference = EditReference::default();
                     self.idle_rejection = None;
+                    self.last_sent_input = None;
+                    self.uncertain_inputs.clear();
                     self.verification = Verification::Clear;
                     self.goal_completed = false;
                     self.total_mutating_actions_emitted = 0;
@@ -942,6 +993,7 @@ impl SessionActor {
                         && results.is_empty()
                         && batch_seq < self.batch_seq;
                     if self.state != SessionState::AwaitingResults
+                        || self.guardian.pending_count() != 0
                         || (batch_seq != self.batch_seq && !empty)
                     {
                         tracing::debug!(batch_seq, "ignoring results outside the active batch");
@@ -958,35 +1010,45 @@ impl SessionActor {
                             })
                             .collect();
                         let mut actions = std::mem::take(&mut self.last_turn_dsl);
-                        let missing = actions
-                            .iter()
-                            .filter(|(id, ..)| !results.iter().any(|r| r.command_id == *id))
-                            .count();
+                        let receipt = |id: &str| {
+                            let mut matches = results.iter().filter(|r| r.command_id == id);
+                            let first = matches.next()?;
+                            matches.next().is_none().then_some(first)
+                        };
+                        let missing = actions.iter().filter(|a| receipt(&a.id).is_none()).count();
                         let has_failure = failed_count > 0 || !errors.is_empty() || missing > 0;
+                        // A read can validate the result, but cannot tell us
+                        // whether an earlier failed native call delivered input.
+                        if self.batch_activity == Activity::Input {
+                            self.uncertain_inputs.clear();
+                            if has_failure {
+                                self.last_sent_input = None;
+                            }
+                        }
                         if !has_failure {
                             if self.pending_inspects.is_empty() {
                                 activity = self.batch_activity;
                             }
-                            if let [.., (_, _, evidence), (_, _, last)] = actions.as_mut_slice()
-                                && last.is_enter()
+                            if let [.., prior, last] = actions.as_mut_slice()
+                                && last.evidence.is_enter()
                             {
-                                evidence.mark_submitted();
+                                prior.evidence.mark_submitted();
                             }
-                            prefix.progress.observe_navigation_run(
-                                actions.iter().map(|(_, line, _)| line.as_str()),
-                            );
+                            prefix
+                                .progress
+                                .observe_navigation_run(actions.iter().map(|a| a.line.as_str()));
                             for sequence in actions.windows(3) {
-                                let [(_, chord, _), (_, _, text), (_, submit, _)] = sequence else {
+                                let [chord, text, submit] = sequence else {
                                     continue;
                                 };
                                 if matches!(
-                                    chord.to_ascii_lowercase().as_str(),
+                                    chord.line.to_ascii_lowercase().as_str(),
                                     "hotkey ctrl+l" | "hotkey cmd+l" | "hotkey command+l"
                                 ) && matches!(
-                                    submit.to_ascii_lowercase().as_str(),
+                                    submit.line.to_ascii_lowercase().as_str(),
                                     "press enter" | "press return"
                                 ) {
-                                    prefix.progress.address_submission(*text);
+                                    prefix.progress.address_submission(text.evidence);
                                 }
                             }
                         }
@@ -1021,10 +1083,11 @@ impl SessionActor {
                             let mut aborted = false;
                             let formatted_actions: Vec<String> = actions
                                 .into_iter()
-                                .map(|(id, dsl, evidence)| {
-                                    match results.iter().find(|r| r.command_id == id) {
+                                .map(|action| {
+                                    let dsl = action.line;
+                                    match receipt(&action.id) {
                                         Some(r) if r.ok && r.error.is_none() => {
-                                            prefix.progress.acknowledge(evidence);
+                                            prefix.progress.acknowledge(action.evidence);
                                             if is_save_shortcut(&dsl) {
                                                 prefix.note_save_attempt();
                                             }
@@ -1032,13 +1095,17 @@ impl SessionActor {
                                         }
                                         Some(r) => {
                                             aborted = true;
+                                            self.uncertain_inputs.extend(action.replay_key);
                                             match &r.error {
                                                 Some(err) => format!("{dsl} [FAILED: {err}]"),
                                                 None => format!("{dsl} [FAILED]"),
                                             }
                                         }
                                         None if aborted => format!("{dsl} [SKIPPED]"),
-                                        None => format!("{dsl} [UNKNOWN]"),
+                                        None => {
+                                            self.uncertain_inputs.extend(action.replay_key);
+                                            format!("{dsl} [UNKNOWN]")
+                                        }
                                     }
                                 })
                                 .collect();
@@ -1053,7 +1120,11 @@ impl SessionActor {
                             .target_app
                             .as_deref()
                             .unwrap_or("unknown");
-                        prefix.append_completed_step(app, &summary, settled_in_ms);
+                        if activity == Activity::Input {
+                            prefix.append_input_step(batch_seq, app, &summary, settled_in_ms);
+                        } else {
+                            prefix.append_completed_step(app, &summary, settled_in_ms);
+                        }
                         prefix.compact_if_due(16);
                         if has_failure {
                             self.goal_completed = false;
@@ -1618,6 +1689,7 @@ impl SessionActor {
                 verdict = Some(finding);
                 self.idle_rejection = Some(Rejection {
                     finding,
+                    disputed_input: None,
                     response: None,
                 });
             } else if finding.signal() == OutcomeSignal::ReviewUnavailable {
@@ -1793,6 +1865,7 @@ impl SessionActor {
             worker.spawn(async move { runner.stream_turn(&prefix, &tail, tx).await });
             let mut saw_inspect = false;
             let mut saw_non_inspect = false;
+            let mut safety_boundary = false;
             let mut saw_mutating_action = false;
             let mut observe_first_input = metrics.input_dispatches.is_some();
             let mut passive_wait_sent = false;
@@ -2252,9 +2325,25 @@ impl SessionActor {
                                 continue;
                             }
                         }
-                        let (decision, maybe_check_id) = self
-                            .guardian
-                            .evaluate_and_register(&cmd, &self.latest_action_ctx);
+                        let (decision, maybe_check_id) =
+                            if is_act && self.needs_replay_approval(&cmd, saw_mutating_action) {
+                                self.guardian
+                                    .evaluate_disputed_replay(&cmd, &self.latest_action_ctx)
+                            } else {
+                                self.guardian
+                                    .evaluate_and_register(&cmd, &self.latest_action_ctx)
+                            };
+                        // Interactive telemetry is held until dispatch and discarded
+                        // on decline or cancellation. A headless prompt is not a dispatch.
+                        if replanning
+                            && is_mutating
+                            && (decision.outcome == SafetyOutcome::Allowed
+                                || (self.interactive_approvals
+                                    && decision.outcome == SafetyOutcome::ConfirmRequired))
+                            && !signals.contains(&OutcomeSignal::RecoveryAction)
+                        {
+                            signals.push(OutcomeSignal::RecoveryAction);
+                        }
                         match decision.outcome {
                             SafetyOutcome::Allowed => {
                                 if terminal && can_review && verdict.is_none() {
@@ -2312,11 +2401,6 @@ impl SessionActor {
                                             CommandBody::Drag { from, .. } => Some(*from),
                                             _ => None,
                                         };
-                                    }
-                                    if replanning
-                                        && !signals.contains(&OutcomeSignal::RecoveryAction)
-                                    {
-                                        signals.push(OutcomeSignal::RecoveryAction);
                                     }
                                     mutating_action_count += action_cost;
                                     self.total_mutating_actions_emitted = self
@@ -2423,6 +2507,8 @@ impl SessionActor {
                                 }
                             }
                             SafetyOutcome::Blocked => {
+                                safety_boundary = true;
+                                batch_truncated = true;
                                 self.transport
                                     .send_event(ServerEvent::ComputerSafetyFinished {
                                         check_id: format!("blk-{}", self.command_seq),
@@ -2435,6 +2521,7 @@ impl SessionActor {
                             SafetyOutcome::ConfirmRequired => {
                                 // Even an approved command may change the target. Never play
                                 // speculative lines that arrived behind the approval prompt.
+                                safety_boundary = true;
                                 batch_truncated = true;
                                 let check_id = maybe_check_id
                                     .unwrap_or_else(|| format!("chk-{}", self.batch_seq));
@@ -2601,6 +2688,17 @@ impl SessionActor {
                         }
                         self.idle_rejection = Some(Rejection {
                             finding,
+                            // An inspection can legitimately require the same key.
+                            // Only ask about a delivered action if this host can answer.
+                            // Missing or failed receipts are gated separately.
+                            disputed_input: if self.interactive_approvals
+                                && finding == Finding::Verdict(OutcomeSignal::Unverified)
+                                && matches!(claim, CommandBody::Done { .. })
+                            {
+                                self.last_sent_input
+                            } else {
+                                None
+                            },
                             response: None,
                         });
                     }
@@ -2627,7 +2725,7 @@ impl SessionActor {
                         self.pending_inspect_summary = Some(msg);
                     }
                 }
-            } else {
+            } else if !safety_boundary {
                 // Never release a challenged terminal just because its retry was empty.
                 let awaiting_selection = is_act && self.selection.from_ms.is_some();
                 let repeated_claim =
@@ -2691,6 +2789,16 @@ impl SessionActor {
         Ok(())
     }
 
+    fn needs_replay_approval(&self, command: &CommandBody, within_batch: bool) -> bool {
+        let disputed = self.idle_rejection.as_ref().and_then(|r| r.disputed_input);
+        let prior = self
+            .last_sent_input
+            .filter(|&key| (self.confirm_repeats && !within_batch) || disputed == Some(key));
+        (prior.is_some() || !self.uncertain_inputs.is_empty())
+            && replay_key(command)
+                .is_some_and(|key| prior == Some(key) || self.uncertain_inputs.contains(&key))
+    }
+
     async fn emit_ready_command(
         &mut self,
         cmd: CommandBody,
@@ -2712,15 +2820,21 @@ impl SessionActor {
             self.idle_rejection = None;
         }
         if let Some(line) = compact_dsl_for_history(&cmd) {
+            let replay_key = replay_key(&cmd);
             if cmd.mutates_desktop() {
                 self.batch_activity = Activity::Input;
+                self.last_sent_input = replay_key;
             } else if self.batch_activity == Activity::Idle
                 && matches!(cmd, CommandBody::Inspect | CommandBody::VerifyUia { .. })
             {
                 self.batch_activity = Activity::Inspection;
             }
-            self.last_turn_dsl
-                .push((cmd_id.clone(), line, ActionEvidence::from_command(&cmd)));
+            self.last_turn_dsl.push(SentAction {
+                id: cmd_id.clone(),
+                line,
+                evidence: ActionEvidence::from_command(&cmd),
+                replay_key,
+            });
         }
         if let CommandBody::Label {
             ref title,

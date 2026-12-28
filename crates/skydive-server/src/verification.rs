@@ -276,6 +276,8 @@ pub(super) const fn agrees(command: &CommandBody, result: OutcomeSignal) -> bool
 #[derive(Debug)]
 pub(super) struct Rejection {
     pub finding: Finding,
+    /// A match can require a new approval, never grant one.
+    pub disputed_input: Option<u64>,
     /// Only the first inspection after an acknowledged edit can use its response area.
     pub response: Option<ViewChange>,
 }
@@ -1362,6 +1364,37 @@ mod tests {
             if accept {
                 assert!(!requests[5].to_string().contains("app=Editor"));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_recovery_keeps_the_delivered_step_out_of_independent_review() {
+        let runner = Arc::new(ReviewRunner {
+            turns: ScriptedTurnRunner::new(vec![
+                vec![CommandBody::Press {
+                    key: "PageDown".into(),
+                }],
+                vec![done("checked")],
+                vec![fail("unverified")],
+                vec![CommandBody::Inspect],
+                vec![CommandBody::Sleep { ms: 50 }],
+                vec![CommandBody::Sleep { ms: 50 }],
+                vec![done("checked again")],
+            ]),
+            reports: Mutex::default(),
+            requests: Some(Mutex::default()),
+        });
+        let frames: Vec<_> = (1..=5).map(|stamp| panel(stamp, 0, false)).collect();
+        let (sent, signals, _) = run_frames(runner.clone(), &frames, TurnPolicy::default()).await;
+        assert!(sent.is_empty());
+        assert!(signals.contains(&OutcomeSignal::TerminalHeld));
+        let requests = runner.requests.as_ref().unwrap().lock().unwrap();
+        let receipt = &requests[1]["input"][2];
+        assert!(receipt.to_string().contains("press PageDown"));
+        assert!(!requests[2]["input"].as_array().unwrap().contains(receipt));
+        for request in &requests[3..] {
+            let history = request["input"].as_array().unwrap();
+            assert_eq!(history.iter().filter(|step| *step == receipt).count(), 1);
         }
     }
 

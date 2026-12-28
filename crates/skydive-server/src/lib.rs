@@ -1998,6 +1998,151 @@ mod tests {
             );
         }
 
+        #[tokio::test(start_paused = true)]
+        async fn a_standalone_approval_is_not_an_empty_response_to_retry() {
+            let (mut client, server) = in_memory_pair(16);
+            let confirm = CommandBody::Confirm {
+                reason: "Continue the operation?".into(),
+            };
+            let runner = ScriptedTurnRunner::new(vec![
+                vec![confirm.clone()],
+                vec![CommandBody::Press {
+                    key: "Enter".into(),
+                }],
+            ]);
+            let actor = SessionActor::new(
+                SessionConfig::sidecar("approval").with_instant_router(false),
+                server,
+                Arc::new(runner),
+            )
+            .with_interactive_approvals();
+            let task = tokio::spawn(actor.run());
+            client.send_event(voice_input(false)).await.unwrap();
+            let check_id = loop {
+                match client.recv_event().await.unwrap() {
+                    ServerEvent::ComputerSafetyFinished {
+                        check_id, outcome, ..
+                    } => {
+                        assert_eq!(outcome, SafetyOutcome::ConfirmRequired);
+                        break check_id;
+                    }
+                    ServerEvent::SessionCreated { .. }
+                    | ServerEvent::InputAccepted { .. }
+                    | ServerEvent::ComputerSafetyStarted { .. } => {}
+                    other => panic!("unexpected event: {other:?}"),
+                }
+            };
+            client
+                .send_event(ClientEvent::ComputerCommandResults {
+                    batch_seq: 0,
+                    settled_in_ms: 0,
+                    results: Vec::new(),
+                })
+                .await
+                .unwrap();
+            assert!(
+                timeout(Duration::from_secs(1), client.recv_event())
+                    .await
+                    .is_err()
+            );
+            client
+                .send_event(ClientEvent::ComputerSafetyDecision {
+                    check_id,
+                    approved: true,
+                    scope: ApprovalScope::Once,
+                })
+                .await
+                .unwrap();
+            assert!(matches!(client.recv_event().await,
+                Some(ServerEvent::ComputerCommands { updates, .. })
+                    if updates.len() == 1 && updates[0].command.as_ref() == Some(&confirm)));
+            assert!(matches!(client.recv_event().await,
+                Some(ServerEvent::TelemetryFrame { model_calls, .. }) if model_calls.len() == 1));
+            client.send_event(ClientEvent::SessionStop).await.unwrap();
+            task.await.unwrap().unwrap();
+        }
+
+        #[tokio::test]
+        async fn missing_or_conflicting_receipts_cannot_authorize_repeating_the_input() {
+            use skydive_proto::{CommandExecutionResult, CommandTiming};
+
+            for copies in [0, 2] {
+                let input = CommandBody::Text {
+                    content: "marker".into(),
+                };
+                let (mut client, server) = in_memory_pair(16);
+                let runner = ScriptedTurnRunner::new(vec![
+                    vec![input.clone()],
+                    vec![CommandBody::Sleep { ms: 30 }],
+                    vec![
+                        input,
+                        CommandBody::Press {
+                            key: "Enter".into(),
+                        },
+                    ],
+                ]);
+                let actor = SessionActor::new(
+                    SessionConfig::sidecar("uncertain").with_instant_router(false),
+                    server,
+                    Arc::new(runner),
+                );
+                let task = tokio::spawn(actor.run());
+                client.send_event(voice_input(false)).await.unwrap();
+                let mut results = Vec::new();
+                let mut sent = Vec::new();
+                loop {
+                    match client.recv_event().await.unwrap() {
+                        ServerEvent::ComputerCommands { batch_seq, updates } => {
+                            for update in updates {
+                                sent.extend(update.command);
+                                for _ in 0..if batch_seq == 1 { copies } else { 1 } {
+                                    results.push(CommandExecutionResult {
+                                        command_id: update.id.clone(),
+                                        ok: true,
+                                        error: None,
+                                        snapped_point: None,
+                                        tracked_target: None,
+                                        drag_feedback: None,
+                                        timing: CommandTiming::default(),
+                                    });
+                                }
+                            }
+                        }
+                        ServerEvent::TelemetryFrame { frame_id, .. } => {
+                            assert!(frame_id < 3, "retry should have been held");
+                            client
+                                .send_event(ClientEvent::ComputerCommandResults {
+                                    batch_seq: frame_id,
+                                    settled_in_ms: 1,
+                                    results: std::mem::take(&mut results),
+                                })
+                                .await
+                                .unwrap();
+                        }
+                        ServerEvent::ComputerSafetyFinished {
+                            outcome,
+                            explanation,
+                            ..
+                        } => {
+                            assert_eq!(outcome, SafetyOutcome::ConfirmRequired);
+                            assert!(!explanation.contains("marker"));
+                            break;
+                        }
+                        ServerEvent::SessionCreated { .. }
+                        | ServerEvent::InputAccepted { .. }
+                        | ServerEvent::ComputerSafetyStarted { .. } => {}
+                        other => panic!("unexpected event: {other:?}"),
+                    }
+                }
+                assert!(matches!(
+                    sent.as_slice(),
+                    [CommandBody::Text { .. }, CommandBody::Sleep { .. }]
+                ));
+                client.send_event(ClientEvent::SessionStop).await.unwrap();
+                task.await.unwrap().unwrap();
+            }
+        }
+
         #[tokio::test]
         async fn barge_in_retires_a_blocked_stream_and_its_pending_approval() {
             let (runner, mut turns) = mpsc::unbounded_channel();

@@ -157,6 +157,8 @@ pub(super) struct Decision {
     pub crop: bool,
     pub result_visible: bool,
     pub batch_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acknowledged_input_batch: Option<u64>,
     pub done: bool,
     pub dispatched_inputs: Vec<&'static str>,
     pub applied_inputs: Vec<&'static str>,
@@ -192,6 +194,7 @@ impl Decision {
             crop: tail.cursor_crop_2x_webp.is_some(),
             result_visible: has_confirmation(frame),
             batch_seq: None,
+            acknowledged_input_batch: prefix.acknowledged_input_batch(),
             done: false,
             dispatched_inputs: Vec::new(),
             applied_inputs: Vec::new(),

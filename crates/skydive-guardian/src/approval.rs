@@ -6,6 +6,8 @@ use skydive_proto::{ApprovalScope, CommandBody, SafetyOutcome};
 
 use crate::policy::{ActionContext, GuardianDecision, Tier1Policy};
 
+const CONFIRM_REPLAY: &str = "confirm.disputed_replay";
+
 /// Record of a pending human/host approval check.
 #[derive(Debug, Clone)]
 pub struct PendingApproval {
@@ -58,6 +60,24 @@ impl GuardianEngine {
         command: &CommandBody,
         ctx: &ActionContext,
     ) -> (GuardianDecision, Option<String>) {
+        self.evaluate(command, ctx, false)
+    }
+
+    /// A task grant can never resolve ambiguity over a second delivery.
+    pub fn evaluate_disputed_replay(
+        &mut self,
+        command: &CommandBody,
+        ctx: &ActionContext,
+    ) -> (GuardianDecision, Option<String>) {
+        self.evaluate(command, ctx, true)
+    }
+
+    fn evaluate(
+        &mut self,
+        command: &CommandBody,
+        ctx: &ActionContext,
+        disputed: bool,
+    ) -> (GuardianDecision, Option<String>) {
         let mut decision = self.policy.evaluate(command, ctx);
 
         if decision.outcome == SafetyOutcome::Allowed
@@ -96,6 +116,30 @@ impl GuardianEngine {
             }
         }
 
+        if disputed
+            && matches!(
+                decision.outcome,
+                SafetyOutcome::Allowed | SafetyOutcome::ConfirmRequired
+            )
+        {
+            let kind = match command {
+                CommandBody::Click { .. } => "click",
+                CommandBody::Press { .. } | CommandBody::Hotkey { .. } => "key action",
+                CommandBody::Text { .. } => "text input",
+                _ => "input",
+            };
+            let separator = if decision.explanation.is_empty() {
+                ""
+            } else {
+                " "
+            };
+            decision.explanation = format!(
+                "{}{separator}This {kind} was already sent. Repeat it once? Approval applies only to this action.",
+                decision.explanation
+            );
+            decision.outcome = SafetyOutcome::ConfirmRequired;
+            decision.rule_id = CONFIRM_REPLAY;
+        }
         if decision.outcome == SafetyOutcome::ConfirmRequired {
             let grant_key = (
                 decision.rule_id.to_owned(),
@@ -134,7 +178,7 @@ impl GuardianEngine {
         scope: ApprovalScope,
     ) -> Option<PendingApproval> {
         let pending = self.pending.remove(check_id)?;
-        if approved && scope == ApprovalScope::Session {
+        if approved && scope == ApprovalScope::Session && pending.rule_id != CONFIRM_REPLAY {
             if pending.rule_id == "confirm.first_time_app_access"
                 && let Some(app) = &pending.target_app
             {

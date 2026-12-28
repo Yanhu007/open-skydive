@@ -1013,6 +1013,11 @@ mod tests {
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].request_index, 3);
         assert_eq!(Some(checks[0].batch_seq), sample.decisions[2].batch_seq);
+        assert_eq!(
+            sample.decisions[2].acknowledged_input_batch,
+            sample.decisions[1].batch_seq
+        );
+        assert_eq!(sample.decisions[3].acknowledged_input_batch, None);
         assert_eq!(checks[0].verdict, skydive_proto::OutcomeSignal::Verified);
         assert_eq!(
             checks[0].terminal,
