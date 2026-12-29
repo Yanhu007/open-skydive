@@ -449,6 +449,74 @@ mod tests {
     }
 
     #[test]
+    fn capture_ring_yields_until_all_direct_reads_finish_even_on_error() {
+        use std::sync::{Arc, Mutex, mpsc};
+
+        struct Source {
+            entered: mpsc::Sender<u16>,
+            release: [Mutex<mpsc::Receiver<()>>; 2],
+            ticks: mpsc::Sender<()>,
+        }
+
+        impl ScreenCaptureProvider for Source {
+            fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+                if display_id != 0 {
+                    return self.capture_fresh(display_id);
+                }
+                self.ticks.send(()).unwrap();
+                Ok(CapturedRgbaFrame {
+                    capture_ntp_ms: current_unix_ms(),
+                    display_id,
+                    width: 1,
+                    height: 1,
+                    rgba: vec![255; 4],
+                })
+            }
+
+            fn capture_fresh(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+                self.entered.send(display_id).unwrap();
+                self.release[usize::from(display_id)]
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap();
+                Err(PlatformError::Capture("read failed".into()))
+            }
+        }
+
+        let (entered, reads) = mpsc::channel();
+        let (ticks, background) = mpsc::channel();
+        let (first, primary) = mpsc::channel();
+        let (last, secondary) = mpsc::channel();
+        let source = Source {
+            entered,
+            release: [Mutex::new(primary), Mutex::new(secondary)],
+            ticks,
+        };
+        let ring = PersistentCaptureRing::start(Arc::new(source), 0, 500).unwrap();
+        let limit = Duration::from_secs(2);
+        background.recv_timeout(limit).unwrap(); // synchronous prime
+        background.recv_timeout(limit).unwrap(); // worker is running
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| ring.capture_fresh(0));
+            assert_eq!(reads.recv_timeout(limit).unwrap(), 0);
+            let b = scope.spawn(|| ring.capture_display(1));
+            assert_eq!(reads.recv_timeout(limit).unwrap(), 1);
+            first.send(()).unwrap();
+            assert!(a.join().unwrap().is_err());
+            assert_eq!(ring.capture_display(0).unwrap().display_id, 0);
+            // One background read may already have crossed the admission check.
+            let _ = background.try_iter().count();
+            let overtook = background.recv_timeout(Duration::from_millis(60)).is_ok()
+                && background.recv_timeout(Duration::from_millis(60)).is_ok();
+            last.send(()).unwrap();
+            assert!(b.join().unwrap().is_err());
+            assert!(!overtook, "background polls bypassed a waiting direct read");
+            background.recv_timeout(limit).unwrap();
+        });
+    }
+
+    #[test]
     fn live_coordinate_mapper_refreshes_on_display_reconfiguration() {
         let live = LiveCoordinateMapper::new(vec![DisplayInfo {
             id: 0,

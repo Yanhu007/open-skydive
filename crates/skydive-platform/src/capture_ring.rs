@@ -1,6 +1,6 @@
 //! Persistent 30 fps zero-cold-start screen capture ring buffer.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -8,12 +8,21 @@ use std::time::{Duration, Instant};
 use crate::capture::CapturedRgbaFrame;
 use crate::traits::{PlatformError, ScreenCaptureProvider};
 
+struct DirectRead<'a>(&'a AtomicUsize);
+
+impl Drop for DirectRead<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// Background 30 fps capture ring serving instant (`0–4 ms`) latest frames without cold-start delay.
 pub struct PersistentCaptureRing {
     source: Arc<dyn ScreenCaptureProvider>,
     display_id: u16,
     latest: Arc<RwLock<Option<CapturedRgbaFrame>>>,
     frames_captured: Arc<AtomicU64>,
+    direct_reads: Arc<AtomicUsize>,
     stop_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -40,6 +49,7 @@ impl PersistentCaptureRing {
         let interval = Duration::from_millis((1_000 / u64::from(target_fps.max(1))).max(1));
         let latest = Arc::new(RwLock::new(None));
         let frames_captured = Arc::new(AtomicU64::new(0));
+        let direct_reads = Arc::new(AtomicUsize::new(0));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         // Prime the ring synchronously so the very first caller observes zero cold start.
@@ -53,6 +63,7 @@ impl PersistentCaptureRing {
         let latest_bg = Arc::clone(&latest);
         let source = Arc::clone(&provider);
         let counter_bg = Arc::clone(&frames_captured);
+        let direct_bg = Arc::clone(&direct_reads);
         let stop_bg = Arc::clone(&stop_flag);
 
         let worker = thread::Builder::new()
@@ -60,7 +71,11 @@ impl PersistentCaptureRing {
             .spawn(move || {
                 while !stop_bg.load(Ordering::Acquire) {
                     let tick = Instant::now();
-                    if let Ok(frame) = provider.capture_display(display_id) {
+                    // A slow serial provider can exceed the tick and immediately
+                    // reacquire its lock ahead of every waiting fresh pull.
+                    if direct_bg.load(Ordering::Acquire) == 0
+                        && let Ok(frame) = provider.capture_display(display_id)
+                    {
                         if let Ok(mut guard) = latest_bg.write() {
                             *guard = Some(frame);
                         }
@@ -79,9 +94,15 @@ impl PersistentCaptureRing {
             display_id,
             latest,
             frames_captured,
+            direct_reads,
             stop_flag,
             worker: Some(worker),
         })
+    }
+
+    fn begin_direct_read(&self) -> DirectRead<'_> {
+        self.direct_reads.fetch_add(1, Ordering::AcqRel);
+        DirectRead(&self.direct_reads)
     }
 
     /// Returns the most recent captured frame in `< 0.5 ms`.
@@ -98,6 +119,7 @@ impl PersistentCaptureRing {
 impl ScreenCaptureProvider for PersistentCaptureRing {
     fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
         if display_id != self.display_id {
+            let _priority = self.begin_direct_read();
             return self.source.capture_display(display_id);
         }
         self.latest_frame()
@@ -105,6 +127,7 @@ impl ScreenCaptureProvider for PersistentCaptureRing {
     }
 
     fn capture_fresh(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+        let _priority = self.begin_direct_read();
         self.source.capture_fresh(display_id)
     }
 }
