@@ -8,7 +8,9 @@ This lightweight Python adapter lets you benchmark `open-skydive` (`skydive-serv
 
 **OSWorld-Verified / WAA convergence closed on 2026-12-27.** The retained
 [policy A](baseline.json) is a reference for both suites, not a launch plan.
-See the [results and stop decision](../../docs/design/evaluation-and-benchmarks.md#6-osworld-and-waa-closeout).
+See the [full-run history](../../docs/design/evaluation-and-benchmarks.md#7-full-run-history)
+for single-run comparisons and the [stop decision](../../docs/design/evaluation-and-benchmarks.md#6-osworld-and-waa-closeout)
+for the earlier targeted experiments.
 
 ## Quick Start
 

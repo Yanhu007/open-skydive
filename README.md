@@ -142,6 +142,9 @@ cargo run -p skydive-desktop --bin skydive-desktop -- --goal "Open Calculator an
 
 ## Evaluation & Recorded Baselines (`skydive-lab`)
 
+See the [OSWorld and WAA full-run history](./docs/design/evaluation-and-benchmarks.md#7-full-run-history)
+for results on the 360 non-Drive OSWorld tasks and 154 WAA tasks, separate from the smaller suites below.
+
 ```powershell
 # 6 deterministic OS acceptance benchmarks
 cargo run -p skydive-lab --bin skydive-lab
