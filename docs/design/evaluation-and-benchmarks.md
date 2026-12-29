@@ -1,9 +1,8 @@
 # Community Computer Use Evaluation & `skydive-lab` Integration Plan
 
-<!-- Original baselines: 2026-12-18; OSWorld and WAA closeout: 2026-12-27 -->
-
-> **Targeted OSWorld and WAA experiments are closed.** See the [final policy and results](#6-osworld-and-waa-closeout).
-> The original full runs in section 5 and the later cross-run coverage figures are different measurements.
+> **[Compare full OSWorld and WAA runs](#7-full-run-history)** on fixed task lists.
+> The [targeted experiment closeout](#6-osworld-and-waa-closeout) reports historical
+> best scores across attempts, not single-run performance.
 
 ## 1. Four-Tier Community Evaluation Taxonomy
 
@@ -138,7 +137,7 @@ Code Change
 
 | Suite | Scope | Result | Key Metrics |
 | --- | --- | --- | --- |
-| **G3. `WAA 154` (full 154 tasks, converged)** | All 154 Windows 11 tasks across 12 domains (`1280×800`, `max_steps=30`, `OpenSkydiveOSWorldAgent` + `skydive-server` on Azure `Standard_D8s_v5` KVM, full `trace.jsonl` + `replay.html`) | **`55 / 154` (`35.71% Pass@1`)** (improved from `46 / 154 = 29.87%` Pass-1 after installing LibreOffice 26.8 + Chrome 136+ `--user-data-dir` CDP fix) | `settings` 5/5 (100%), `notepad` 2/2 (100%), `windows_calc` 2/3 (66.7%), `file_explorer` 12/19 (63.2%), `msedge` 6/13 (46.2%), `vs_code` 10/24 (41.7%), `microsoft_paint` 1/3 (33.3%), `chrome` 5/17 (29.4%, up from 1/17), `vlc` 6/21 (28.6%), `clock` 1/4 (25.0%), `libreoffice_writer` 3/19 (15.8%, up from 0/19), `libreoffice_calc` 2/24 (8.3%, up from 0/24) |
+| **G3. `WAA 154`** | All 154 Windows 11 tasks across 12 domains (`1280×800`, `max_steps=30`, `OpenSkydiveOSWorldAgent` + `skydive-server` on Azure `Standard_D8s_v5` KVM, full `trace.jsonl` + `replay.html`) | **First full pass: `46 / 154` (`29.87%`).** After installing LibreOffice 26.8 and fixing Chrome 136+ CDP with `--user-data-dir`, retesting 60 tasks brought the combined result to `55 / 154` (`35.71%`), not a fresh Pass@1. | After repairs: `settings` 5/5 (100%), `notepad` 2/2 (100%), `windows_calc` 2/3 (66.7%), `file_explorer` 12/19 (63.2%), `msedge` 6/13 (46.2%), `vs_code` 10/24 (41.7%), `microsoft_paint` 1/3 (33.3%), `chrome` 5/17 (29.4%, up from 1/17), `vlc` 6/21 (28.6%), `clock` 1/4 (25.0%), `libreoffice_writer` 3/19 (15.8%, up from 0/19), `libreoffice_calc` 2/24 (8.3%, up from 0/24) |
 
 ## 6. OSWorld and WAA closeout
 
@@ -191,8 +190,8 @@ is a separate Windows VM suite, not the 15-task local harness.
 On the 360-task subset, **312/360 (86.67%)** earned full credit at least
 once. The 12 partial scores add about 11.24 points, giving **89.79%** of
 available points across attempts. The unscored task remains in the denominator.
-This is **not** a leaderboard submission or a single-run score. Earlier passes
-were not systematically retested. Current full-suite Pass@1 is unknown.
+This is **not** a leaderboard submission or a single-run score. The snapshot
+predates the [separate full run of `4159b98`](#7-full-run-history).
 
 The final 97-task audit retained seven previously solved controls. The other
 **90** (56 OSWorld, 34 WAA) comprise 24 confirmed delivery gaps, 30 with
@@ -201,3 +200,43 @@ dependency blockers and eight exclusions. For example, both platforms missed
 required pivot tables, while a notebook reference included docstrings the task
 asked to omit. These diagnoses explain different failure modes; none changes
 an official score.
+
+## 7. Full-run history
+
+Append one row per suite for each completed full run. Compare the same **360
+OSWorld-Verified tasks without Google Drive** and **154 Windows Agent Arena
+tasks**. Keep small suites, targeted retests and best-of-run combinations out
+of this table.
+
+| Reported (UTC+8) | Suite | Build / step cap | Full / tasks | Full rate (vs first) | Points | Credit rate (vs first) | Scored / unscored | Scored only: full rate / mean |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2026-12-17 | WAA | `439b095` / 30 | 46/154 | 29.87% | 46.0000 | 29.87% | — | — |
+| 2026-12-18 | OSWorld | Mixed / 30 | 180/360 | 50.00% | 184.8611 | 51.35% | — | — |
+| 2026-12-28 | WAA | `4159b98` / 50 | 82/154 (+36) | **53.25% (+23.38 pp)** | 85.2522 | **55.36% (+25.49 pp)** | 146 / 8 | 56.16% / 58.39% |
+| 2026-12-29 | OSWorld | `4159b98` / 50 | 234/360 (+54) | **65.00% (+15.00 pp)** | 245.0675 | **68.07% (+16.72 pp)** | 339 / 21 | 69.03% / 72.29% |
+
+**Full rate** counts only scores of 1. **Credit rate** includes fractional
+points. Both divide by the entire task list, so they are lower bounds when
+scores are missing. Changes use unrounded results from the first full run of
+each suite and are in percentage points (pp). The last column uses only valid
+scores. A dash means the original report did not separate missing scores from
+zeros on the same basis.
+
+**First runs.** The original OSWorld report covered 368 tasks: 180 full
+(48.91%) and 184.8611 points (50.23%), summed across domains. All eight Drive
+tasks were blocked, so removing them changes only the denominator. The blocked
+Scholar task stays in the 360. The server changed from `439b095` to a patched
+`7c3fad9` mid-run. WAA's later 55/154 combined result reused 94 tasks; compared
+with that snapshot, `4159b98` earned 27 more full scores (+17.53 pp). The
+environment and step cap changed, so the gains cannot be attributed to code alone.
+
+**`4159b98` (`full-a-4159b98`).** The separately approved run used
+[policy A](../../benchmarks/osworld_adapter/baseline.json) once per task, with
+no retries or prior scores. All 514 tasks were accounted for, 485 with valid
+scores. Unscored tasks stayed blank.
+
+- **OSWorld:** 12 partial and 93 zero scores. Of 21 unscored tasks, 17 were
+  interrupted, two had evaluator errors, one was blocked and task 100 lacked
+  its final screenshot. The continuation ran only tasks 101–360.
+- **WAA:** 5 partial and 59 zero scores. Of 8 unscored tasks, five were
+  interrupted, one had an evaluator error and two were blocked.
