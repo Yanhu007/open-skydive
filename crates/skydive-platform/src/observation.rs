@@ -22,7 +22,7 @@ use crate::secure_mask::{
     evaluate_snapshot_privacy,
 };
 use crate::settlement::SettlementDetector;
-use crate::traits::{AccessibilityProvider, PlatformError, ScreenCaptureProvider};
+use crate::traits::{AccessibilityId, AccessibilityProvider, PlatformError, ScreenCaptureProvider};
 use crate::visual_control::{
     MAX_GAP_MS, MAX_POINTER_AGE_MS, PendingTracks, TRACK_POLL, TargetTrack,
 };
@@ -30,6 +30,151 @@ use crate::visual_control::{
 const PREVIEW_EDGE: u32 = 320;
 const PULL_TIMEOUT: Duration = Duration::from_secs(1);
 const MOTION_POLL: Duration = Duration::from_millis(200);
+
+struct Sample {
+    frame: CapturedRgbaFrame,
+    activity: Option<WindowActivity>,
+}
+
+struct WindowActivity {
+    window: AccessibilityId,
+    busy: Option<bool>,
+}
+
+impl WindowActivity {
+    fn read(
+        provider: &dyn AccessibilityProvider,
+        window: AccessibilityId,
+    ) -> Result<Self, PlatformError> {
+        let busy = provider.button_window_busy(&window)?;
+        Ok(Self { window, busy })
+    }
+}
+
+#[derive(Default)]
+enum ActivityFence {
+    #[default]
+    Unbound,
+    Busy(Arc<AccessibilityId>),
+    JustCleared(Arc<AccessibilityId>),
+    Settling(Arc<AccessibilityId>),
+}
+
+impl ActivityFence {
+    async fn start(scope: &CaptureScope, watch: bool) -> Result<Self, PlatformError> {
+        let mut fence = Self::default();
+        // A short busy signal can disappear during the first full capture.
+        if watch && let Some(provider) = scope.accessibility.clone() {
+            let first = blocking_read(move || match provider.foreground_window_identity() {
+                Ok(window) => WindowActivity::read(provider.as_ref(), window).map(Some),
+                Err(PlatformError::Unsupported(_)) => Ok(None),
+                Err(err) => Err(err),
+            })
+            .await?;
+            fence.hold(first)?;
+        }
+        Ok(fence)
+    }
+
+    fn delay(&self, interval: Duration, previous: Instant) -> Duration {
+        match self {
+            // The capture timestamp must advance past the idle report.
+            Self::JustCleared(_) => Duration::from_millis(1),
+            Self::Busy(_) | Self::Settling(_) => interval.saturating_sub(previous.elapsed()),
+            // Crediting read time unconditionally can settle on a transient result.
+            Self::Unbound => interval,
+        }
+    }
+
+    // Busy is a veto, not evidence of success. Once it is reported, only
+    // explicit idle on the same window can start a new stability interval.
+    fn hold(&mut self, activity: Option<WindowActivity>) -> Result<bool, PlatformError> {
+        match self {
+            Self::Unbound => {
+                if let Some(WindowActivity {
+                    window,
+                    busy: Some(true),
+                }) = activity
+                {
+                    *self = Self::Busy(Arc::new(window));
+                }
+            }
+            Self::Busy(window) | Self::JustCleared(window) | Self::Settling(window) => {
+                let current = activity.ok_or(PlatformError::WindowChanged)?;
+                if current.window != **window {
+                    return Err(PlatformError::WindowChanged);
+                }
+                *self = if current.busy == Some(false) {
+                    Self::Settling(window.clone())
+                } else {
+                    Self::Busy(window.clone())
+                };
+            }
+        }
+        Ok(matches!(self, Self::Busy(_)))
+    }
+
+    async fn sample(
+        &mut self,
+        scope: &CaptureScope,
+        watch: bool,
+        after: &mut u64,
+        detector: &mut SettlementDetector,
+        forced: bool,
+    ) -> Result<Option<CapturedRgbaFrame>, PlatformError> {
+        // Do not capture pixels we cannot use. Never treat a cached image
+        // from before the idle report as a post-idle sample.
+        if let Self::Busy(window) = self {
+            if forced {
+                return Err(PlatformError::Capture(
+                    "no post-idle observation before the deadline".into(),
+                ));
+            }
+            let original = window.clone();
+            let provider = scope
+                .accessibility
+                .clone()
+                .ok_or(PlatformError::WindowChanged)?;
+            let busy = blocking_read(move || provider.button_window_busy(&original)).await?;
+            if busy == Some(false) {
+                *after = (*after).max(current_unix_ms());
+                *self = Self::JustCleared(window.clone());
+            }
+            return Ok(None);
+        }
+        let fresh = forced || matches!(self, Self::JustCleared(_));
+        let sample = scope.sample_window(fresh, watch).await?;
+        if self.hold(sample.activity)? {
+            if forced {
+                return Err(PlatformError::Capture(
+                    "window did not finish processing before the observation deadline".into(),
+                ));
+            }
+            detector.reset_wait();
+            *after = (*after).max(sample.frame.capture_ntp_ms);
+            return Ok(None);
+        }
+        if sample.frame.capture_ntp_ms <= *after {
+            if forced {
+                return Err(PlatformError::Capture(
+                    "no fresh frame after input; refusing to reuse a cached observation".into(),
+                ));
+            }
+            return Ok(None);
+        }
+        *after = sample.frame.capture_ntp_ms;
+        Ok(Some(sample.frame))
+    }
+}
+
+async fn blocking_read<T: Send + 'static>(
+    read: impl FnOnce() -> Result<T, PlatformError> + Send + 'static,
+) -> Result<T, PlatformError> {
+    tokio::time::timeout(PULL_TIMEOUT, tokio::task::spawn_blocking(read))
+        .await
+        .map_err(|_| PlatformError::Capture("observation capture timed out".into()))?
+        .map_err(|err| PlatformError::Capture(format!("capture worker failed: {err}")))?
+}
 
 #[derive(Clone)]
 pub(crate) struct CaptureScope {
@@ -45,6 +190,10 @@ pub(crate) struct CaptureScope {
 
 impl CaptureScope {
     pub fn read(&self, fresh: bool) -> Result<CapturedRgbaFrame, PlatformError> {
+        Ok(self.read_sample(fresh, false)?.frame)
+    }
+
+    fn read_sample(&self, fresh: bool, watch_activity: bool) -> Result<Sample, PlatformError> {
         let mut frame = if fresh {
             self.source.capture_fresh(self.display_id)?
         } else {
@@ -69,6 +218,7 @@ impl CaptureScope {
         {
             return Err(PlatformError::StaleTarget);
         }
+        let mut activity = None;
         let privacy = if let Some(window) = &self.button_window {
             let snapshot = window.inspect(self.accessibility.as_deref(), self.generation)?;
             evaluate_snapshot_privacy(
@@ -76,6 +226,24 @@ impl CaptureScope {
                 &snapshot,
                 crate::input_guards::is_os_secure_input_enabled(),
             )
+        } else if watch_activity && let Some(provider) = self.accessibility.as_deref() {
+            match provider.inspect_button_window() {
+                Ok((snapshot, window)) => {
+                    let privacy = evaluate_snapshot_privacy(
+                        &self.policy,
+                        &snapshot,
+                        crate::input_guards::is_os_secure_input_enabled(),
+                    );
+                    if matches!(privacy, FramePrivacyVerdict::Allow { .. }) {
+                        activity = Some(WindowActivity::read(provider, window)?);
+                    }
+                    privacy
+                }
+                Err(PlatformError::Unsupported(_)) => {
+                    evaluate_frame_privacy(&self.policy, Some(provider))
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             evaluate_frame_privacy(&self.policy, self.accessibility.as_deref())
         };
@@ -88,20 +256,22 @@ impl CaptureScope {
                 private_keep_rect,
             } => {
                 apply_privacy_masks_rgba(&mut frame, self.display, &mask_rects, private_keep_rect);
-                Ok(frame)
+                Ok(Sample { frame, activity })
             }
         }
     }
 
     pub async fn sample(&self, fresh: bool) -> Result<CapturedRgbaFrame, PlatformError> {
+        Ok(self.sample_window(fresh, false).await?.frame)
+    }
+
+    async fn sample_window(
+        &self,
+        fresh: bool,
+        watch_activity: bool,
+    ) -> Result<Sample, PlatformError> {
         let scope = self.clone();
-        tokio::time::timeout(
-            PULL_TIMEOUT,
-            tokio::task::spawn_blocking(move || scope.read(fresh)),
-        )
-        .await
-        .map_err(|_| PlatformError::Capture("observation capture timed out".into()))?
-        .map_err(|err| PlatformError::Capture(format!("capture worker failed: {err}")))?
+        blocking_read(move || scope.read_sample(fresh, watch_activity)).await
     }
 }
 
@@ -239,6 +409,7 @@ pub(crate) struct Evidence {
     pub track_motion: bool,
     pub capture_ms: u32,
     pub passive_wait: Option<PassiveWaitTiming>,
+    activity: ActivityFence,
 }
 
 /// Sample the gap between decisions, not just the few polls after injection.
@@ -486,12 +657,21 @@ pub(crate) fn motion_previews(
 
 #[derive(Clone, Copy)]
 pub(crate) enum ObserveUntil {
+    Refresh,
     Settled,
     Activation,
     IdleWait(Duration),
 }
 
 impl ObserveUntil {
+    fn watch_activity(self, scope: &CaptureScope, config: &crate::ExecutorConfig) -> bool {
+        config.watch_window_activity
+            && matches!(self, Self::Settled | Self::Activation)
+            && scope.button_window.is_none()
+            && scope.policy.private_target_app.is_none()
+            && !config.visual_control
+    }
+
     fn passive_timing(
         self,
         budget: Duration,
@@ -526,6 +706,7 @@ pub(crate) struct Observation {
     pub generation: u64,
     pub started: Instant,
     scope: CaptureScope,
+    watch_activity: bool,
 }
 
 impl Observation {
@@ -545,9 +726,10 @@ impl Observation {
         let max_wait = Duration::from_millis(config.max_settle_wait_ms);
         let initial = Duration::from_millis(config.initial_settle_wait_ms);
         let poll = Duration::from_millis(config.settle_poll_interval_ms.max(1));
+        let watch_activity = until.watch_activity(&scope, config);
         let deadline = match until {
             ObserveUntil::IdleWait(wait) => wait.max(poll).min(max_wait),
-            ObserveUntil::Settled | ObserveUntil::Activation => max_wait,
+            ObserveUntil::Refresh | ObserveUntil::Settled | ObserveUntil::Activation => max_wait,
         };
         worker.spawn(async move {
             let mut detector = SettlementDetector::default();
@@ -557,26 +739,23 @@ impl Observation {
             let mut last = after;
             let mut motion = Vec::new();
             let mut saw_change = false;
-            let mut delay = initial.min(poll);
+            let mut activity = ActivityFence::start(&capture, watch_activity).await?;
+            let mut interval = initial.min(poll);
+            let mut tick = started;
             loop {
                 let remaining = deadline.saturating_sub(started.elapsed());
+                let delay = activity.delay(interval, tick);
                 let _ = tokio::time::timeout(delay.min(remaining), wakeup.notified()).await;
                 let forced = started.elapsed() >= deadline;
-                let read_start = Instant::now();
-                let frame = capture.sample(forced).await?;
-                let capture_ms =
-                    u32::try_from(read_start.elapsed().as_millis()).unwrap_or(u32::MAX);
-                if frame.capture_ntp_ms <= last {
-                    if forced {
-                        return Err(PlatformError::Capture(
-                            "no fresh frame after input; refusing to reuse a cached observation"
-                                .into(),
-                        ));
-                    }
-                    delay = poll;
+                tick = Instant::now();
+                let Some(frame) = activity
+                    .sample(&capture, watch_activity, &mut last, &mut detector, forced)
+                    .await?
+                else {
+                    interval = poll;
                     continue;
-                }
-                last = frame.capture_ntp_ms;
+                };
+                let capture_ms = u32::try_from(tick.elapsed().as_millis()).unwrap_or(u32::MAX);
                 let small = thumbnail(&frame);
                 let diff = detector.push_rgba_frame(
                     small.width as usize,
@@ -588,10 +767,16 @@ impl Observation {
                     signal.notify_one();
                     saw_change = true;
                 }
+                if forced && !matches!(activity, ActivityFence::Unbound) && !diff.settled {
+                    return Err(PlatformError::Capture(
+                        "no stable frames after the window became idle".into(),
+                    ));
+                }
                 if forced
                     || (diff.settled
                         && started.elapsed() >= initial
-                        && (saw_change || matches!(until, ObserveUntil::Settled)))
+                        && (saw_change
+                            || matches!(until, ObserveUntil::Settled | ObserveUntil::Refresh)))
                 {
                     // Do not attach a duplicate of the final settled frame.
                     if motion
@@ -606,6 +791,7 @@ impl Observation {
                         track_motion: saw_change || matches!(until, ObserveUntil::IdleWait(_)),
                         capture_ms,
                         passive_wait: until.passive_timing(deadline, started.elapsed(), forced),
+                        activity,
                     });
                 }
                 if novel {
@@ -613,9 +799,9 @@ impl Observation {
                         motion.remove(0);
                     }
                     motion.push(small);
-                    delay = poll;
+                    interval = poll;
                 } else {
-                    delay = (delay.max(poll) * 2).min(poll * 4);
+                    interval = (interval.max(poll) * 2).min(poll * 4);
                 }
             }
         });
@@ -626,6 +812,7 @@ impl Observation {
             generation: scope.generation,
             started,
             scope,
+            watch_activity,
         }
     }
 
@@ -667,7 +854,13 @@ impl Observation {
         // The model may have kept generating long after we observed settlement.
         if current_unix_ms().saturating_sub(observed.current.capture_ntp_ms) > 150 {
             let started = Instant::now();
-            let latest = self.scope.sample(true).await?;
+            let sample = self.scope.sample_window(true, self.watch_activity).await?;
+            if observed.activity.hold(sample.activity)? {
+                return Err(PlatformError::Capture(
+                    "window still processing during post-stream refresh".into(),
+                ));
+            }
+            let latest = sample.frame;
             if latest.capture_ntp_ms <= observed.current.capture_ntp_ms {
                 return Err(PlatformError::Capture(
                     "post-stream frame was not refreshed".into(),

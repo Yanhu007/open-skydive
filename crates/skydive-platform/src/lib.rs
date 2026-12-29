@@ -318,6 +318,37 @@ mod tests {
         assert_eq!(&crop.webp_bytes[..4], b"RIFF");
     }
 
+    #[test]
+    fn single_display_scaling_preserves_pixel_phase_and_rejects_missing_rows() {
+        let mut frame = CapturedRgbaFrame {
+            capture_ntp_ms: 1234,
+            display_id: 3,
+            width: 7,
+            height: 5,
+            rgba: (0..35_u8).flat_map(|n| [n, 0, 0, 255]).collect(),
+        };
+        let mut detector = SettlementDetector::default();
+        let publish = |frame: &CapturedRgbaFrame, detector: &mut SettlementDetector| {
+            build_multi_display_frame_payload(frame, &[], detector, 4, 17)
+        };
+        let (payload, _, layout) = publish(&frame, &mut detector).unwrap();
+        assert!(layout.is_none());
+        assert_eq!((payload.display_id, payload.frame_generation), (3, 17));
+        let image = image::load_from_memory(&payload.webp_bytes)
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(image.dimensions(), (4, 2));
+        assert_eq!(
+            image.pixels().map(|p| p[0]).collect::<Vec<_>>(),
+            [0, 1, 3, 5, 14, 15, 17, 19]
+        );
+        frame.rgba.truncate(7 * 4);
+        assert!(matches!(
+            publish(&frame, &mut detector),
+            Err(PlatformError::Capture(_))
+        ));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_utf16_chunking_preserves_cjk_and_emoji_surrogate_pairs() {
@@ -872,7 +903,7 @@ mod tests {
         assert!(pacing_seen.load(Ordering::Acquire));
         assert_eq!(*clicks.lock().unwrap(), 0);
 
-        // End cleanly
+        // A later terminal from the peer cannot override the latched takeover.
         server
             .send_event(ServerEvent::ComputerCommands {
                 batch_seq: 3,
@@ -889,7 +920,7 @@ mod tests {
             .await
             .unwrap();
         let outcome = exec_task.await.unwrap();
-        assert_eq!(outcome.status, ExecutorStatus::Completed);
+        assert_eq!(outcome.status, ExecutorStatus::PausedByUser);
     }
 
     #[tokio::test]

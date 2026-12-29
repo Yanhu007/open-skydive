@@ -2066,7 +2066,7 @@ mod tests {
         async fn missing_or_conflicting_receipts_cannot_authorize_repeating_the_input() {
             use skydive_proto::{CommandExecutionResult, CommandTiming};
 
-            for copies in [0, 2] {
+            for (copies, pause) in [(0, false), (2, false), (0, true)] {
                 let input = CommandBody::Text {
                     content: "marker".into(),
                 };
@@ -2107,6 +2107,15 @@ mod tests {
                                     });
                                 }
                             }
+                        }
+                        ServerEvent::TelemetryFrame { frame_id: 1, .. } if pause => {
+                            client.send_event(ClientEvent::SessionPause).await.unwrap();
+                            assert_eq!(
+                                client.recv_event().await.unwrap().cancelled_batch(),
+                                Some(1)
+                            );
+                            client.send_event(ClientEvent::SessionResume).await.unwrap();
+                            reply_to_refresh(&mut client, 1).await;
                         }
                         ServerEvent::TelemetryFrame { frame_id, .. } => {
                             assert!(frame_id < 3, "retry should have been held");

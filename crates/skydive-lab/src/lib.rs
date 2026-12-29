@@ -1479,6 +1479,210 @@ mod tests {
             }
         }
 
+        async fn instant_tab(
+            config: ExecutorConfig,
+            capture: Arc<dyn ScreenCaptureProvider>,
+            accessibility: Option<Arc<dyn AccessibilityProvider>>,
+            human: Arc<AtomicBool>,
+        ) -> ExecutorOutcome {
+            let injector = Arc::new(RecordingInjector::default());
+            let mut executor = ClientExecutor::new(
+                config,
+                mapper(),
+                injector.clone(),
+                accessibility,
+                Some(capture),
+            )
+            .with_isolated_desktop()
+            .with_human_interrupt_flag(human);
+            let (mut client, server) = in_memory_pair(8);
+            let actor = SessionActor::new(
+                SessionConfig::sidecar("terminal").with_instant_router(true),
+                server,
+                Arc::new(ScriptedTurnRunner::new(vec![])),
+            );
+            let worker = tokio::spawn(actor.run());
+            let result = executor
+                .run_goal(&mut client, "press Tab", ExecutionMode::Act, 4)
+                .await;
+            drop(client);
+            worker.await.unwrap().unwrap();
+            assert_eq!(*injector.events.lock().unwrap(), ["press(Tab)"]);
+            result
+        }
+
+        #[tokio::test]
+        async fn terminal_input_waits_for_the_busy_window_not_a_stable_placeholder() {
+            struct Window {
+                polls: AtomicUsize,
+                reads: AtomicUsize,
+                replaced: bool,
+                stalled: bool,
+            }
+            impl ScreenCaptureProvider for Window {
+                fn capture_display(
+                    &self,
+                    display_id: u16,
+                ) -> Result<CapturedRgbaFrame, PlatformError> {
+                    let mut frame = StaticCapture.capture_display(display_id)?;
+                    self.reads.fetch_add(1, Ordering::Relaxed);
+                    if self.polls.load(Ordering::Acquire) >= 4 {
+                        frame.rgba.fill(255);
+                    }
+                    Ok(frame)
+                }
+            }
+            impl AccessibilityProvider for Window {
+                fn element_at_point(
+                    &self,
+                    _: f32,
+                    _: f32,
+                ) -> Result<Option<InteractiveNode>, PlatformError> {
+                    Ok(None)
+                }
+
+                fn inspect_frontmost(&self) -> Result<AccessibilitySnapshot, PlatformError> {
+                    Ok(AccessibilitySnapshot::default())
+                }
+
+                fn inspect_button_window(
+                    &self,
+                ) -> Result<(AccessibilitySnapshot, AccessibilityId), PlatformError>
+                {
+                    let switched = self.replaced && self.polls.load(Ordering::Acquire) >= 1;
+                    Ok((
+                        self.inspect_frontmost()?,
+                        AccessibilityId::Window {
+                            handle: 1 + usize::from(switched),
+                            process_id: 3,
+                        },
+                    ))
+                }
+
+                fn button_window_busy(
+                    &self,
+                    _: &AccessibilityId,
+                ) -> Result<Option<bool>, PlatformError> {
+                    Ok(match self.polls.fetch_add(1, Ordering::AcqRel) {
+                        0 if self.reads.load(Ordering::Relaxed) == 1 => Some(true),
+                        0..=3 => None,
+                        _ if self.stalled => None,
+                        _ => Some(false),
+                    })
+                }
+            }
+
+            for (replaced, stalled) in [(false, false), (true, false), (false, true)] {
+                let window = Arc::new(Window {
+                    polls: AtomicUsize::new(0),
+                    reads: AtomicUsize::new(0),
+                    replaced,
+                    stalled,
+                });
+                let result = instant_tab(
+                    ExecutorConfig {
+                        watch_window_activity: true,
+                        settle_poll_interval_ms: 3,
+                        initial_settle_wait_ms: 3,
+                        max_settle_wait_ms: if stalled { 45 } else { 800 },
+                        ..Default::default()
+                    },
+                    window.clone(),
+                    Some(window.clone()),
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .await;
+                if replaced || stalled {
+                    assert_eq!(result.status, ExecutorStatus::Failed);
+                    if stalled {
+                        assert_eq!(window.reads.load(Ordering::Relaxed), 1);
+                    }
+                } else {
+                    assert_eq!(result.status, ExecutorStatus::Completed);
+                    let image = image::load_from_memory(&result.final_frame_webp.unwrap()).unwrap();
+                    assert_eq!(image.to_rgba8().get_pixel(0, 0).0, [255; 4]);
+                    assert!(window.polls.load(Ordering::Acquire) >= 7);
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn takeover_during_the_terminal_read_cannot_report_success() {
+            struct Takeover(Arc<AtomicBool>, AtomicUsize);
+            impl ScreenCaptureProvider for Takeover {
+                fn capture_display(
+                    &self,
+                    display_id: u16,
+                ) -> Result<CapturedRgbaFrame, PlatformError> {
+                    if self.1.fetch_add(1, Ordering::AcqRel) == 1 {
+                        self.0.store(true, Ordering::Release);
+                    }
+                    StaticCapture.capture_display(display_id)
+                }
+            }
+            let human = Arc::new(AtomicBool::new(false));
+            let result = instant_tab(
+                ExecutorConfig::default(),
+                Arc::new(Takeover(human.clone(), AtomicUsize::new(0))),
+                None,
+                human,
+            )
+            .await;
+            assert_eq!(result.status, ExecutorStatus::PausedByUser);
+        }
+
+        #[tokio::test]
+        async fn resuming_a_held_terminal_reads_back_without_replaying_the_input() {
+            use skydive_platform::ExecutorEvent;
+
+            let (mut client, server) = in_memory_pair(16);
+            let done = CommandBody::Done {
+                summary: "Read back".into(),
+            };
+            let actor = SessionActor::new(
+                SessionConfig::sidecar("resume").with_instant_router(true),
+                server,
+                Arc::new(ScriptedTurnRunner::new(vec![
+                    vec![CommandBody::Sleep { ms: 20 }],
+                    vec![done.clone()],
+                    vec![done],
+                ])),
+            );
+            let worker = tokio::spawn(actor.run());
+            let injector = Arc::new(RecordingInjector::default());
+            let executor = ClientExecutor::new(
+                ExecutorConfig::default(),
+                mapper(),
+                injector.clone(),
+                None,
+                Some(Arc::new(StaticCapture)),
+            )
+            .with_isolated_desktop();
+            let flag = executor.human_interrupt_flag();
+            let tx = client.control_sender();
+            let mut executor =
+                executor.with_interactive_controls(Arc::new(move |event| match event {
+                    ExecutorEvent::Applied(_) => flag.store(true, Ordering::Release),
+                    ExecutorEvent::Received(e) if e.cancelled_batch() == Some(1) => {
+                        flag.store(false, Ordering::Release);
+                        tx.try_send(ClientEvent::SessionResume).unwrap();
+                    }
+                    _ => {}
+                }));
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(2),
+                executor.run_goal(&mut client, "press Tab", ExecutionMode::Act, 5),
+            )
+            .await
+            .expect("the old terminal must not strand the next read-only turn");
+            drop(executor);
+            drop(client);
+            worker.await.unwrap().unwrap();
+            assert_eq!(outcome.status, ExecutorStatus::Completed);
+            assert_eq!(outcome.summary, "Read back");
+            assert_eq!(*injector.events.lock().unwrap(), ["press(Tab)"]);
+        }
+
         #[tokio::test]
         async fn quiet_wait_respects_the_sleep_budget_and_omits_identical_history() {
             let runner = ScriptedTurnRunner::new(vec![

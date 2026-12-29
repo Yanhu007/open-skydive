@@ -178,7 +178,7 @@ fn normalize_hotkey(keys: &[String]) -> Vec<String> {
 }
 
 /// Local comparison only. Never persist a fingerprint of typed input.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ReplayKey(u64);
 
 impl std::fmt::Debug for ReplayKey {
@@ -651,7 +651,7 @@ pub struct SessionActor {
     origin_reference: EditReference,
     idle_rejection: Option<Rejection>,
     last_sent_input: Option<ReplayKey>,
-    uncertain_inputs: Vec<ReplayKey>,
+    uncertain_inputs: HashSet<ReplayKey>,
     selection: SelectionGuard,
     latest_action_ctx: ActionContext,
     ax_diff_tracker: AxDiffTracker,
@@ -704,7 +704,7 @@ impl SessionActor {
             origin_reference: EditReference::default(),
             idle_rejection: None,
             last_sent_input: None,
-            uncertain_inputs: Vec::new(),
+            uncertain_inputs: HashSet::new(),
             selection: SelectionGuard::default(),
             latest_action_ctx: ActionContext::default(),
             ax_diff_tracker: AxDiffTracker::new(),
@@ -794,6 +794,17 @@ impl SessionActor {
     }
 
     async fn cancel_batch(&mut self, timestamp_ms: u64) -> Result<(), TransportError> {
+        // A pause can retire a terminal after input was posted but before
+        // its receipt. Neither completion nor permission to retry survives.
+        self.goal_completed = false;
+        if self.batch_activity == Activity::Input {
+            self.unresolved_batch = Some(self.batch_seq);
+            self.uncertain_inputs.extend(
+                self.last_turn_dsl
+                    .iter()
+                    .filter_map(|action| action.replay_key),
+            );
+        }
         self.clear_pending_batch();
         self.pending_inspect_summary = None;
         if self.state.has_outstanding_batch()
@@ -821,7 +832,6 @@ impl SessionActor {
         {
             let resume_turn = self.state.can_resume();
             self.cancel_batch(timestamp_ms).await?;
-            self.goal_completed = false;
             self.origin_reference = EditReference::default();
             self.idle_rejection = None;
             self.selection.context_menu = false;
@@ -936,7 +946,6 @@ impl SessionActor {
                     self.last_sent_input = None;
                     self.uncertain_inputs.clear();
                     self.verification = Verification::Clear;
-                    self.goal_completed = false;
                     self.total_mutating_actions_emitted = 0;
                     self.last_turn_nav_only_count = 0;
                     self.fail_challenge_count = 0;

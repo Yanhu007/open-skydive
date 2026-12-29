@@ -102,11 +102,13 @@ pub struct ExecutorConfig {
     pub coord_mode: CoordMode,
     /// Magnetic snap radius in logical pixels (default `4.0`).
     pub snap_radius_px: f32,
-    /// Maximum initial settlement wait before polling frames (default `120 ms`).
+    /// Minimum time before accepting visual stability (default `50 ms`).
     pub initial_settle_wait_ms: u64,
     /// Polling interval during adaptive settlement (default `33 ms` = 30 fps).
     pub settle_poll_interval_ms: u64,
-    /// Hard settlement wait cap (default `1500 ms`).
+    /// Hold post-input settlement while the observed foreground window reports busy.
+    pub watch_window_activity: bool,
+    /// Hard settlement wait cap (default `800 ms`).
     pub max_settle_wait_ms: u64,
     /// Optional expected frontmost application name for speculative batch guard.
     pub expected_app: Option<String>,
@@ -142,6 +144,7 @@ impl Default for ExecutorConfig {
             snap_radius_px: 4.0,
             initial_settle_wait_ms: 50,
             settle_poll_interval_ms: 33,
+            watch_window_activity: std::env::var("SKYDIVE_WINDOW_ACTIVITY").is_ok_and(|v| v == "1"),
             max_settle_wait_ms: 800,
             expected_app: None,
             max_frame_width: 1280,
@@ -1001,33 +1004,35 @@ impl ClientExecutor {
                             let decision_busy = self.button_busy;
                             // An instant route or local verification can end the turn
                             // before the usual telemetry / command-results exchange.
-                            if let Some(job) = observation.take() {
-                                let settled = tokio::select! {
+                            let terminal_frame = if let Some(job) = observation.take() {
+                                tokio::select! {
                                     biased;
                                     () = transport.batch_cancelled(batch_seq) => break,
-                                    result = self.finish_observation(transport, Some(job), None) => result,
-                                };
-                                match settled {
-                                    Ok(observed) => latest_webp = observed.webp,
-                                    Err(err) => {
-                                        let _ = self.injector.release_all();
-                                        return self.finish_outcome(
-                                            ExecutorStatus::Failed,
-                                            err.to_string(),
-                                            total_steps,
-                                            started,
-                                            latest_webp,
-                                            overlay_commands,
-                                            trace,
-                                        );
-                                    }
+                                    result = self.finish_observation(transport, Some(job), None) => result.map(|observed| observed.webp),
                                 }
-                            } else if self.capture.is_some() {
-                                latest_webp = self.capture_and_push_frame(transport);
-                            }
+                            } else {
+                                Ok(self.capture_and_push_frame(transport))
+                            };
                             if batch_seq <= transport.cancelled_through() {
                                 break;
                             }
+                            if mode == ExecutionMode::Act && human.load(Ordering::Acquire) {
+                                if self.interactive_pause && buttons.is_none() {
+                                    nacked_batch_seq = Some(batch_seq);
+                                    batch_results.clear();
+                                    if let Err(err) = self.pause_after_takeover(transport).await {
+                                        break 'events Some(err);
+                                    }
+                                    break;
+                                }
+                                break 'events Some(PlatformError::Interrupted(
+                                    NackReason::HumanTakeover,
+                                ));
+                            }
+                            latest_webp = match terminal_frame {
+                                Ok(frame) => frame,
+                                Err(err) => break 'events Some(err),
+                            };
                             if self.capture.is_some() && latest_webp.is_none() {
                                 let _ = self.injector.release_all();
                                 return self.finish_outcome(
@@ -1140,15 +1145,13 @@ impl ClientExecutor {
                             drop(held.take());
                             nacked_batch_seq = Some(batch_seq);
                             batch_results.clear();
-                            let _ = self.injector.release_all();
                             if self.interactive_pause && nack_reason == NackReason::HumanTakeover {
-                                if let Err(err) =
-                                    transport.send_event(ClientEvent::SessionPause).await
-                                {
-                                    tracing::warn!(%err, "desktop pause failed");
+                                if let Err(err) = self.pause_after_takeover(transport).await {
+                                    break 'events Some(err);
                                 }
                                 break;
                             }
+                            let _ = self.injector.release_all();
                             let _ = transport
                                 .send_event(ClientEvent::ComputerInputNack {
                                     batch_seq,
@@ -1828,6 +1831,17 @@ impl ClientExecutor {
             overlay_commands,
             trace,
         )
+    }
+
+    async fn pause_after_takeover(&self, transport: &ClientTransport) -> Result<(), PlatformError> {
+        self.injector.release_all()?;
+        transport
+            .send_event(ClientEvent::SessionPause)
+            .await
+            .map_err(|err| {
+                tracing::warn!(%err, "desktop pause failed");
+                PlatformError::Interrupted(NackReason::HumanTakeover)
+            })
     }
 
     // Both acknowledgements and refreshed inspections can start a model turn.
@@ -2931,7 +2945,7 @@ impl ClientExecutor {
         job: Option<Observation>,
         window: Option<Box<MotionWindow>>,
     ) -> Result<PublishedObservation, PlatformError> {
-        let Some(job) = job.or_else(|| self.observe(ObserveUntil::Settled)) else {
+        let Some(job) = job.or_else(|| self.observe(ObserveUntil::Refresh)) else {
             return Ok(PublishedObservation::default());
         };
         let generation = job.generation;
