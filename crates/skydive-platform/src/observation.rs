@@ -510,10 +510,16 @@ impl MotionWindow {
         let started = tokio::time::Instant::now();
         let frame = self.scope.sample(false).await?;
         let now = current_unix_ms();
+        let received = tokio::time::Instant::now();
+        // A queued capture may not sample the screen until the next tick
+        // is already due. Pace from the measurement, credit delivery time,
+        // and never backdate a cached sample past the start of this read.
+        let age_ms = now.saturating_sub(frame.capture_ntp_ms);
+        let sampled = received - Duration::from_millis(age_ms).min(received - started);
         self.samples
             .retain(|sample| now.saturating_sub(sample.capture_ntp_ms) <= MOTION_HORIZON_MS);
         self.next = if self.continuous {
-            started + TRACK_POLL
+            sampled + TRACK_POLL
         } else {
             tokio::time::Instant::now() + MOTION_POLL * 2
         };
@@ -522,9 +528,7 @@ impl MotionWindow {
         {
             return Err(PlatformError::StaleTarget);
         }
-        if frame.capture_ntp_ms <= self.after
-            || now.saturating_sub(frame.capture_ntp_ms) > MOTION_HORIZON_MS
-        {
+        if frame.capture_ntp_ms <= self.after || age_ms > MOTION_HORIZON_MS {
             return Ok(None);
         }
         let mut small = thumbnail(&frame);
@@ -543,7 +547,7 @@ impl MotionWindow {
                     &small.rgba,
                 );
                 if diff.dirty_tiles <= 1 && diff.settled {
-                    self.next = started + TRACK_POLL * 2;
+                    self.next = sampled + TRACK_POLL * 2;
                 }
                 if diff.is_major_transition || small.capture_ntp_ms - self.origin > MAX_TRACK_AGE_MS
                 {
@@ -887,6 +891,53 @@ impl Observation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_late_sensor_read_cannot_trigger_a_catch_up_burst() {
+        struct LateSensor(std::sync::Mutex<Option<tokio::time::Instant>>);
+
+        impl ScreenCaptureProvider for LateSensor {
+            fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+                std::thread::sleep(TRACK_POLL);
+                *self.0.lock().unwrap() = Some(tokio::time::Instant::now());
+                Ok(CapturedRgbaFrame {
+                    display_id,
+                    capture_ntp_ms: current_unix_ms(),
+                    width: 32,
+                    height: 32,
+                    rgba: vec![0; 32 * 32 * 4],
+                })
+            }
+        }
+
+        let sensor = Arc::new(LateSensor(std::sync::Mutex::new(None)));
+        let scope = CaptureScope {
+            source: sensor.clone(),
+            accessibility: None,
+            policy: PrivacyMaskPolicy::default(),
+            display_id: 0,
+            display: None,
+            generation: 1,
+            motion_app: None,
+            button_window: None,
+        };
+        let reference = CapturedRgbaFrame {
+            display_id: 0,
+            capture_ntp_ms: current_unix_ms(),
+            width: 32,
+            height: 32,
+            rgba: vec![0; 32 * 32 * 4],
+        };
+        let mut window = MotionWindow::new(scope, &reference, true);
+        window.next = tokio::time::Instant::now();
+        window
+            .sample(&DisplayFrameFence::default(), &AtomicBool::new(false))
+            .await
+            .unwrap();
+        let captured = sensor.0.lock().unwrap().unwrap();
+        // Sensor timestamps are integral milliseconds.
+        assert!(window.next + Duration::from_millis(1) >= captured + TRACK_POLL);
+    }
 
     #[test]
     fn motion_uses_distinct_time_slices_not_the_last_two_polls() {

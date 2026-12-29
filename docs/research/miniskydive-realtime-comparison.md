@@ -3843,3 +3843,41 @@ Local SHA-256 prefixes: contention probe `3a5e7e1c0a7d`, before/after
 `dcd603b64277` / `d2608a28c505`, partial row `1140fadfca68`, complete
 ledgers `2379df27522c` / `e8cc0b6eb522` / `98093864404b`, lifecycle
 `7b99ce34f969`.
+
+### Tracking after a delayed sensor read
+
+The [Intel macOS check at `882088c`](https://github.com/Yanhu007/open-skydive/actions/runs/52520183786/job/162487357865)
+reported `StaleFrame` on the **first** `track` in both lost-target
+controls. Neither had reached the later replacement. The job did not
+record sensor timestamps, so its precise cause is unknown. Keep both
+failures; a rejection here is not a passing negative control.
+
+An independent timing probe reproduced an acquisition defect. Queue a
+delay before one of four real reads of a moving patch. The next 50 ms
+tick was based on the request, so the next position could arrive just
+8-10 ms after the preceding one. In 36 cases the original executor
+rejected four initial tracks and returned one off-center point. With
+the same executor and a separately paced scene, all 36 points were exact.
+An initial diagnostic compared the unrounded pointer with a rounded
+log string's coordinates. Discard those location judgements, not the
+records. The calibrated comparison uses the mapper's exact pixel range.
+
+For opt-in continuous motion, estimate the measurement time within the
+request-to-delivery interval using the sensor age. Use that time for the
+next poll and the quiet backoff. Never rewrite frame timestamps, widen
+the matching radius, extend the 250 ms continuity limit or change the
+120 ms pointer-age limit. No fixture, expected position or test timeout
+changed. The scheduling regression failed before the fix.
+
+On the original grid both modes then located all 36 points. On a separate
+grid of seven delays at four read positions, exact centers went from
+25/28 to 28/28; the independently paced controls stayed at 28/28. Both
+builds rejected all three deliberately excessive gaps without moving.
+This corrects sampling, not task speed: on the 25 common successes in the
+read-driven grid, time from scene start to the move rose from 284.273 to
+308.548 ms at P50. Keep the visual policy opt-in. The zero-model application
+panels above did not use continuous motion and are not rescored.
+
+Local SHA-256 prefixes: timing plan `ecde924f17ac`, calibrated original
+ledger `8d244f27f1c5`, separate original / corrected `8bf7f790ef54` /
+`819c16fc1b5e`, corrected gap controls `6a7c39e842c9`.
