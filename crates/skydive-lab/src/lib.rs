@@ -392,13 +392,22 @@ mod tests {
     fn acceptance_live_macos_event_tap_lifecycle() {
         let tag = SyntheticEventTag::for_current_process();
         if skydive_platform::macos_accessibility::MacOsAccessibilityProvider::is_trusted() {
-            let monitor =
-                skydive_platform::macos_hook::MacOsPhysicalInputMonitor::start(tag, |_action| {});
-            assert!(
-                monitor.is_ok(),
-                "CGEventTap should start when Accessibility is trusted: {monitor:?}"
-            );
-            drop(monitor);
+            let (done, stopped) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                for _ in 0..4 {
+                    let monitor = skydive_platform::macos_hook::MacOsPhysicalInputMonitor::start(
+                        tag,
+                        |_action| {},
+                    )
+                    .expect("CGEventTap should start when Accessibility is trusted");
+                    drop(monitor);
+                }
+                done.send(()).unwrap();
+            });
+            stopped
+                .recv_timeout(Duration::from_secs(5))
+                .expect("an immediate stop must not strand the event-tap thread");
+            worker.join().unwrap();
         }
     }
 
