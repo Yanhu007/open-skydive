@@ -5,7 +5,7 @@
 //! - `skydive-lab eval-safety [--corpus <json>]`
 //! - `skydive-lab eval-waa [--tasks <json> --live --record-video --limit <n>]`
 //! - `skydive-lab bench-realtime [--runs <rounds>] [--live [--prewarm-on-speech]] [--audio-dir <dir> | --readiness]`
-//! - `skydive-lab compare-desktop BASELINE CANDIDATE [--plan FILE] [--evidence DIR]`
+//! - `skydive-lab compare-desktop BASELINE CANDIDATE [--phase] [--plan FILE] [--evidence DIR]`
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use std::sync::Arc;
 use security_framework::os::macos::keychain::{KeychainUserInteractionLock, SecKeychain};
 use skydive_copilot::{CopilotResponsesClient, TokenProvider, standalone};
 use skydive_lab::bench_speed::run_offline_speed_benchmark;
-use skydive_lab::comparison::{Verdict, compare_desktop};
+use skydive_lab::comparison::{Scope, Verdict, compare_in_scope};
 use skydive_lab::grounding::{
     aggregate_grounding_report, builtin_grounding_smoke_samples, evaluate_grounding_live,
     load_grounding_dataset, score_grounding_prediction,
@@ -157,17 +157,26 @@ fn live_and_check_never_prompt_but_authorization_is_explicit() {
 
 fn run_comparison(args: &[String]) -> Result<Verdict, String> {
     let [baseline, candidate, options @ ..] = args else {
-        return Err("compare-desktop BASELINE CANDIDATE [--plan FILE] [--evidence DIR]".into());
+        return Err(
+            "compare-desktop BASELINE CANDIDATE [--phase] [--plan FILE] [--evidence DIR]".into(),
+        );
     };
+    let mut scope = Scope::Promotion;
     let mut plan = None;
     let mut evidence = None;
-    for pair in options.chunks(2) {
-        let [flag, path] = pair else {
-            return Err(format!("missing path for {}", pair[0]));
+    let mut options = options.iter();
+    while let Some(flag) = options.next() {
+        let mut path = || {
+            options
+                .next()
+                .filter(|s| !s.starts_with("--"))
+                .map(Path::new)
+                .ok_or_else(|| format!("missing path for {flag}"))
         };
         match flag.as_str() {
-            "--plan" if plan.is_none() => plan = Some(Path::new(path)),
-            "--evidence" if evidence.is_none() => evidence = Some(Path::new(path)),
+            "--phase" if scope == Scope::Promotion => scope = Scope::Phase,
+            "--plan" if plan.is_none() => plan = Some(path()?),
+            "--evidence" if evidence.is_none() => evidence = Some(path()?),
             _ => {
                 return Err(format!(
                     "unknown or repeated compare-desktop argument: {flag}"
@@ -175,7 +184,13 @@ fn run_comparison(args: &[String]) -> Result<Verdict, String> {
             }
         }
     }
-    let report = compare_desktop(Path::new(baseline), Path::new(candidate), plan, evidence)?;
+    let report = compare_in_scope(
+        Path::new(baseline),
+        Path::new(candidate),
+        plan,
+        evidence,
+        scope,
+    )?;
     println!(
         "{}",
         serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?

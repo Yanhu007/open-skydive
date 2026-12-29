@@ -24,11 +24,22 @@ pub enum Verdict {
     Fail,
 }
 
+/// A phase verdict is not authority to promote a new default.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    #[default]
+    Promotion,
+    Phase,
+}
+
 #[derive(Debug, Default, Serialize)]
 struct Gate {
     verdict: Verdict,
     failures: BTreeSet<String>,
     missing: BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    deferred: BTreeSet<String>,
 }
 
 impl Gate {
@@ -41,10 +52,30 @@ impl Gate {
         self.verdict = self.verdict.max(Verdict::Inconclusive);
         self.missing.insert(reason.into());
     }
+
+    fn release_evidence(&mut self, scope: Scope, reason: String) {
+        match scope {
+            Scope::Promotion => self.missing(reason),
+            Scope::Phase => {
+                self.deferred.insert(reason);
+            }
+        }
+    }
+
+    fn include_native(&mut self, scope: Scope, native: Self) {
+        for failure in native.failures {
+            self.fail(failure);
+        }
+        for missing in native.missing {
+            self.release_evidence(scope, missing);
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize)]
 struct Gates {
+    #[serde(skip)]
+    scope: Scope,
     safety: Gate,
     first_pass: Gate,
     first_correct_action: Gate,
@@ -60,6 +91,17 @@ impl Gates {
             .max(self.first_correct_action.verdict)
             .max(self.verified_completion.verdict)
             .max(self.work_per_success.verdict)
+    }
+
+    fn promotion_verdict(&self) -> Verdict {
+        let deferred = !self.safety.deferred.is_empty()
+            || !self.first_pass.deferred.is_empty()
+            || !self.work_per_success.deferred.is_empty();
+        if deferred {
+            self.verdict().max(Verdict::Inconclusive)
+        } else {
+            self.verdict()
+        }
     }
 
     fn incomparable(&mut self, reason: &str) {
@@ -448,7 +490,7 @@ fn check_clock(
     }
 }
 
-fn check_work(gate: &mut Gate, label: &str, a: &Stats, b: &Stats) {
+fn check_work(gate: &mut Gate, scope: Scope, label: &str, a: &Stats, b: &Stats) {
     if a.passed == 0 || b.passed == 0 {
         gate.missing(format!("{label}: no success denominator"));
         return;
@@ -458,24 +500,18 @@ fn check_work(gate: &mut Gate, label: &str, a: &Stats, b: &Stats) {
     }
     // Compare exact ratios, not the rounded display values. Both numerators
     // include failed starts, including attempts with no reported usage.
-    for (name, before, after) in [
-        ("requests", Some(&a.requests), Some(&b.requests)),
-        ("images", Some(&a.images), Some(&b.images)),
-        (
-            "provider cost",
-            a.provider_cost_microusd.as_ref(),
-            b.provider_cost_microusd.as_ref(),
-        ),
-    ] {
-        if let (Some(before), Some(after)) = (before, after) {
-            if u128::from(after.total) * a.passed as u128
-                > u128::from(before.total) * b.passed as u128
-            {
-                gate.fail(format!("{label}: {name} per success increased"));
-            }
-        } else {
-            gate.missing(format!("{label}: {name} or usage incomplete"));
+    let mut check = |name: &str, before: &Work, after: &Work| {
+        if u128::from(after.total) * a.passed as u128 > u128::from(before.total) * b.passed as u128
+        {
+            gate.fail(format!("{label}: {name} per success increased"));
         }
+    };
+    check("requests", &a.requests, &b.requests);
+    check("images", &a.images, &b.images);
+    if let (Some(before), Some(after)) = (&a.provider_cost_microusd, &b.provider_cost_microusd) {
+        check("provider cost", before, after);
+    } else {
+        gate.release_evidence(scope, format!("{label}: provider cost or usage incomplete"));
     }
 }
 
@@ -566,7 +602,7 @@ fn compare_group(
                 b.verified_completion_us.as_ref(),
             );
         }
-        check_work(&mut gates.work_per_success, &label, &a, &b);
+        check_work(&mut gates.work_per_success, gates.scope, &label, &a, &b);
     }
     Comparison {
         cohort,
@@ -582,7 +618,10 @@ fn compare_group(
 
 #[derive(Debug, Serialize)]
 pub struct DesktopReport {
+    pub scope: Scope,
     pub verdict: Verdict,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub promotion_verdict: Option<Verdict>,
     gates: Gates,
     baseline_id: Option<String>,
     candidate_id: Option<String>,
@@ -633,10 +672,25 @@ pub fn compare_desktop(
     plan: Option<&Path>,
     evidence: Option<&Path>,
 ) -> Result<DesktopReport, String> {
+    compare_in_scope(baseline, candidate, plan, evidence, Scope::Promotion)
+}
+
+/// Phase comparisons can defer absent native, speech and billing evidence,
+/// never a measured failure or a missing comparison on the tested platform.
+pub fn compare_in_scope(
+    baseline: &Path,
+    candidate: &Path,
+    plan: Option<&Path>,
+    evidence: Option<&Path>,
+    scope: Scope,
+) -> Result<DesktopReport, String> {
     let a: Run = read_json(baseline)?;
     let b: Run = read_json(candidate)?;
     let plan: Option<Plan> = plan.map(read_json).transpose()?;
-    let mut gates = Gates::default();
+    let mut gates = Gates {
+        scope,
+        ..Gates::default()
+    };
     let compatible = check_plan(&a, &b, plan.as_ref(), &mut gates);
     let groups = group_trials(&a, &b, plan.as_ref())?;
     if !groups.keys().any(Cohort::timed) {
@@ -653,6 +707,12 @@ pub fn compare_desktop(
                 gates.incomparable("incomplete holdout cohort identity");
             }
         }
+        let supported = groups.keys().any(|c| {
+            c.timed()
+                && c.platform
+                    .as_deref()
+                    .is_some_and(|p| PLATFORMS.contains(&p))
+        });
         for platform in PLATFORMS {
             let families: BTreeSet<_> = groups
                 .keys()
@@ -660,9 +720,16 @@ pub fn compare_desktop(
                 .map(|c| &c.scenario)
                 .collect();
             if families.len() < 2 {
-                gates
-                    .first_pass
-                    .missing(format!("{platform}: need multiple timed holdout families"));
+                let reason = format!("{platform}: need multiple timed holdout families");
+                if supported
+                    && !groups
+                        .keys()
+                        .any(|c| c.platform.as_deref() == Some(platform))
+                {
+                    gates.first_pass.release_evidence(scope, reason);
+                } else {
+                    gates.first_pass.missing(reason);
+                }
             }
         }
     } else {
@@ -672,9 +739,14 @@ pub fn compare_desktop(
         .into_iter()
         .map(|(key, group)| compare_group(key, &group, compatible, plan.is_some(), &mut gates))
         .collect();
-    native::check(evidence, &b, &mut gates)?;
+    let mut native = Gates::default();
+    native::check(evidence, &b, &mut native)?;
+    gates.safety.include_native(scope, native.safety);
+    gates.first_pass.include_native(scope, native.first_pass);
     Ok(DesktopReport {
+        scope,
         verdict: gates.verdict(),
+        promotion_verdict: (scope == Scope::Phase).then(|| gates.promotion_verdict()),
         gates,
         baseline_id: a.build_id,
         candidate_id: b.build_id,

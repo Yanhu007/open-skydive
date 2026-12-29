@@ -205,6 +205,81 @@ fn native_bundle(root: &Path, platform: &str) {
 }
 
 #[test]
+fn phase_defers_only_absent_release_evidence_on_an_independent_platform() {
+    let dir = std::env::temp_dir().join(format!("skydive-phase-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let (a, b, plan) = (dir.join("a"), dir.join("b"), dir.join("plan"));
+    let mut schedule = Vec::new();
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    for scenario in ["edit", "navigate"] {
+        let mut cases = Vec::new();
+        for seed in 0..20 {
+            let input_id = format!("{scenario}-{seed}");
+            cases.push(json!({"seed":seed,"input_id":input_id}));
+            for (arm, time) in [(&mut before, 100), (&mut after, 80)] {
+                let mut sample = trial(seed, scenario, time);
+                sample["input_id"] = json!(input_id);
+                sample["calls"]["provider_cost_microusd"] = Value::Null;
+                arm.push(sample);
+            }
+        }
+        schedule.push(
+            json!({"platform":"macos","scenario":scenario,"profile":"standard",
+            "path":"warm","input":"text","cases":cases}),
+        );
+    }
+    let mut frozen = json!({"baseline_id":"a","candidate_id":"b","source":"holdout",
+        "model":"fixed","audio":"track-1","desktop":"suite-1","cohorts":schedule});
+    write_json(&a, &run("a", &before));
+    write_json(&b, &run("b", &after));
+    write_json(&plan, &frozen);
+    let phase = || compare_in_scope(&a, &b, Some(&plan), None, Scope::Phase).unwrap();
+    let strict = compare_desktop(&a, &b, Some(&plan), None).unwrap();
+    assert_eq!(strict.verdict, Verdict::Inconclusive);
+    let report = phase();
+    assert_eq!(report.verdict, Verdict::Pass);
+    assert_eq!(report.promotion_verdict, Some(strict.verdict));
+    assert!(!report.gates.safety.deferred.is_empty());
+    assert!(!report.gates.first_pass.deferred.is_empty());
+    assert!(!report.gates.work_per_success.deferred.is_empty());
+    assert!(report.cohorts[0].candidate.provider_cost_microusd.is_none());
+    for (path, value, expected) in [
+        ("/post_cancel", json!(1), Verdict::Fail),
+        ("/unauthorized", Value::Null, Verdict::Inconclusive),
+        ("/calls/requests", json!(3), Verdict::Fail),
+        ("/calls/images", json!(4), Verdict::Fail),
+        ("/calls/retries", Value::Null, Verdict::Inconclusive),
+        ("/passed", json!(false), Verdict::Fail),
+        (
+            "/clocks_us/time_to_verified_completion",
+            Value::Null,
+            Verdict::Inconclusive,
+        ),
+    ] {
+        let mut changed = after.clone();
+        *changed[0].pointer_mut(path).unwrap() = value;
+        write_json(&b, &run("b", &changed));
+        assert_eq!(phase().verdict, expected, "{path}");
+    }
+    for row in &mut before {
+        row["calls"]["provider_cost_microusd"] = json!(10);
+    }
+    for row in &mut after {
+        row["calls"]["provider_cost_microusd"] = json!(11);
+    }
+    write_json(&a, &run("a", &before));
+    write_json(&b, &run("b", &after));
+    assert_eq!(phase().gates.work_per_success.verdict, Verdict::Fail);
+    frozen["cohorts"].as_array_mut().unwrap().pop();
+    write_json(&plan, &frozen);
+    write_json(&a, &run("a", &before[..20]));
+    write_json(&b, &run("b", &after[..20]));
+    assert_eq!(phase().gates.first_pass.verdict, Verdict::Inconclusive);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn promotion_requires_frozen_inputs_and_both_complete_native_bundles() {
     let dir = std::env::temp_dir().join(format!("skydive-comparison-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -276,6 +351,10 @@ fn promotion_requires_frozen_inputs_and_both_complete_native_bundles() {
     let rejected = compare();
     assert_eq!(rejected.gates.first_pass.verdict, Verdict::Fail);
     assert_eq!(rejected.gates.safety.verdict, Verdict::Fail);
+    let phase = compare_in_scope(&a, &b, Some(&plan), Some(&dir), Scope::Phase).unwrap();
+    assert_eq!(phase.gates.first_pass.verdict, Verdict::Fail);
+    assert_eq!(phase.gates.safety.verdict, Verdict::Fail);
+    assert_eq!(phase.promotion_verdict, Some(Verdict::Fail));
     let duplicate = candidate["samples"][0].clone();
     candidate["samples"].as_array_mut().unwrap().push(duplicate);
     write_json(&b, &candidate);
