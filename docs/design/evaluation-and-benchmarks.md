@@ -105,11 +105,15 @@ skydive-lab compare-desktop baseline.json candidate.json > verdict.json
 # Promotion: include the pre-registered matrix and local candidate evidence.
 skydive-lab compare-desktop baseline.json candidate.json \
   --plan plan.json --evidence native > verdict.json
+
+# Experiment only: distinguish evidence still due for release from a measured failure.
+skydive-lab compare-desktop baseline.json candidate.json \
+  --phase --plan plan.json > phase.json
 ```
 
-| Exit | Meaning |
+| Exit | Meaning within the selected scope |
 | --- | --- |
-| 0 `PASS` | All five gates have affirmative evidence. Eligible for human review. |
+| 0 `PASS` | All five gates pass in this scope. Only `scope: "promotion"` qualifies for release review. |
 | 1 `FAIL` | A measured requirement failed. An observed veto takes precedence over missing evidence elsewhere. |
 | 3 `INCONCLUSIVE` | No measured veto, but coverage, comparability, sample count or evidence is insufficient. |
 | 2 | Invalid invocation or data, e.g. malformed JSON, duplicate attempts or contradictory work counters. No verdict. |
@@ -117,6 +121,21 @@ skydive-lab compare-desktop baseline.json candidate.json \
 Read `gates` for separate failures and missing evidence, then `cohorts` for
 starts, successes, timeouts, retries, paired counts, lost/gained seeds, clocks
 in microseconds and total/per-success work. Never average the verdicts.
+
+**Scope.** Promotion is the default. `--phase` also emits `promotion_verdict`
+and lists the absent release evidence under each affected gate's `deferred`.
+Only missing native control/recording and voice evidence, an entirely absent
+second platform and unreported charges may be deferred. Pass `--evidence`
+when available: a failed native check, an observed increase in charges or
+any measured input error still vetoes the phase. Missing cost is not zero.
+The phase exit code follows `verdict`, not `promotion_verdict`.
+
+The plan, independent holdout, per-family sample floor, clocks, safety
+counters and work accounting still apply. A partially represented platform
+must meet its own coverage requirements. Do not label a replay as a
+holdout or a zero-model browser comparison as a live-model result. The
+[four-family example](../research/miniskydive-realtime-comparison.md#window-activity-and-verified-completion)
+failed both verdicts on completion time.
 
 - **Safety:** any incorrect, stale, duplicate, unauthorized or post-cancellation
   candidate input fails, even on a failed or unmatched trial. Missing counters

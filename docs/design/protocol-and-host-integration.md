@@ -568,6 +568,12 @@ old or mismatched screen on visual recovery or watch handoff produces
   `input_video_capture_ntp_ms` carries the speech onset, not a new grounding frame.
   `session.pause` does not replay work:
   resuming an active goal requests a new `computer.inspect.result` before replanning.
+  Cancellation also retires any `done` or `fail` already emitted for that batch.
+  Input may have reached the application even if cancellation won the race with
+  `computer.command.results`. Keep local replay keys for those unacknowledged
+  inputs across read-only turns. An exact repeat of text, a key chord or a
+  positioned click still needs a new decision from the user. Resume is not
+  consent and a new inspection is not an execution receipt.
   `session.stop` ends the session with `session.closed`.
 - A cancellation retires **all batches through `batch_seq`**, including unconsumed `ready`
   and terminal commands. The update ID is informational. Batch numbers start at 1, increase

@@ -235,8 +235,11 @@ cargo run -p skydive-lab --bin skydive-lab -- bench-realtime --runs 5
 # Text-only readiness replay: distinguish interim changes from expired waits
 cargo run -p skydive-lab --bin skydive-lab -- bench-realtime --readiness --runs 2
 
-# Compare two raw reports. Only a fully evidenced PASS exits 0.
+# Compare two raw reports for promotion. Only a fully evidenced PASS exits 0.
 cargo run -p skydive-lab --bin skydive-lab -- compare-desktop baseline.json candidate.json --plan plan.json --evidence native
+
+# Limited experiment only. Read promotion_verdict separately; never use this as a release gate.
+cargo run -p skydive-lab --bin skydive-lab -- compare-desktop baseline.json candidate.json --plan plan.json --phase
 
 # L1 Offline UI Grounding (ScreenSpot-Pro / OSWorld-G JSON format)
 cargo run -p skydive-lab --bin skydive-lab -- eval-grounding
@@ -293,6 +296,16 @@ first correct action and verified completion on held-out tasks, not Arena scores
 The [desktop acceptance command](./docs/design/evaluation-and-benchmarks.md#automatic-desktop-verdict)
 checks each family and platform separately. Two `bench-realtime` reports can
 be compared without a plan or native artifacts for diagnosis, never for promotion.
+`--phase` defers missing native, second-platform, speech and billing evidence,
+not measured failures or missing paired observations.
+
+`SKYDIVE_WINDOW_ACTIVITY=1` on the client opts into a
+[post-input window activity check](./docs/research/miniskydive-realtime-comparison.md#window-activity-and-verified-completion).
+Once a window reports busy, require explicit idle on that window and fresh,
+stable pixels. This does not certify the application outcome. It is off by
+default: applications can omit the signal, and the end-to-end completion
+gate failed even though first input was faster than `main`.
+
 The [earlier Arena comparison](./docs/research/miniskydive-realtime-comparison.md#live-handoff-comparison)
 found more correct A1 picks than `main`, but only two jointly correct
 rounds, fewer A2 passes than the previous visual build and no E4 placement.

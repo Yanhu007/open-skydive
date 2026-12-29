@@ -328,6 +328,29 @@ separate from changes to polling, sampling or inference. Compare the full
 state and dirty mask before interpreting any faster measurements. Recheck
 the unchanged time budget on the platform that missed it.
 
+**Window activity:** [reject blanket faster polling](../research/miniskydive-realtime-comparison.md#window-activity-and-verified-completion).
+It returned more transient states. The opt-in activity check improves
+read-back when the application reports the transition, but the
+[phase comparison](evaluation-and-benchmarks.md#automatic-desktop-verdict)
+still fails verified completion against `main`. Do not promote either the
+activity policy or an instant-route speed claim.
+
+1. [The continuous-source comparison](../research/miniskydive-realtime-comparison.md#continuous-capture-and-direct-read-priority)
+   reproduced starvation of fresh pulls and justified giving them priority.
+   Keep that fix, not a broader rollout of continuous capture. Next measure
+   the time spent acquiring, transferring and decoding each real frame
+   separately. Compare provider CPU costs and source age as well as missed
+   updates. Keep resolution, privacy checks and observation requirements fixed.
+2. For applications without a reliable activity signal, require a separate
+   outcome witness before claiming a durable result. Test equal visible
+   prefixes with different eventual outcomes, including after the deadline.
+   Do not use page labels, individual delays, task IDs or the scoring oracle
+   to decide when to stop.
+3. Freeze new applications and compare both clocks against `main` and the
+   preceding build again. Deferred release evidence does not explain a
+   measured phase failure. Keep the recording and live-provider work below
+   separate from these local experiments.
+
 **Next safety comparison:** on new tasks, measure legitimate repeats,
 incorrect dispatches, approval latency, native focus changes, retired
 targets, refusals and cancellation during approval. Do not infer a grant

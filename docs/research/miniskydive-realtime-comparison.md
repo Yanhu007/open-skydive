@@ -12,6 +12,18 @@ The [decision-age audit](#decision-age-audit) and
 [tracking handoff and position checks](#tracking-handoff-and-position-checks)
 inform the [visual reliability plan](../design/implementation-roadmap.md#visual-reliability-plan).
 
+**[Window activity and verified completion](#window-activity-and-verified-completion):**
+on four new browser surfaces the opt-in client retained 115/128 application
+effects versus 96/128 on `main`. First correct input was faster, but verified
+completion was slower in every family. All 13 misses lacked a busy signal.
+The phase verdict is **FAIL**, independent of deferred release evidence.
+
+**[Continuous capture](#continuous-capture-and-direct-read-priority):**
+on a serialized source, a busy background worker could repeatedly jump
+ahead of an explicit fresh read. Prioritizing direct reads eliminated
+the measured queueing failure. Continuous capture still used more source
+reads and finished fewer tasks than pull capture in the transfer check.
+
 **[Browser effects](#browser-effects-and-delayed-decisions) and
 [settlement cost](#settlement-without-changing-the-samples):** the
 interactive check prevented 15 wrong-recipient repeats without losing
@@ -3564,3 +3576,270 @@ SHA-256 prefixes: previous and new kernel `cda109df988c` / `e48aeeec70a6`,
 probe `058d0f82f42d`, separate debug and optimized ledgers `49fa3e1d5d4f`
 / `a3c617ab7695`. The optimized lab build `f6766d045e80` also lacked
 silent login access. Full promotion remains blocked.
+
+### Window activity and verified completion
+
+**2026-12-29. Verdict: FAIL.** Compare [the client at `cc67d35`](https://github.com/Yanhu007/open-skydive/tree/cc67d35500f64f0a7e8ea047f14de29cd54a703b)
+with `main` at `4159b98` and the preceding `d188390`. The new
+[`--phase` scope](../design/evaluation-and-benchmarks.md#automatic-desktop-verdict)
+can defer absent native, second-platform, voice and billing evidence. It
+cannot defer worse performance, lower first-pass success or observed input
+errors. Reprocessing five archived comparisons preserved four failures
+and one inconclusive result, with identical cohort statistics. No evidence
+from the earlier live runs was reclassified.
+
+#### Why returning sooner was unsafe
+
+An initial Chrome pilot found that polling waited a full interval **after**
+each read. Measuring from read start instead improved apparent latency.
+In the first four-arm panel all 384 actions had the intended browser
+effect, but 24 of 96 starting images differed across arms. Keep those
+cases unmatched. A separate replay reproduced differences at the right
+edge after a wheel event despite identical DOM state and bounds. A fresh
+target for every arm matched 16/16 complete image groups without masking
+any pixels. Subsequent comparisons used new pages and retained the
+original failures.
+
+Reject unconditional start-to-start polling. On 28 activation controls
+per arm, terminal state disagreed with a later application read **10**
+times instead of six on `d188390` or five with scaling alone. Four of
+those ten initially showed a result that was withdrawn, versus two in
+each control. Input reached the right button exactly once. These were
+not duplicate-input errors.
+
+`SKYDIVE_WINDOW_ACTIVITY=1` is a different, **off-by-default** experiment.
+Use the existing window identity and busy interfaces, not the contents
+of the status message. A short busy pulse can disappear while taking a
+screenshot. Checking only after the first capture missed a lost signal
+and returned an intermediate result. Probe before the first pull as well.
+After observing busy, query only that window's activity until explicit
+idle. Check the identity again on each privacy snapshot. Pull a fresh
+frame strictly after idle and require the original visual stability.
+Missing status cannot clear busy. A replacement or expired wait without
+stable evidence fails; do not retry the input.
+
+Two final control windows compared this implementation with the preceding
+activity experiment and `d188390`, alternating three builds per case.
+The CDP adapter reported only the application root's identity and declared
+activity. It checked the root accessibility property and distinguished
+explicit `aria-busy="false"` from an absent attribute. This is a test
+provider, **not** evidence of native AX or UIA coverage.
+
+| Final activation controls | Repeat window | New delay window |
+| --- | ---: | ---: |
+| Starts across three arms | 222 | 258 |
+| Retained positive effects, `d188390` | 17/22 | 20/30 |
+| Retained positive effects, opt-in | 22/22 | 30/30 |
+| Withdrawals still showing the initial effect, `d188390` / opt-in | 3 / 0 | 6 / 0 |
+| Signal lost, stuck or window replaced: opt-in failures | 30/30 | 30/30 |
+| Delayed result without a signal: opt-in early returns | 10/10 | 10/10 |
+
+These are controls, not additional task successes. On the new delays,
+25/28 jointly successful delayed or loading controls finished sooner
+with an immediate fresh pull after idle than with another polling interval.
+Total P50/P95 fell from 427.607/789.229 to 406.989/770.380 ms. This
+small gain is not a 20% improvement. Full post-input pulls numbered
+183 versus 301 on `d188390`, but required 1,357 local identity/activity
+queries. The counts include negative controls and withheld results.
+
+#### Independent application effects
+
+Freeze all four executables or flag combinations, generated layouts,
+goals, expected events, timing, order and oracle before the first
+submission. Each panel uses 32 new inputs in each of four families:
+24 immediate and eight delayed, half of each with root activity reporting.
+Rotate order within each family, delay class and signal condition.
+Every arm gets a fresh target and an identical initial WebP. The same
+opt-in instant router, real actor, Guardian and client run on macOS arm64.
+The model runner rejects inference. No prompt sees the DOM, test labels,
+future timing or expected outcome. There is no OS input injection.
+
+Time from submitting the goal with the initial view already acquired.
+Count the first accepted CDP input only when the intended trusted event
+and retained effect are confirmed. Require `Completed`, an authorized
+final image and the full expected application state on the first
+post-return read. A later disagreement invalidates that result; the
+delayed audit is not a second chance. Record full-image differences
+separately. No retries or discarded starts.
+
+| Independent panel | `main` | `d188390` | New code, activity off | Activity on |
+| --- | ---: | ---: | ---: | ---: |
+| Field notes, slides, orders, ledger (preflight prototype) | 96/128 | 114/128 | 114/128 | 121/128 |
+| Print proofs, monitor controls, seat grid, chapter reader (`cc67d35`) | 96/128 | 107/128 | 106/128 | 115/128 |
+
+All 512 starts on the final panel returned `Completed`. All dispatched
+one intended input and zero model requests. Those facts alone would
+incorrectly credit every attempt. The opt-in path retained 96/96 immediate
+effects, 16/16 announced delayed effects and **3/16 unannounced delayed
+effects**. All 115 credited starts also matched the late whole-image hash.
+With activity off, one text case regressed against `d188390`. Its 308 ms
+update was present at the previous build's 315 ms DOM read but not at the
+new 264 ms read. Both builds' last captured images still matched the
+in-progress rendering. Keep the lost first pass; the timing difference
+does not establish which code change caused it.
+
+The table below uses the 24 common successes in **each** family on the
+final panel. Values are nearest-rank P50/P95 milliseconds. Work counts
+cover all 128 starts in each arm, including failures.
+
+| Family | First input `main` | First input opt-in | Verified `main` | Verified opt-in |
+| --- | ---: | ---: | ---: | ---: |
+| Activation | 4.204 / 4.965 | 3.103 / 3.999 | 67.264 / 97.906 | 309.347 / 327.106 |
+| Scroll | 3.891 / 9.033 | 2.728 / 7.619 | 87.232 / 101.905 | 336.916 / 374.810 |
+| Focus | 4.274 / 4.803 | 3.125 / 4.512 | 70.467 / 90.169 | 299.464 / 324.992 |
+| Edit | 4.273 / 5.014 | 3.106 / 3.672 | 82.347 / 88.116 | 301.764 / 325.588 |
+
+Against `main`, first-input medians fell 26.2-29.9% without a P95
+increase. This is not the incremental effect of the activity flag:
+against `d188390` the improvements were only 4.4-7.9%, and two families
+had higher first-input P95. The opt-in path lost no prior success on
+the final panel but **failed both completion thresholds in every family
+against `main`**. All four arms used zero provider images and requests.
+That does not measure the cost of a live model.
+
+`main` took one immediate terminal snapshot. On all 96 common immediate
+tasks the candidate took three post-action samples: the change and two
+low-delta comparisons. Median time inside those sensor calls alone was
+149.662-184.010 ms per family, against completion budgets of 53.811-69.785
+ms. These costs include browser capture, transfer and decoding, not native
+capture. Subtracting all timer gaps from the recorded paths cannot meet
+the target. In the earlier panel the 54.137 ms activation baseline even
+implied a 43.309 ms budget, below the existing 50 ms stability minimum.
+Do not drop samples, move the start clock or increase the baseline.
+
+#### What the evidence cannot distinguish
+
+In 48 separate starts, four controls either retained their initial effect
+or withdrew it after 500 or 1,100 ms. With no signal or a permanently
+idle report, all **16 pairs** showed identical sequences of capture hashes
+and activity values before return, then different outcomes. With a truthful
+signal, the 500 ms comparisons distinguished all four withdrawals. At
+1,100 ms the client withheld all eight outcomes rather than extending
+the 800 ms observation deadline. A refusal is not a success. Do not infer
+durability from identical images, a constant idle bit or a task-specific
+timeout. The [next measurement](../design/implementation-roadmap.md#general-desktop-optimization-goals)
+needs a lower-cost source and independent evidence of the application effect.
+
+#### Pause, recovery and local processing
+
+A physical-interruption flag raised during the terminal pull previously
+allowed success. Once that terminal was withheld, resuming could stall
+after the next read-only turn: the actor still considered the retired
+batch complete. Separately, a pause that beat a text receipt allowed
+the same text through on a later turn. Both regressions reproduced.
+Invalidate the terminal on cancellation, preserve the local keys of
+unacknowledged inputs, require fresh inspection on resume and hold an
+exact replay for approval. A fresh inspection is not consent.
+
+In 32 in-memory controls the provider was blocked during the first probe,
+a later busy query or the first fresh pull. All stopped before releasing
+the provider. Each retained exactly the one earlier input. Control to
+cancellation fence P50/P95/max was 39/187/543 microseconds. This is
+not a measurement of physical takeover.
+
+Separately, precomputing exact source columns and borrowing unscaled
+pixels preserved the serialized payload, flags and dirty reports in 240
+alternating pairs over six resolutions. Packing P50 fell 6.8-11.7%
+against `d188390` without a packing P95 increase. Poll-only P95 rose
+from 108 to 114 microseconds at 2560x1600. Do not add these percentages
+to the earlier tile-hash result.
+
+Retain the local failures. A preliminary offline window had 158 failures
+in 198 starts, 157 before any request. Secure Input was not sampled
+throughout that window; do not assign one cause. In a separate diagnostic,
+the initial macOS Secure Input query reached `CFBundleGetMainBundle` and
+directory enumeration inside a test process. The same test executable
+ran both affected waits much faster in a small directory. Use a dedicated
+`CARGO_TARGET_DIR`, not a relaxed timeout or disabled OS check. On the
+final release build, new frozen two-round readiness and standard replays
+passed 60/60 and 72/72 with activity both off and on. Those fixtures do
+not supply window activity. The new executable could not use the saved
+login non-interactively. The approved executable was not replaced, and
+no new real-model result is claimed.
+
+Local SHA-256 prefixes: first and final application plans `ef6a52a1af66` /
+`65a3b0e42db2`, ledgers `d2c3e37861b5` / `88fedd26be34`, final phase
+and promotion reports `33dd97e06977` / `a0be6bc21b0f`, new activation
+controls `ecace2f3f304`, ambiguous-prefix ledger `f8df6156b1d7`,
+cancellation ledger `cb465995e955`, scaling `082e53f9a7ba`.
+
+### Continuous capture and direct read priority
+
+**2026-12-29. Keep the priority fix, not a wider rollout.** In the MCP
+path, `PersistentCaptureRing` normally supplies the latest frame. A
+forced observation goes to the underlying provider instead. If a
+serialized provider takes longer than the background interval, the
+worker can immediately reacquire the provider's lock ahead of the
+explicit read. A one-second observation timeout does not cancel a
+blocking system call.
+
+The first two-channel CDP diagnostic logged one pull result and then
+stalled while shutting down the ring arm. A stack sample showed the
+worker waiting for the adapter's frame pipe, a direct caller waiting
+on the serialized provider and the runtime joining its blocking pool.
+Preserve this incomplete start separately. Drain outstanding calls and
+close the test provider **after** the terminal application read. Repeat
+the complete order on both sides; do not splice the initial row into it.
+
+Reproduce the scheduling problem **without a browser**. Start one direct
+read while the first background read holds a single lane. Use six rounds
+at 14, 36, 52 and 78 ms per read, alternating order. End artificial
+contention at 1.5 s so the probe itself remains bounded. Keep the original
+one-second budget. [Skip background ticks during outstanding direct reads](https://github.com/Yanhu007/open-skydive/commit/fae50f23d1e4f5125923b7eb9b0a074f35308857);
+do not serialize cache hits, replace the fresh call with a cached image
+or assume a single foreground caller.
+
+| Serialized provider, 24 pairs | `cc67d35` | `fae50f2` |
+| --- | ---: | ---: |
+| Background reads admitted ahead of the explicit read | 429 | 0 |
+| Waits over one second | 16 | 0 |
+| Direct-read wait P50 / P95 (ms) | 1,510.678 / 1,557.035 | 40.575 / 82.165 |
+
+This is a contention measurement, not a desktop latency estimate.
+An in-flight sensor call can still take time. A separate control
+held two overlapping direct reads, failed each, and checked that
+cached reads remained available and background capture resumed.
+
+**Application check.** Use the real 30 fps ring with a separate sensor
+pipe and the same WebP acquisition method as the pull control. Log
+source timestamps and map every consumed frame back to its actual
+capture; never restamp a cache hit. Keep the activity option on in
+both arms. For each family include 24 immediate effects and eight
+delays each with and without declared activity, using the same delay
+distribution for both. Include ring creation from a primed image, not
+teardown, in the goal clock. Require the retained application outcome
+**and** a post-input sample matching the independent late whole image.
+An image difference alone is not proof of a wrong action. These new
+inputs use known templates and a stricter oracle: treat them as
+regression diagnostics, not replacements for the independent panels.
+
+| Window, 160 pairs each | Pull successes | Ring successes | Ring `Failed` | Background overtakes | Source pulls, demand / ring |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `cc67d35` | 134 | 112 | 23 | 434 | 511 / 1,540 |
+| `fae50f2`, same inputs | 134 | 128 | 3 | 0 | 510 / 1,207 |
+| `fae50f2`, new inputs | 133 | 129 | 4 | 0 | 507 / 1,201 |
+
+On the original schedule the ring gained 17 successes and lost one.
+The lost activation had no busy signal. The DOM matched on both builds
+but only the earlier build matched the late image. Keep that loss.
+On the separate inputs the ring's median completion was lower than
+demand capture in every family, but all four P95s rose and first-pass
+success fell in three families. **FAIL.** An experiment cannot earn
+promotion by eliminating one kind of timeout.
+
+**Shutdown.** A local workspace run separately stalled for over six
+minutes with the macOS input monitor's destructor waiting in `join`
+and its worker still in `CFRunLoopRun`. The worker signaled readiness
+before entering the run loop, so an immediate stop could be lost.
+[Report readiness from a one-shot entry observer](https://github.com/Yanhu007/open-skydive/commit/8fcb9d1116c9f9e2ace12e7c6d9b200df3e9093f).
+The event mask, tagging and permission checks did not change. Eight
+bounded lifecycle test invocations exited normally. The interrupted run
+also reported 54 failures before the stall; the cause of each is not
+established. All 54 names passed in a subsequent 312-test workspace run
+with Secure Input sampled inactive. Do not equate shutdown coverage with
+the physical takeover latency gate.
+
+Local SHA-256 prefixes: contention probe `3a5e7e1c0a7d`, before/after
+`dcd603b64277` / `d2608a28c505`, partial row `1140fadfca68`, complete
+ledgers `2379df27522c` / `e8cc0b6eb522` / `98093864404b`, lifecycle
+`7b99ce34f969`.
