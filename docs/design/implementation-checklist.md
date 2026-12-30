@@ -6,7 +6,9 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
 
 ## Realtime convergence tracker
 
-**2026-12-30 · [PR #24](https://github.com/Yanhu007/open-skydive/pull/24) · Phase 1 in progress.**
+**2026-12-30 | [PR #24](https://github.com/Yanhu007/open-skydive/pull/24) | Core frozen; speed verdict: FAIL.**
+The [three-way regression and feasibility check](../research/miniskydive-realtime-comparison.md#reduced-core-and-the-settlement-floor)
+rule out meeting the measured targets through faster capture alone.
 Stop adding features to the realtime loop. This is the active order of work;
 the milestone history below records what was tried, not what should ship.
 Check an item only with its revision and evidence. Record failures separately
@@ -22,7 +24,7 @@ runtime paths, not the evidence or tests that expose their limits.
 | --- | --- |
 | [Pinned `main` (`4159b98`)](https://github.com/Yanhu007/open-skydive/tree/4159b98ca512a7c20124530ee3d4456c18f56158) | Product comparison. Never move this reference to make a timing target easier. |
 | [Full experiment (`259d2d9`)](https://github.com/Yanhu007/open-skydive/tree/259d2d9f13182af0104a3f56cc151ccdef42147c) | Pre-cleanup source, all flags, historical studies and negative controls. Reproduce retired experiments here. |
-| Reduced core | Not frozen yet. Record the SHA, flags and build IDs after phase 1. Use it to attribute later changes, not to replace `main`. |
+| [Reduced core (`c9a640f`)](https://github.com/Yanhu007/open-skydive/tree/c9a640ffd1aecc7951951df52b48d046fe9090e4) | Attribute cleanup effects against the full experiment, not instead of `main`. Local ARM lab SHA-256 prefixes: `16a010e79b14` before and `22dad5d9cc39` after. No environment overrides. |
 
 **Starting decision: FAIL.** The [isolated browser panel](../research/miniskydive-realtime-comparison.md#window-activity-and-verified-completion)
 at `cc67d35` retained 96/128 effects on `main`, 107 on `d188390`, 106 with
@@ -34,22 +36,31 @@ not a live-model score or a new run of `259d2d9`.
 ### 1. Reduce and separate
 
 - [x] **C1.0 Freeze.** Preserve the full experiment above and its [research record](../research/miniskydive-realtime-comparison.md). Keep Core Realtime, Safety & Reliability, Evaluation and Experimental changes separately reviewable.
-- [ ] **C1.1 Retire failed delegation.** Remove the one-step model, socket, deadline, prompts and counters together. Keep the primary's visual wait, expiry, interruption, recovery and independent review checks. Retain [both negative cohorts](../research/miniskydive-realtime-comparison.md#live-one-step-watch-experiments).
-- [ ] **C1.2 Remove repeated work.** Reuse the authorized settlement thumbnail on publication and refresh. Verify the same final pixels, timestamps, context ordering and privacy boundaries.
-- [ ] **C1.3 Consolidate control.** Share duplicate desktop commands without breaking host APIs or creating a second receiver. Check live HUD/MCP steering, approvals, delayed speech, cancellation and takeover.
-- [ ] **C1.4 Isolate experiments.** Keep ablations in the lab. Separate adaptive routing, tracking, cue actions, drag feedback, window activity and extra motion sampling from the core. Do not silently alter ordinary tasks or remove guards that protect them.
-- [ ] **C1.5 Bound responsibilities.** Separate dispatch, observation, verification and cancellation in the actor and executor. Preserve real drag/hold release, target identity, uncertain receipts, single-use approval, capture exclusion, operator priority, connection retirement and direct-read priority. Keep deterministic regressions with their fixes.
-- [ ] **C1.6 Close the engineering baseline.** Verify the reduced core and record its revision. Preserve the [Intel tracking failures](../research/miniskydive-realtime-comparison.md#tracking-after-a-delayed-sensor-read) and [subsequent incomplete hosted run](https://github.com/Yanhu007/open-skydive/actions/runs/52528321186). Investigate the missing Intel result without loosening budgets or selecting a passing retry.
+- [x] **C1.1 Retire failed delegation (`a3540e8`).** Removed the one-step model, socket, deadline, prompts and counters. The runner matches `main`. Retain [both negative cohorts](../research/miniskydive-realtime-comparison.md#live-one-step-watch-experiments), primary wait/expiry, interruption, recovery and independent review.
+- [x] **C1.2 Remove repeated work (`44a14f3`).** Reuse only the authorized settlement thumbnail. The final control matched 54 packets with 30 fewer thumbnail calls and no skipped captures.
+- [x] **C1.3 Consolidate control (`b89a5c9`).** One embedded command implementation, both public APIs. HUD/MCP control-plane tests cover steering, approvals, delayed speech and cancellation. The executor remains the only receiver for a live task; physical UX is a release check.
+- [x] **C1.4 Isolate experiments (`1719769`).** Separate product builds omit the three [lab ablations](evaluation-and-benchmarks.md#matched-realtime-replay). Keep adaptive, visual, motion and window policies opt-in. Check track identity, cue order and drag feedback before dispatch.
+- [x] **C1.5 Bound responsibilities (`c9a640f`).** Share Guardian events across dispatch paths. Separate result evidence, post-input observation and cancellation previews. Actor and executor loops fell from 1,328/1,269 to 1,148/1,184 lines; these are still large. Keep drag/hold release, uncertain receipts, single-use approval, capture exclusion, operator priority, connection retirement and direct-read regressions.
+- [ ] **C1.6 Close hosted G0.** Local ARM: 312 tests, strict Clippy, fmt, six system probes and 14 Guardian controls passed. Preserve the [Intel tracking failures](../research/miniskydive-realtime-comparison.md#tracking-after-a-delayed-sensor-read) and [two incomplete Clippy runs](https://github.com/Yanhu007/open-skydive/actions/runs/52528321186). On [`c9a640f`](https://github.com/Yanhu007/open-skydive/actions/runs/52745243844), Intel and Windows completed G0; [ARM](https://github.com/Yanhu007/open-skydive/actions/runs/52745243844/job/163248246739) and its [capacity-only retry](https://github.com/Yanhu007/open-skydive/actions/runs/52745243844/job/163259137750) acquired no runner. Require a complete hosted matrix; do not loosen budgets or discard failures.
+
+Local interruptions: three timed gesture tests failed across runs in a
+directory with over 458,000 entries. The identical test executable passed
+all three together from a small directory. A separate semantic-input
+timeout coincided with macOS Secure Input active on recheck. Neither
+observation establishes every timeout's cause. The final workspace run
+used an isolated `CARGO_TARGET_DIR` and unchanged protections and deadlines.
 
 ### 2. Re-establish baselines
 
-- [ ] **C2.1** After C1, freeze all three arms, matched flags, initial observations, order, oracles and trial counts. Report immediate, delayed, no-signal, moving-target and live-model work separately. Include lost first passes, retries and all starts. Do not pool cold, warm, scripted and zero-model paths.
-- [ ] **C2.2** Reproduce failures on development fixtures; separate acquisition, transfer, decode, masking, encoding, wait and model time. Compare against the full experiment for regressions and pinned `main` for product goals. Keep [continuous capture](../research/miniskydive-realtime-comparison.md#continuous-capture-and-direct-read-priority) a separate control.
+- [x] **C2.1 Development baseline (`c9a640f`).** Freeze three release builds, instant router only, all 128 old inputs and six arm orders. Initial images matched on all 384 starts. The full and reduced builds retained identical outcomes including the same 23 misses. Keep [continuous capture](../research/miniskydive-realtime-comparison.md#continuous-capture-and-direct-read-priority) and the 118 tracking controls separate.
+- [x] **C2.2 Local decomposition (`c9a640f`).** Measure screenshot delivery, bridge, decode and gaps separately. Replay masking and encoding off the task clock. Verified completion failed in all four families, even without inference.
+- [ ] **C2.3 Live comparison.** The candidate failed the non-interactive login check. Keep the previously authorized binary unchanged. With silent access on the actual builds, freeze matched goals, provider settings and order before measuring. Include lost first passes, retries and all starts. Do not pool cold, warm, scripted and zero-model paths.
 
 ### 3. Test feasibility before expanding scope
 
-- [ ] **C3.1** Time-box one prototype to **4-6 hours** after C2. Test a cheaper native frame source and scoped AX/UIA notifications. Overlap observation with execution, not dependent input with unchecked results. Separate dispatch receipts, visual change and durable application evidence; test identical prefixes followed by opposite outcomes.
-- [ ] **C3.2** Stop if the measured critical path alone exceeds the per-family completion budget or if safety, first pass or work regresses. The last browser sensor alone took 150-184 ms against 54-70 ms budgets. Recompute from the frozen pairs, not those example constants. No further tuning without a new, falsifiable mechanism. Investigate live inference separately from local processing.
+- [x] **C3.0 Stop the capture-only hypothesis (`c9a640f`).** A memory source with 120 Hz synthetic wakes still returned intermediate pixels on 32/32 delayed inputs. The unchanged 50 ms minimum exceeds three recomputed family budgets. No native listener or capture rollout.
+- [ ] **C3.1 Conditional prototype.** Only reopen for a new, falsifiable outcome signal scoped to the recipient and action. Time-box one lab prototype to **4-6 hours**. Distinguish receipts, visual changes and durable outcomes. Include identical prefixes followed by opposite outcomes, lost signals, withdrawal, replacement and takeover. Retain the guarded fallback when evidence is absent.
+- [ ] **C3.2 Decision.** Stop if the measured critical path alone exceeds any family budget, or if safety, first pass or work regresses. Recompute from frozen pairs. No timer tuning to fit examples. Investigate live inference separately.
 
 ### 4. Independent acceptance
 
@@ -121,7 +132,7 @@ not a live-model score or a new run of `259d2d9`.
   - [x] On unexpected upstream `/responses` SSE disconnect mid-batch, report exact executed command watermark via `ClientEvent::ComputerCommandResults` so the server resumes without duplicate clicks.
 - [x] **5.4 Adaptive Visual Settlement Wait**
   - [x] Run `SettlementDetector::reset_wait()` after each batch (initial wait up to `120 ms`, settle after 2 consecutive frames with `<= 1` dirty tile, hard cap `1,500 ms`).
-  - [x] Support early wakeup when an AX/UIA focus or value-change event fires.
+  - [x] Expose an early wakeup handle for host focus or value-change events. Native AX/UIA listeners are not connected.
   - [x] Emit `ClientEvent::ComputerCommandResults { batch_seq, settled_in_ms, results }` and push the next observation frame.
 - [x] **5.5 Multi-Step `SidecarMcpBackend::run_task`**
   - [x] Drive the full multi-step loop until `done` / `needs_confirmation` / `paused_by_user` / `max_steps` and return 1 bounded final verification WebP image.

@@ -342,10 +342,11 @@ activity policy or an instant-route speed claim.
 
 1. [The continuous-source comparison](../research/miniskydive-realtime-comparison.md#continuous-capture-and-direct-read-priority)
    reproduced starvation of fresh pulls and justified giving them priority.
-   Keep that fix, not a broader rollout of continuous capture. Next measure
-   the time spent acquiring, transferring and decoding each real frame
-   separately. Compare provider CPU costs and source age as well as missed
-   updates. Keep resolution, privacy checks and observation requirements fixed.
+   Keep that fix, not a broader rollout of continuous capture. The
+   [reduced-core comparison](../research/miniskydive-realtime-comparison.md#reduced-core-and-the-settlement-floor)
+   separated screenshot delivery from local transfer, decode and inter-read
+   gaps. Even an in-memory source with dense wakeups missed three completion
+   budgets. Do not pursue a faster sensor alone or retune the timers.
 2. For applications without a reliable activity signal, require a separate
    outcome witness before claiming a durable result. Test equal visible
    prefixes with different eventual outcomes, including after the deadline.

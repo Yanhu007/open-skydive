@@ -12,6 +12,11 @@ The [decision-age audit](#decision-age-audit) and
 [tracking handoff and position checks](#tracking-handoff-and-position-checks)
 inform the [visual reliability plan](../design/implementation-roadmap.md#visual-reliability-plan).
 
+**[Reduced core and the settlement floor](#reduced-core-and-the-settlement-floor):**
+the cleanup preserved the same 105/128 browser outcomes. Faster capture
+alone cannot meet three of the four measured completion budgets. Keep
+the defaults and follow the [convergence tracker](../design/implementation-checklist.md#realtime-convergence-tracker).
+
 **[Window activity and verified completion](#window-activity-and-verified-completion):**
 on four new browser surfaces the opt-in client retained 115/128 application
 effects versus 96/128 on `main`. First correct input was faster, but verified
@@ -3888,3 +3893,91 @@ panels above did not use continuous motion and are not rescored.
 Local SHA-256 prefixes: timing plan `ecde924f17ac`, calibrated original
 ledger `8d244f27f1c5`, separate original / corrected `8bf7f790ef54` /
 `819c16fc1b5e`, corrected gap controls `6a7c39e842c9`.
+
+### Reduced core and the settlement floor
+
+**2026-12-30. Same first-pass outcomes after cleanup; speed verdict: FAIL.** We froze
+[`4159b98`](https://github.com/Yanhu007/open-skydive/tree/4159b98ca512a7c20124530ee3d4456c18f56158)
+as `main`, [`259d2d9`](https://github.com/Yanhu007/open-skydive/tree/259d2d9f13182af0104a3f56cc151ccdef42147c)
+as the full experiment and [`c9a640f`](https://github.com/Yanhu007/open-skydive/tree/c9a640ffd1aecc7951951df52b48d046fe9090e4)
+as the reduced core. The newer `81d04ce` on `main` changes only documentation.
+The cleanup removed a net 300 lines of Rust including tests. It did not
+remove the earlier failures or change the gates.
+
+**Equivalence controls.** On six synthetic display sizes, we counted calls to
+`thumbnail` in separate instrumented builds. Across 30 pairs, both made
+84 reads and emitted the same 54 packets after checking each timestamp
+against its source and normalizing it to the sample index. Calls fell from
+102 to 72. A change confined to masked pixels did not enter history.
+Both rejected all six stale refreshes and six private-window replacements.
+This saves local work, not captures or model images.
+
+Two-round offline [replay](../design/evaluation-and-benchmarks.md#matched-realtime-replay)
+matched 72/72 standard and 60/60 readiness trials on both builds. All 420
+decisions matched apart from clocks and ages, including keyframe presence.
+Requests/image parts were unchanged at 220/398 and 200/292 respectively.
+Both comparisons were `INCONCLUSIVE`: these are neither independent holdouts
+nor complete input audits. On the separate [moving-patch grid](#tracking-after-a-delayed-sensor-read)
+each build hit 28/28 centers per pacing mode and refused all three excessive
+gaps without movement. `main` lacks `track`. The new executable could not
+read the saved login non-interactively; no live inference was attempted.
+
+**Application regression.** We reused the [128 previous inputs](#independent-application-effects)
+as `source: replay`, not new holdouts. The three separate release builds
+used the same instant router, all other experiments off, fresh
+Chrome targets, byte-matched starting images and all six arm orders. All
+384 starts returned `Completed` with one intended trusted input and no
+model call. Count only exact application state at return retained on a
+later read. `main` kept 96/128; full and core kept **the same 105/128**.
+Both PR builds retained 96 immediate effects, six of 16 delayed effects
+with activity declared and three of 16 without. Neither queried activity. Both made 401
+post-input reads versus 128 on `main`. Keep all 23 delayed misses.
+
+Times in ms, nearest-rank P50/P95 on the **same 24 immediate successes**
+per family. Start at submission with the initial image acquired. End at
+accepted input and independently verified return, respectively.
+
+| Family | First: main | First: full | First: core | Verified: main | Verified: full | Verified: core |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Activation | 3.947/4.387 | 2.987/3.344 | 2.946/3.496 | 56.104/88.079 | 286.497/317.894 | 281.691/318.973 |
+| Scroll | 3.814/9.439 | 2.886/9.554 | 3.394/12.730 | 86.882/91.506 | 285.645/337.264 | 286.496/341.877 |
+| Focus | 3.956/4.765 | 3.084/3.595 | 2.960/3.893 | 55.803/88.741 | 287.359/316.347 | 269.721/317.602 |
+| Edit | 3.960/4.775 | 3.000/3.584 | 3.018/3.494 | 54.696/90.241 | 285.044/318.637 | 268.851/317.933 |
+
+Scroll missed both first-input thresholds against `main`. Every family
+missed both verified thresholds. Core also failed the speed gates against
+full. No causal speed claim from a single window.
+
+Each of the 96 core returns above used three post-input pulls. Summed
+sensor time per task had family medians of 126.1-140.7 ms. CDP screenshot
+and delivery alone took 121.8-134.2 ms, WebP decode 5.8-6.2 ms, base64
+unpack under 0.05 ms and the local bridge residual under 0.42 ms. Gaps
+from input to first read and between reads, **excluding** sensor time,
+totaled 138.3-138.4 ms at P50, including scheduling and local processing.
+Both components separately exceeded the entire family budget on all 96
+starts. Do not add medians. A separate CPU replay of the final frame after
+verification matched every returned image: privacy under 1 microsecond
+at P50 on a synthetic tree with no password fields, packing 1.84-2.04 ms
+on the core. This is not native capture or accessibility cost.
+
+**Stop the capture-only proposal.** The P50 budgets here are 44.88 ms for
+activation, 69.51 for scroll, 44.64 for focus and 43.76 for edit. On this
+path a mutation starts [settlement](../../crates/skydive-platform/src/observation.rs)
+before the instant terminal. Waking a poll does not remove the 50 ms minimum;
+the forced-read deadline is 800 ms. Three budgets are already below that minimum.
+
+To check this independently, we replaced the browser with a 320x180 memory
+sensor, not a faster application. We replayed the 128 inputs twice, alternating
+timer-only and unconditional 120 Hz notifications through `ax_wakeup_handle`.
+No outcome information enters a wake. From input to executor return on
+the 96 immediate transitions, P50/P95 fell from 141.008/143.304 ms to
+51.676/59.684 ms. Median pulls rose from three to six. The final image
+still showed an intermediate state in 31/32 delayed controls without pulses
+and **32/32** with them. Do not ship frequent polling, reduce the stability
+requirement or treat this as an AX/UIA or desktop score. A new proposal
+must first demonstrate a trustworthy outcome signal tied to the original
+action and recipient, including withdrawal and missing-signal controls.
+
+Local SHA-256 prefixes: three-arm plan `eb609a09c1f3`, ledger `46be3dac3616`,
+tracking plan `0a878aefda93`, memory plan `b22b061f0a75`, ledger `3dd3388dfe28`,
+frame-control logs `0ca1f04bd6bf` / `0787a202296f`.
