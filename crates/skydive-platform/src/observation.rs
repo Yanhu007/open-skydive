@@ -403,13 +403,55 @@ pub(crate) fn changed_bands(
     (row, column)
 }
 
+/// Keep the masked pixels and the exact thumbnail used for settlement together.
+pub(crate) struct ObservedFrame {
+    pub full: CapturedRgbaFrame,
+    pub thumbnail: CapturedRgbaFrame,
+}
+
+impl ObservedFrame {
+    pub fn new(full: CapturedRgbaFrame) -> Self {
+        Self {
+            thumbnail: thumbnail(&full),
+            full,
+        }
+    }
+}
+
 pub(crate) struct Evidence {
-    pub current: CapturedRgbaFrame,
+    pub current: ObservedFrame,
     pub motion: Vec<CapturedRgbaFrame>,
     pub track_motion: bool,
     pub capture_ms: u32,
     pub passive_wait: Option<PassiveWaitTiming>,
     activity: ActivityFence,
+}
+
+fn remember_motion(samples: &mut Vec<CapturedRgbaFrame>, sample: CapturedRgbaFrame) {
+    if samples.len() >= MAX_CONTEXT_FRAMES - 1 {
+        samples.remove(0);
+    }
+    samples.push(sample);
+}
+
+impl Evidence {
+    fn refresh(&mut self, frame: CapturedRgbaFrame) -> Result<(), PlatformError> {
+        if frame.capture_ntp_ms <= self.current.full.capture_ntp_ms {
+            return Err(PlatformError::Capture(
+                "post-stream frame was not refreshed".into(),
+            ));
+        }
+        let latest = ObservedFrame::new(frame);
+        let previous = std::mem::replace(&mut self.current, latest);
+        if previous.thumbnail.rgba != self.current.thumbnail.rgba {
+            remember_motion(&mut self.motion, previous.thumbnail);
+            self.track_motion = true;
+        }
+        if let Some(wait) = &mut self.passive_wait {
+            wait.refreshed_after_stream = true;
+        }
+        Ok(())
+    }
 }
 
 /// Sample the gap between decisions, not just the few polls after injection.
@@ -760,7 +802,8 @@ impl Observation {
                     continue;
                 };
                 let capture_ms = u32::try_from(tick.elapsed().as_millis()).unwrap_or(u32::MAX);
-                let small = thumbnail(&frame);
+                let current = ObservedFrame::new(frame);
+                let small = &current.thumbnail;
                 let diff = detector.push_rgba_frame(
                     small.width as usize,
                     small.height as usize,
@@ -790,7 +833,7 @@ impl Observation {
                         motion.pop();
                     }
                     return Ok(Evidence {
-                        current: frame,
+                        current,
                         motion,
                         track_motion: saw_change || matches!(until, ObserveUntil::IdleWait(_)),
                         capture_ms,
@@ -799,10 +842,7 @@ impl Observation {
                     });
                 }
                 if novel {
-                    if motion.len() == MAX_CONTEXT_FRAMES - 1 {
-                        motion.remove(0);
-                    }
-                    motion.push(small);
+                    remember_motion(&mut motion, current.thumbnail);
                     interval = poll;
                 } else {
                     interval = (interval.max(poll) * 2).min(poll * 4);
@@ -856,7 +896,7 @@ impl Observation {
             .expect("one observation worker")
             .map_err(|err| PlatformError::Capture(format!("observation worker failed: {err}")))??;
         // The model may have kept generating long after we observed settlement.
-        if current_unix_ms().saturating_sub(observed.current.capture_ntp_ms) > 150 {
+        if current_unix_ms().saturating_sub(observed.current.full.capture_ntp_ms) > 150 {
             let started = Instant::now();
             let sample = self.scope.sample_window(true, self.watch_activity).await?;
             if observed.activity.hold(sample.activity)? {
@@ -864,25 +904,8 @@ impl Observation {
                     "window still processing during post-stream refresh".into(),
                 ));
             }
-            let latest = sample.frame;
-            if latest.capture_ntp_ms <= observed.current.capture_ntp_ms {
-                return Err(PlatformError::Capture(
-                    "post-stream frame was not refreshed".into(),
-                ));
-            }
-            let old = thumbnail(&observed.current);
-            if old.rgba != thumbnail(&latest).rgba {
-                if observed.motion.len() >= MAX_CONTEXT_FRAMES - 1 {
-                    observed.motion.remove(0);
-                }
-                observed.motion.push(old);
-                observed.track_motion = true;
-            }
+            observed.refresh(sample.frame)?;
             observed.capture_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
-            observed.current = latest;
-            if let Some(wait) = &mut observed.passive_wait {
-                wait.refreshed_after_stream = true;
-            }
         }
         Ok(observed)
     }
@@ -891,6 +914,41 @@ impl Observation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_advances_both_images_but_keeps_only_distinct_motion() {
+        let frame = |capture_ntp_ms, shade| CapturedRgbaFrame {
+            display_id: 1,
+            capture_ntp_ms,
+            width: 640,
+            height: 2,
+            rgba: vec![shade; 640 * 2 * 4],
+        };
+        let mut evidence = Evidence {
+            current: ObservedFrame::new(frame(10, 0)),
+            motion: Vec::new(),
+            track_motion: false,
+            capture_ms: 0,
+            passive_wait: None,
+            activity: ActivityFence::default(),
+        };
+        let mut newer = frame(20, 0);
+        newer.rgba[4] = 1; // Outside the thumbnail's sampling grid.
+        evidence.refresh(newer).unwrap();
+        assert_eq!(evidence.current.full.rgba[4], 1);
+        assert_eq!(evidence.current.thumbnail.capture_ntp_ms, 20);
+        assert!(evidence.motion.is_empty());
+        assert!(!evidence.track_motion);
+
+        assert!(evidence.refresh(frame(20, 42)).is_err());
+        evidence.refresh(frame(30, 80)).unwrap();
+        assert!(evidence.track_motion);
+        assert_eq!(evidence.motion.len(), 1);
+        assert_eq!(evidence.motion[0].capture_ntp_ms, 20);
+        assert_eq!(evidence.motion[0].rgba[0], 0);
+        assert_eq!(evidence.current.thumbnail.rgba[0], 80);
+        assert_eq!(evidence.current.thumbnail.capture_ntp_ms, 30);
+    }
 
     #[tokio::test]
     async fn a_late_sensor_read_cannot_trigger_a_catch_up_burst() {

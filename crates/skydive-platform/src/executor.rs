@@ -23,8 +23,8 @@ use crate::capture::{
 use crate::coordinates::{CoordinateMapper, DisplayFrameFence, magnetic_snap_logical};
 use crate::held_key::HeldKey;
 use crate::observation::{
-    CaptureScope, MotionWindow, Observation, ObserveUntil, motion_previews, preview, sleep_budget,
-    target_changed, thumbnail,
+    CaptureScope, MotionWindow, Observation, ObserveUntil, ObservedFrame, motion_previews, preview,
+    sleep_budget, target_changed, thumbnail,
 };
 use crate::settlement::SettlementDetector;
 use crate::trace_log::{SessionTraceLogger, TraceRecord, sanitize_command_for_log};
@@ -2802,7 +2802,7 @@ impl ClientExecutor {
             }
         }
         self.last_capture_ms = u32::try_from(cap_start.elapsed().as_millis()).unwrap_or(u32::MAX);
-        self.publish_frame(transport, &raw, scope.generation, &[])
+        self.publish_frame(transport, ObservedFrame::new(raw), scope.generation, &[])
             .inspect_err(|err| tracing::warn!(%err, "screen held"))
             .ok()
     }
@@ -2811,10 +2811,11 @@ impl ClientExecutor {
     fn publish_frame(
         &mut self,
         transport: &ClientTransport,
-        raw: &CapturedRgbaFrame,
+        frame: ObservedFrame,
         generation: u64,
         samples: &[CapturedRgbaFrame],
     ) -> Result<Bytes, PlatformError> {
+        let raw = &frame.full;
         let secondary = self.collect_secondary_frames();
         let enc_start = Instant::now();
         let (payload, _, layout) = build_multi_display_frame_payload(
@@ -2837,7 +2838,7 @@ impl ClientExecutor {
         }
         self.last_encode_ms = u32::try_from(enc_start.elapsed().as_millis()).unwrap_or(u32::MAX);
         self.multi_display_layout = layout;
-        let current = thumbnail(raw);
+        let current = frame.thumbnail;
         let mut motion = if !samples.is_empty()
             && let Some(prior) = self.decision_frame.as_ref()
             && self.decision_generation == generation
@@ -2899,7 +2900,7 @@ impl ClientExecutor {
             self.crop_for = Some(inspection);
             if inspection == Inspection::Refresh {
                 let raw = scope.sample(true).await?;
-                self.publish_frame(transport, &raw, scope.generation, &[])?;
+                self.publish_frame(transport, ObservedFrame::new(raw), scope.generation, &[])?;
             }
         }
         let snap = if let Some(window) = &self.button_window {
@@ -2955,8 +2956,7 @@ impl ClientExecutor {
         if let Some(window) = window {
             evidence.motion.extend(window.into_samples(generation));
         }
-        let webp =
-            self.publish_frame(transport, &evidence.current, generation, &evidence.motion)?;
+        let webp = self.publish_frame(transport, evidence.current, generation, &evidence.motion)?;
         Ok(PublishedObservation {
             settled_ms: u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX),
             webp: Some(webp),
