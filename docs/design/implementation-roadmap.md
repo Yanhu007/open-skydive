@@ -180,6 +180,11 @@ Directly absorbs high-leverage architectural insights from comparative Skydive a
 
 ### Realtime control plan
 
+**Current work:** follow the [realtime convergence tracker](implementation-checklist.md#realtime-convergence-tracker)
+for cleanup, the three-way comparison, the time-boxed architecture
+experiment and independent acceptance. It supersedes the order of the
+historical experiments below, not the product gates.
+
 The [MiniSkydive investigation](../research/miniskydive-realtime-comparison.md) separates
 streaming output from interruptible execution. The five implementation milestones below
 are wired through the application and [matched replay](evaluation-and-benchmarks.md#matched-realtime-replay).

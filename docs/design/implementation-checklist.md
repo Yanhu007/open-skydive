@@ -4,6 +4,59 @@
 
 This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 through Stage 12), audited against actual commit history (`9b74521`..`439b095`) and cross-checked with [architecture.md](./architecture.md), [protocol-and-host-integration.md](./protocol-and-host-integration.md), [implementation-roadmap.md](./implementation-roadmap.md), [evaluation-and-benchmarks.md](./evaluation-and-benchmarks.md), [fast-loop-model-benchmark.md](../research/fast-loop-model-benchmark.md), and [CLAUDE.md](../../CLAUDE.md).
 
+## Realtime convergence tracker
+
+**2026-12-30 · [PR #24](https://github.com/Yanhu007/open-skydive/pull/24) · Phase 1 in progress.**
+Stop adding features to the realtime loop. This is the active order of work;
+the milestone history below records what was tried, not what should ship.
+Check an item only with its revision and evidence. Record failures separately
+from missing results. A correctness fix is reviewable on its own; it is not
+a product speedup or authorization to merge. Keep PR #24 open for manual
+review; do not enable auto-merge.
+
+At the freeze, the PR changed 91 files (+29,757 / -2,406). Documentation
+and `skydive-lab` accounted for 13,716 added lines. Remove unnecessary
+runtime paths, not the evidence or tests that expose their limits.
+
+| Reference | Purpose |
+| --- | --- |
+| [Pinned `main` (`4159b98`)](https://github.com/Yanhu007/open-skydive/tree/4159b98ca512a7c20124530ee3d4456c18f56158) | Product comparison. Never move this reference to make a timing target easier. |
+| [Full experiment (`259d2d9`)](https://github.com/Yanhu007/open-skydive/tree/259d2d9f13182af0104a3f56cc151ccdef42147c) | Pre-cleanup source, all flags, historical studies and negative controls. Reproduce retired experiments here. |
+| Reduced core | Not frozen yet. Record the SHA, flags and build IDs after phase 1. Use it to attribute later changes, not to replace `main`. |
+
+**Starting decision: FAIL.** The [isolated browser panel](../research/miniskydive-realtime-comparison.md#window-activity-and-verified-completion)
+at `cc67d35` retained 96/128 effects on `main`, 107 on `d188390`, 106 with
+window activity off and 115 with it on. First input improved against `main`;
+verified completion missed both latency gates in all four families. The
+13 unannounced misses and the default-path loss remain failures. This is
+not a live-model score or a new run of `259d2d9`.
+
+### 1. Reduce and separate
+
+- [x] **C1.0 Freeze.** Preserve the full experiment above and its [research record](../research/miniskydive-realtime-comparison.md). Keep Core Realtime, Safety & Reliability, Evaluation and Experimental changes separately reviewable.
+- [ ] **C1.1 Retire failed delegation.** Remove the one-step model, socket, deadline, prompts and counters together. Keep the primary's visual wait, expiry, interruption, recovery and independent review checks. Retain [both negative cohorts](../research/miniskydive-realtime-comparison.md#live-one-step-watch-experiments).
+- [ ] **C1.2 Remove repeated work.** Reuse the authorized settlement thumbnail on publication and refresh. Verify the same final pixels, timestamps, context ordering and privacy boundaries.
+- [ ] **C1.3 Consolidate control.** Share duplicate desktop commands without breaking host APIs or creating a second receiver. Check live HUD/MCP steering, approvals, delayed speech, cancellation and takeover.
+- [ ] **C1.4 Isolate experiments.** Keep ablations in the lab. Separate adaptive routing, tracking, cue actions, drag feedback, window activity and extra motion sampling from the core. Do not silently alter ordinary tasks or remove guards that protect them.
+- [ ] **C1.5 Bound responsibilities.** Separate dispatch, observation, verification and cancellation in the actor and executor. Preserve real drag/hold release, target identity, uncertain receipts, single-use approval, capture exclusion, operator priority, connection retirement and direct-read priority. Keep deterministic regressions with their fixes.
+- [ ] **C1.6 Close the engineering baseline.** Verify the reduced core and record its revision. Preserve the [Intel tracking failures](../research/miniskydive-realtime-comparison.md#tracking-after-a-delayed-sensor-read) and [subsequent incomplete hosted run](https://github.com/Yanhu007/open-skydive/actions/runs/52528321186). Investigate the missing Intel result without loosening budgets or selecting a passing retry.
+
+### 2. Re-establish baselines
+
+- [ ] **C2.1** After C1, freeze all three arms, matched flags, initial observations, order, oracles and trial counts. Report immediate, delayed, no-signal, moving-target and live-model work separately. Include lost first passes, retries and all starts. Do not pool cold, warm, scripted and zero-model paths.
+- [ ] **C2.2** Reproduce failures on development fixtures; separate acquisition, transfer, decode, masking, encoding, wait and model time. Compare against the full experiment for regressions and pinned `main` for product goals. Keep [continuous capture](../research/miniskydive-realtime-comparison.md#continuous-capture-and-direct-read-priority) a separate control.
+
+### 3. Test feasibility before expanding scope
+
+- [ ] **C3.1** Time-box one prototype to **4-6 hours** after C2. Test a cheaper native frame source and scoped AX/UIA notifications. Overlap observation with execution, not dependent input with unchecked results. Separate dispatch receipts, visual change and durable application evidence; test identical prefixes followed by opposite outcomes.
+- [ ] **C3.2** Stop if the measured critical path alone exceeds the per-family completion budget or if safety, first pass or work regresses. The last browser sensor alone took 150-184 ms against 54-70 ms budgets. Recompute from the frozen pairs, not those example constants. No further tuning without a new, falsifiable mechanism. Investigate live inference separately from local processing.
+
+### 4. Independent acceptance
+
+- [ ] **C4.1** Freeze unseen applications and layouts. Move every tuning sample to regression only. Keep Arena external; never branch on task IDs, layouts, labels, seeds, known delays or oracle data. Run [paired phase comparisons](evaluation-and-benchmarks.md#automatic-desktop-verdict) with at least 20 joint successes per timed cohort.
+- [ ] **C4.2** Require zero wrong, duplicate, stale, unauthorized or post-cancellation input; no first-pass loss per family and platform; at least 20% lower P50 for **both** first correct input and verified completion versus pinned `main`; neither P95 higher; no extra requests, images or known charges per success including failures.
+- [ ] **C4.3 Release only.** Complete recorded WAA 15/15 and desktop checks on macOS and Windows, physical takeover under 5 ms, real speech and attributable cost per success. Missing evidence here is deferred for the phase only. Known failures still veto it. Run the full promotion verdict before changing defaults; require human review.
+
 ---
 
 ## Completed Baseline (Stages 0–4)
