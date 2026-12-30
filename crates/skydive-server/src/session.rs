@@ -19,9 +19,9 @@ use skydive_proto::dsl::primary_modifier;
 use skydive_proto::{
     AxDiffTracker, ClientEvent, CommandBody, CommandUpdate, CommandUpdateOp, DragFeedback,
     InspectScope, MAX_TRACK_AGE_MS, MOTION_HORIZON_MS, ModelCall, MouseButton, OutcomeSignal,
-    Point, ReasoningEffort, RepeatTarget, SafetyOutcome, SafetyTier, ScreenFramePayload,
-    ServerEvent, ServerMode, SessionCapabilities, TRACK_REST_MS, TrackedTarget, VisualBatch,
-    VisualGesture, format_ax_diff, format_dsl_line,
+    Point, ReasoningEffort, RepeatTarget, SafetyOutcome, ScreenFramePayload, ServerEvent,
+    ServerMode, SessionCapabilities, TRACK_REST_MS, TrackedTarget, VisualBatch, VisualGesture,
+    format_ax_diff, format_dsl_line,
 };
 use skydive_transport::{ServerTransport, TransportError};
 use tokio::sync::mpsc;
@@ -1364,6 +1364,50 @@ impl SessionActor {
         self.transport.send_event(telemetry).await
     }
 
+    async fn check_safety(
+        &mut self,
+        cmd: &CommandBody,
+        disputed: bool,
+    ) -> Result<SafetyOutcome, TransportError> {
+        let (decision, check_id) = if disputed {
+            self.guardian
+                .evaluate_disputed_replay(cmd, &self.latest_action_ctx)
+        } else {
+            self.guardian
+                .evaluate_and_register(cmd, &self.latest_action_ctx)
+        };
+        let (check_id, repeat_target) = match decision.outcome {
+            SafetyOutcome::Allowed | SafetyOutcome::Cancelled => return Ok(decision.outcome),
+            SafetyOutcome::Blocked => (format!("blk-{}", self.command_seq), None),
+            SafetyOutcome::ConfirmRequired => {
+                let id = check_id.expect("Guardian registers every pending confirmation");
+                self.transport
+                    .send_event(ServerEvent::ComputerSafetyStarted {
+                        check_id: id.clone(),
+                        tier: decision.tier,
+                        target_point: self.latest_action_ctx.target_point,
+                    })
+                    .await?;
+                let target = if disputed {
+                    RepeatTarget::for_command(cmd)
+                } else {
+                    None
+                };
+                (id, target)
+            }
+        };
+        self.transport
+            .send_event(ServerEvent::ComputerSafetyFinished {
+                check_id,
+                tier: decision.tier,
+                outcome: decision.outcome,
+                explanation: decision.explanation,
+                repeat_target,
+            })
+            .await?;
+        Ok(decision.outcome)
+    }
+
     async fn execute_instant_batch(
         &mut self,
         commands: Vec<CommandBody>,
@@ -1376,49 +1420,11 @@ impl SessionActor {
         self.state = SessionState::AwaitingResults;
 
         for cmd in commands {
-            let (decision, maybe_check_id) = self
-                .guardian
-                .evaluate_and_register(&cmd, &self.latest_action_ctx);
-            match decision.outcome {
-                SafetyOutcome::Allowed => {
-                    self.emit_ready_command(cmd, capture_ntp_ms, frame_generation)
-                        .await?;
-                }
-                SafetyOutcome::Blocked => {
-                    self.transport
-                        .send_event(ServerEvent::ComputerSafetyFinished {
-                            check_id: format!("blk-{}", self.command_seq),
-                            tier: SafetyTier::Tier1,
-                            outcome: SafetyOutcome::Blocked,
-                            explanation: decision.explanation,
-                            repeat_target: None,
-                        })
-                        .await?;
-                    break;
-                }
-                SafetyOutcome::ConfirmRequired => {
-                    let check_id =
-                        maybe_check_id.unwrap_or_else(|| format!("chk-{}", self.batch_seq));
-                    self.transport
-                        .send_event(ServerEvent::ComputerSafetyStarted {
-                            check_id: check_id.clone(),
-                            tier: SafetyTier::Tier1,
-                            target_point: self.latest_action_ctx.target_point,
-                        })
-                        .await?;
-                    self.transport
-                        .send_event(ServerEvent::ComputerSafetyFinished {
-                            check_id,
-                            tier: SafetyTier::Tier1,
-                            outcome: SafetyOutcome::ConfirmRequired,
-                            explanation: decision.explanation,
-                            repeat_target: None,
-                        })
-                        .await?;
-                    break;
-                }
-                SafetyOutcome::Cancelled => break,
+            if self.check_safety(&cmd, false).await? != SafetyOutcome::Allowed {
+                break;
             }
+            self.emit_ready_command(cmd, capture_ntp_ms, frame_generation)
+                .await?;
         }
 
         self.finish_batch(ServerEvent::TelemetryFrame {
@@ -1507,6 +1513,84 @@ impl SessionActor {
         Ok(Some(finding))
     }
 
+    /// Update the result evidence once per observation, never on a same-frame retry.
+    async fn observe_for_review(
+        &mut self,
+        frame: Option<&ScreenFramePayload>,
+        activity: Activity,
+        newer: bool,
+        needs_review: bool,
+    ) -> bool {
+        let response = self.idle_rejection.as_mut().and_then(|r| r.response.take());
+        let Some(current) = frame.filter(|f| !f.webp_bytes.is_empty()) else {
+            if let Some(prefix) = &mut self.prefix {
+                prefix.progress.observe(None);
+            }
+            return false;
+        };
+        // An unstamped selection still requires a frame, not just a receipt.
+        if self
+            .selection
+            .from_ms
+            .is_some_and(|at| at == 0 || current.capture_ntp_ms > at)
+        {
+            self.selection.from_ms = None;
+        }
+        let awaiting_destination = self
+            .prefix
+            .as_ref()
+            .is_some_and(|p| p.progress.awaiting_destination_view());
+        let needs_distinct_view = awaiting_destination
+            || self.idle_rejection.as_ref().is_some_and(|r| {
+                r.finding == Finding::CountUnconfirmed || activity != Activity::Input
+            });
+        let response =
+            response.filter(|_| activity == Activity::Inspection && newer && !awaiting_destination);
+        // A reordered frame must neither release a read-back nor replace its comparison view.
+        let previous = self.prev_keyframe.as_ref();
+        let fresh = !needs_review
+            || (self.idle_rejection.is_none() && !awaiting_destination)
+            || previous
+                .is_none_or(|f| f.capture_ntp_ms == 0 || current.capture_ntp_ms > f.capture_ntp_ms);
+        let can_review = needs_review && fresh && self.selection.from_ms.is_none();
+        let changed = match previous.filter(|_| fresh) {
+            Some(old)
+                if needs_review && needs_distinct_view && old.webp_bytes != current.webp_bytes =>
+            {
+                let change =
+                    verification::view_change(old.webp_bytes.clone(), current.webp_bytes.clone())
+                        .await;
+                Some(change.is_some_and(|delta| {
+                    delta.distinct || response.as_ref().is_some_and(|area| delta.overlaps(area))
+                }))
+            }
+            Some(old) => Some(old.webp_bytes != current.webp_bytes),
+            None => None,
+        };
+        if can_review && changed == Some(true) {
+            self.idle_rejection = None;
+        }
+        if let Some(prefix) = &mut self.prefix {
+            if prefix.is_act() && prefix.progress.needs_submission_view() {
+                let image = current.webp_bytes.clone();
+                if let Ok(Ok(view)) = tokio::task::spawn_blocking(move || {
+                    skydive_copilot::kv_cache::ViewFingerprint::from_webp(&image)
+                })
+                .await
+                {
+                    prefix.progress.record_submission_view(view);
+                } else {
+                    tracing::warn!("Submission outcome unavailable; not inferring a loop");
+                }
+            }
+            prefix.progress.observe(changed);
+        }
+        if fresh {
+            self.prev_keyframe = Some(current.clone());
+        }
+        can_review
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn execute_streaming_turn(
         &mut self,
@@ -1579,80 +1663,11 @@ impl SessionActor {
                     && old.webp_bytes != current.webp_bytes
             })
             .map(|(old, _)| (old.capture_ntp_ms, old.webp_bytes.clone()));
-        let prev_webp = self
-            .prev_keyframe
-            .as_ref()
-            .map(|frame| frame.webp_bytes.clone());
         let is_act = self.prefix.as_ref().is_some_and(ConversationPrefix::is_act);
         let needs_review = self.runner.supports_review() && is_act;
-        // A replay of a stamped pre-selection frame cannot establish focus.
-        // For unstamped clients require another actual frame, not just a receipt.
-        if !curr_webp.is_empty()
-            && self
-                .selection
-                .from_ms
-                .is_some_and(|at| at == 0 || capture_ntp_ms > at)
-        {
-            self.selection.from_ms = None;
-        }
-        let awaiting_destination = self
-            .prefix
-            .as_ref()
-            .is_some_and(|p| p.progress.awaiting_destination_view());
-        let needs_distinct_view = awaiting_destination
-            || self.idle_rejection.as_ref().is_some_and(|r| {
-                r.finding == Finding::CountUnconfirmed || activity != Activity::Input
-            });
-        let response = self
-            .idle_rejection
-            .as_mut()
-            .and_then(|r| r.response.take())
-            .filter(|_| activity == Activity::Inspection && newer && !awaiting_destination);
-        // A reordered frame must neither release a read-back nor replace its comparison view.
-        let review_fresh = !curr_webp.is_empty()
-            && (!needs_review
-                || (self.idle_rejection.is_none() && !awaiting_destination)
-                || self
-                    .prev_keyframe
-                    .as_ref()
-                    .is_none_or(|f| f.capture_ntp_ms == 0 || capture_ntp_ms > f.capture_ntp_ms));
-        let can_review = needs_review && review_fresh && self.selection.from_ms.is_none();
-        let changed = match &prev_webp {
-            Some(previous)
-                if review_fresh
-                    && previous != &curr_webp
-                    && needs_review
-                    && needs_distinct_view =>
-            {
-                let change = verification::view_change(previous.clone(), curr_webp.clone()).await;
-                Some(change.is_some_and(|delta| {
-                    delta.distinct || response.as_ref().is_some_and(|area| delta.overlaps(area))
-                }))
-            }
-            Some(previous) if review_fresh => Some(previous != &curr_webp),
-            _ => None,
-        };
-        if can_review && changed == Some(true) {
-            self.idle_rejection = None;
-        }
-        if let Some(prefix) = &mut self.prefix {
-            if prefix.is_act() && !curr_webp.is_empty() && prefix.progress.needs_submission_view() {
-                let frame = curr_webp.clone();
-                if let Ok(Ok(view)) = tokio::task::spawn_blocking(move || {
-                    skydive_copilot::kv_cache::ViewFingerprint::from_webp(&frame)
-                })
-                .await
-                {
-                    prefix.progress.record_submission_view(view);
-                } else {
-                    tracing::warn!("Submission outcome unavailable; not inferring a loop");
-                }
-            }
-            prefix.progress.observe(changed);
-        }
-        if review_fresh && let Some(current) = frame {
-            self.prev_keyframe = Some(current.clone());
-        }
+        let can_review = self
+            .observe_for_review(frame, activity, newer, needs_review)
+            .await;
         let context_frames = observation.map(|obs| obs.context).unwrap_or_default();
         let speech_anchor = context_frames.iter().any(|frame| frame.speech_onset);
         let resume_check = self.verification == Verification::FollowUp
@@ -2312,25 +2327,19 @@ impl SessionActor {
                         }
                         let disputed =
                             is_act && self.needs_replay_approval(&cmd, saw_mutating_action);
-                        let (decision, maybe_check_id) = if disputed {
-                            self.guardian
-                                .evaluate_disputed_replay(&cmd, &self.latest_action_ctx)
-                        } else {
-                            self.guardian
-                                .evaluate_and_register(&cmd, &self.latest_action_ctx)
-                        };
+                        let outcome = self.check_safety(&cmd, disputed).await?;
                         // Interactive telemetry is held until dispatch and discarded
                         // on decline or cancellation. A headless prompt is not a dispatch.
                         if replanning
                             && is_mutating
-                            && (decision.outcome == SafetyOutcome::Allowed
+                            && (outcome == SafetyOutcome::Allowed
                                 || (self.interactive_approvals
-                                    && decision.outcome == SafetyOutcome::ConfirmRequired))
+                                    && outcome == SafetyOutcome::ConfirmRequired))
                             && !signals.contains(&OutcomeSignal::RecoveryAction)
                         {
                             signals.push(OutcomeSignal::RecoveryAction);
                         }
-                        match decision.outcome {
+                        match outcome {
                             SafetyOutcome::Allowed => {
                                 if terminal && can_review && verdict.is_none() {
                                     pending_claim = Some(cmd);
@@ -2485,46 +2494,11 @@ impl SessionActor {
                                     batch_truncated = true;
                                 }
                             }
-                            SafetyOutcome::Blocked => {
-                                safety_boundary = true;
-                                batch_truncated = true;
-                                self.transport
-                                    .send_event(ServerEvent::ComputerSafetyFinished {
-                                        check_id: format!("blk-{}", self.command_seq),
-                                        tier: SafetyTier::Tier1,
-                                        outcome: SafetyOutcome::Blocked,
-                                        explanation: decision.explanation,
-                                        repeat_target: None,
-                                    })
-                                    .await?;
-                            }
-                            SafetyOutcome::ConfirmRequired => {
+                            SafetyOutcome::Blocked | SafetyOutcome::ConfirmRequired => {
                                 // Even an approved command may change the target. Never play
                                 // speculative lines that arrived behind the approval prompt.
                                 safety_boundary = true;
                                 batch_truncated = true;
-                                let check_id = maybe_check_id
-                                    .unwrap_or_else(|| format!("chk-{}", self.batch_seq));
-                                self.transport
-                                    .send_event(ServerEvent::ComputerSafetyStarted {
-                                        check_id: check_id.clone(),
-                                        tier: SafetyTier::Tier1,
-                                        target_point: self.latest_action_ctx.target_point,
-                                    })
-                                    .await?;
-                                self.transport
-                                    .send_event(ServerEvent::ComputerSafetyFinished {
-                                        check_id,
-                                        tier: SafetyTier::Tier1,
-                                        outcome: SafetyOutcome::ConfirmRequired,
-                                        explanation: decision.explanation,
-                                        repeat_target: if disputed {
-                                            RepeatTarget::for_command(&cmd)
-                                        } else {
-                                            None
-                                        },
-                                    })
-                                    .await?;
                             }
                             SafetyOutcome::Cancelled => {}
                         }

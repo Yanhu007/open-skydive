@@ -187,6 +187,15 @@ enum Activation {
     Space,
 }
 
+fn activates_with_space(cmd: &CommandBody) -> bool {
+    match cmd {
+        CommandBody::Press { key }
+        | CommandBody::Hold { target: key }
+        | CommandBody::KeyOnCue { key, .. } => key.eq_ignore_ascii_case("space"),
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Inspection {
     Inline,
@@ -811,35 +820,7 @@ impl ClientExecutor {
                 pending_repeat = None;
                 stale_track = false;
                 observation = None;
-                self.crop_for = None;
-                self.onset = None;
-                if let ServerEvent::ComputerCommands { updates, .. } = &event
-                    && let Some(start_ms) = updates
-                        .iter()
-                        .map(|u| u.input_video_capture_ntp_ms)
-                        .find(|ms| *ms > 0)
-                    && let Some(scope) = self.capture_scope(self.config.display_id)
-                {
-                    // A delayed VAD notification can arrive after the screen has already
-                    // changed. Prefer a nearby pre-onset frame over a late pull.
-                    let anchor = if let Some(prior) = &self.decision_frame
-                        && self.decision_generation == scope.generation
-                        && prior.display_id == scope.display_id
-                        && prior.capture_ntp_ms <= start_ms
-                        && start_ms - prior.capture_ntp_ms <= 100
-                    {
-                        preview(prior, scope.generation, true)
-                    } else {
-                        scope
-                            .sample(true)
-                            .await
-                            .and_then(|f| preview(&thumbnail(&f), scope.generation, true))
-                    };
-                    match anchor {
-                        Ok(anchor) => self.onset = Some(anchor),
-                        Err(err) => tracing::warn!(%err, "speech onset preview unavailable"),
-                    }
-                }
+                self.reset_cancelled_view(&event).await;
                 speech_to_action = None;
                 nacked_batch_seq = None;
                 current_batch_seq = batch_seq;
@@ -1237,7 +1218,7 @@ impl ClientExecutor {
                         let res = if outside_sequence
                             || invalid_visual
                             || (matches!(self.unconfirmed, Some(Activation::Space))
-                                && matches!(&cmd, CommandBody::Press { key } | CommandBody::Hold { target: key } | CommandBody::KeyOnCue { key, .. } if key.eq_ignore_ascii_case("space")))
+                                && activates_with_space(&cmd))
                         {
                             Err(PlatformError::StaleTarget)
                         } else if mode == ExecutionMode::DryRun
@@ -1347,32 +1328,7 @@ impl ClientExecutor {
                                     if let Some(observer) = &self.event_observer {
                                         observer(ExecutorEvent::Applied(&cmd));
                                     }
-                                    let activation = match &cmd {
-                                        CommandBody::Click { button, .. }
-                                        | CommandBody::ClickElement { button, .. } => self
-                                            .mapper
-                                            .from_global_logical(
-                                                self.config.display_id,
-                                                self.last_cursor_logical.0,
-                                                self.last_cursor_logical.1,
-                                            )
-                                            .map(|p| Activation::Click(*button, p)),
-                                        CommandBody::Press { key }
-                                        | CommandBody::Hold { target: key }
-                                        | CommandBody::KeyOnCue { key, .. }
-                                            if key.eq_ignore_ascii_case("space") =>
-                                        {
-                                            Some(Activation::Space)
-                                        }
-                                        CommandBody::Release => self.unconfirmed,
-                                        _ => None,
-                                    };
-                                    observation = self.observe(if activation.is_some() {
-                                        ObserveUntil::Activation
-                                    } else {
-                                        ObserveUntil::Settled
-                                    });
-                                    self.unconfirmed = observation.as_ref().and(activation);
+                                    observation = self.observe_applied_input(&cmd);
                                     if let Some(clock) = &self.speech_end_ms
                                         && let end @ 1.. = clock.swap(0, Ordering::AcqRel)
                                     {
@@ -2896,6 +2852,65 @@ impl ClientExecutor {
             })
             .await
             .map_err(|err| PlatformError::Capture(format!("inspect delivery failed: {err}")))
+    }
+
+    async fn reset_cancelled_view(&mut self, event: &ServerEvent) {
+        self.crop_for = None;
+        self.onset = None;
+        let ServerEvent::ComputerCommands { updates, .. } = event else {
+            return;
+        };
+        let Some(start_ms) = updates
+            .iter()
+            .map(|u| u.input_video_capture_ntp_ms)
+            .find(|ms| *ms > 0)
+        else {
+            return;
+        };
+        let Some(scope) = self.capture_scope(self.config.display_id) else {
+            return;
+        };
+        // A delayed VAD notification may arrive after the screen changes.
+        let anchor = if let Some(prior) = &self.decision_frame
+            && self.decision_generation == scope.generation
+            && prior.display_id == scope.display_id
+            && prior.capture_ntp_ms <= start_ms
+            && start_ms - prior.capture_ntp_ms <= 100
+        {
+            preview(prior, scope.generation, true)
+        } else {
+            scope
+                .sample(true)
+                .await
+                .and_then(|f| preview(&thumbnail(&f), scope.generation, true))
+        };
+        match anchor {
+            Ok(anchor) => self.onset = Some(anchor),
+            Err(err) => tracing::warn!(%err, "speech onset preview unavailable"),
+        }
+    }
+
+    fn observe_applied_input(&mut self, cmd: &CommandBody) -> Option<Observation> {
+        let activation = match cmd {
+            CommandBody::Click { button, .. } | CommandBody::ClickElement { button, .. } => self
+                .mapper
+                .from_global_logical(
+                    self.config.display_id,
+                    self.last_cursor_logical.0,
+                    self.last_cursor_logical.1,
+                )
+                .map(|p| Activation::Click(*button, p)),
+            CommandBody::Release => self.unconfirmed,
+            _ if activates_with_space(cmd) => Some(Activation::Space),
+            _ => None,
+        };
+        let observation = self.observe(if activation.is_some() {
+            ObserveUntil::Activation
+        } else {
+            ObserveUntil::Settled
+        });
+        self.unconfirmed = observation.as_ref().and(activation);
+        observation
     }
 
     fn observe(&self, until: ObserveUntil) -> Option<Observation> {

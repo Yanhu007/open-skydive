@@ -1907,6 +1907,62 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
+        async fn instant_shortcuts_cannot_send_input_or_done_past_a_safety_boundary() {
+            for (text, expected) in [
+                ("press Shift+Delete", SafetyOutcome::ConfirmRequired),
+                ("press Ctrl+Alt+Delete", SafetyOutcome::Blocked),
+            ] {
+                let (mut client, server) = in_memory_pair(8);
+                let actor = SessionActor::new(
+                    SessionConfig::sidecar("shortcuts").with_instant_router(true),
+                    server,
+                    Arc::new(ScriptedTurnRunner::default()),
+                )
+                .with_interactive_approvals();
+                let task = tokio::spawn(actor.run());
+                let mut goal = voice_input(false);
+                if let ClientEvent::InputTextAppend { text: goal, .. } = &mut goal {
+                    text.clone_into(goal);
+                }
+                client.send_event(goal).await.unwrap();
+                let mut started = None;
+                loop {
+                    match client.recv_event().await.unwrap() {
+                        ServerEvent::SessionCreated { .. } | ServerEvent::InputAccepted { .. } => {}
+                        ServerEvent::ComputerSafetyStarted { check_id, .. } => {
+                            assert!(started.replace(check_id).is_none());
+                        }
+                        ServerEvent::ComputerSafetyFinished {
+                            check_id,
+                            outcome,
+                            repeat_target,
+                            ..
+                        } => {
+                            assert_eq!(outcome, expected);
+                            assert_eq!(repeat_target, None);
+                            assert_eq!(
+                                started,
+                                (expected == SafetyOutcome::ConfirmRequired).then_some(check_id)
+                            );
+                            break;
+                        }
+                        other => panic!("unexpected event: {other:?}"),
+                    }
+                }
+                if expected == SafetyOutcome::Blocked {
+                    assert!(matches!(client.recv_event().await,
+                        Some(ServerEvent::TelemetryFrame { model_calls, .. }) if model_calls.is_empty()));
+                }
+                client.send_event(ClientEvent::SessionStop).await.unwrap();
+                assert!(matches!(
+                    client.recv_event().await,
+                    Some(ServerEvent::SessionClosed { .. })
+                ));
+                task.await.unwrap().unwrap();
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
         async fn a_standalone_approval_is_not_an_empty_response_to_retry() {
             let (mut client, server) = in_memory_pair(16);
             let confirm = CommandBody::Confirm {
