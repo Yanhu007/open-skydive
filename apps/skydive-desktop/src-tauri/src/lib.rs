@@ -251,8 +251,10 @@ mod tests {
         ]]));
 
         let mut ctrl = DesktopSessionController::spawn_sidecar("desktop-1", runner).await;
-        ctrl.set_cursor_speed(CursorSpeed::Fast);
-        ctrl.submit_instruction("Highlight chart".to_owned(), ExecutionMode::Guide, false)
+        let sender = ctrl.command_handle();
+        sender.set_cursor_speed(CursorSpeed::Fast);
+        sender
+            .submit_instruction("Highlight chart".to_owned(), ExecutionMode::Guide, false)
             .await
             .unwrap();
 

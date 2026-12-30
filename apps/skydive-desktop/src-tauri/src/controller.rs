@@ -428,7 +428,7 @@ impl DesktopTasks {
     }
 }
 
-/// Cloneable command handle for sending HUD / Guardian / yield commands without blocking event polling.
+/// Sender for one embedded session. Live HUD controls use the task ID checks in [`DesktopTasks`].
 #[derive(Debug, Clone)]
 pub struct DesktopCommandHandle {
     control_tx: mpsc::Sender<ClientEvent>,
@@ -437,6 +437,13 @@ pub struct DesktopCommandHandle {
 }
 
 impl DesktopCommandHandle {
+    async fn send(&self, event: ClientEvent) -> Result<(), TransportError> {
+        self.control_tx
+            .send(event)
+            .await
+            .map_err(|_| TransportError::Closed)
+    }
+
     /// Updates the decoupled virtual cursor animation speed.
     pub fn set_cursor_speed(&self, speed: CursorSpeed) {
         let mut guard = self
@@ -462,53 +469,39 @@ impl DesktopCommandHandle {
         steer: bool,
     ) -> Result<(), TransportError> {
         let seq = self.event_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        self.control_tx
-            .send(ClientEvent::InputTextAppend {
-                client_event_id: format!("hud-ev-{seq}"),
-                submission_id: format!("hud-sub-{seq}"),
-                text,
-                mode,
-                steer,
-                partial: false,
-                visual_control: false,
-                target_os: Some(std::env::consts::OS.to_owned()),
-                desktop_state: None,
-                max_steps: None,
-            })
-            .await
-            .map_err(|_| TransportError::Closed)
+        self.send(ClientEvent::InputTextAppend {
+            client_event_id: format!("hud-ev-{seq}"),
+            submission_id: format!("hud-sub-{seq}"),
+            text,
+            mode,
+            steer,
+            partial: false,
+            visual_control: false,
+            target_os: Some(std::env::consts::OS.to_owned()),
+            desktop_state: None,
+            max_steps: None,
+        })
+        .await
     }
 
     /// Pauses the active session.
     pub async fn pause_session(&self) -> Result<(), TransportError> {
-        self.control_tx
-            .send(ClientEvent::SessionPause)
-            .await
-            .map_err(|_| TransportError::Closed)
+        self.send(ClientEvent::SessionPause).await
     }
 
     /// Resumes a paused session.
     pub async fn resume_session(&self) -> Result<(), TransportError> {
-        self.control_tx
-            .send(ClientEvent::SessionResume)
-            .await
-            .map_err(|_| TransportError::Closed)
+        self.send(ClientEvent::SessionResume).await
     }
 
     /// Stops the active session unconditionally.
     pub async fn stop_session(&self) -> Result<(), TransportError> {
-        self.control_tx
-            .send(ClientEvent::SessionStop)
-            .await
-            .map_err(|_| TransportError::Closed)
+        self.send(ClientEvent::SessionStop).await
     }
 
     /// Clears all screen annotations.
     pub async fn clear_annotations(&self) -> Result<(), TransportError> {
-        self.control_tx
-            .send(ClientEvent::AnnotationsClear)
-            .await
-            .map_err(|_| TransportError::Closed)
+        self.send(ClientEvent::AnnotationsClear).await
     }
 
     /// Forwards a `GuardianCard` approval decision back to `SessionActor`.
@@ -518,14 +511,12 @@ impl DesktopCommandHandle {
         approved: bool,
         scope: ApprovalScope,
     ) -> Result<(), TransportError> {
-        self.control_tx
-            .send(ClientEvent::ComputerSafetyDecision {
-                check_id,
-                approved,
-                scope,
-            })
-            .await
-            .map_err(|_| TransportError::Closed)
+        self.send(ClientEvent::ComputerSafetyDecision {
+            check_id,
+            approved,
+            scope,
+        })
+        .await
     }
 }
 
@@ -533,8 +524,7 @@ impl DesktopCommandHandle {
 #[derive(Debug)]
 pub struct DesktopSessionController {
     transport: ClientTransport,
-    speed: Arc<Mutex<CursorSpeed>>,
-    event_seq: Arc<AtomicU64>,
+    commands: DesktopCommandHandle,
 }
 
 impl DesktopSessionController {
@@ -548,19 +538,18 @@ impl DesktopSessionController {
         });
         let _ = client.recv_event().await;
         Self {
+            commands: DesktopCommandHandle {
+                control_tx: client.control_sender(),
+                speed: Arc::new(Mutex::new(CursorSpeed::Balanced)),
+                event_seq: Arc::new(AtomicU64::new(0)),
+            },
             transport: client,
-            speed: Arc::new(Mutex::new(CursorSpeed::Balanced)),
-            event_seq: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    /// Returns a cloneable [`DesktopCommandHandle`] for concurrent Tauri command dispatch.
+    /// Returns a sender without transferring ownership of the event receiver.
     pub fn command_handle(&self) -> DesktopCommandHandle {
-        DesktopCommandHandle {
-            control_tx: self.transport.control_sender(),
-            speed: Arc::clone(&self.speed),
-            event_seq: Arc::clone(&self.event_seq),
-        }
+        self.commands.clone()
     }
 
     pub fn into_transport(self) -> ClientTransport {
@@ -569,19 +558,12 @@ impl DesktopSessionController {
 
     /// Updates the decoupled virtual cursor animation speed (`Deliberate` / `Balanced` / `Fast`).
     pub fn set_cursor_speed(&self, speed: CursorSpeed) {
-        let mut guard = self
-            .speed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = speed;
+        self.commands.set_cursor_speed(speed);
     }
 
     /// Returns the currently selected cursor speed.
     pub fn cursor_speed(&self) -> CursorSpeed {
-        *self
-            .speed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.commands.cursor_speed()
     }
 
     /// Submits a new user goal or mid-flight steering instruction from the non-activating HUD pill.
@@ -591,43 +573,27 @@ impl DesktopSessionController {
         mode: ExecutionMode,
         steer: bool,
     ) -> Result<(), TransportError> {
-        let seq = self.event_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        self.transport
-            .send_event(ClientEvent::InputTextAppend {
-                client_event_id: format!("hud-ev-{seq}"),
-                submission_id: format!("hud-sub-{seq}"),
-                text,
-                mode,
-                steer,
-                partial: false,
-                visual_control: false,
-                target_os: Some(std::env::consts::OS.to_owned()),
-                desktop_state: None,
-                max_steps: None,
-            })
-            .await
+        self.commands.submit_instruction(text, mode, steer).await
     }
 
     /// Pauses the active session.
     pub async fn pause_session(&self) -> Result<(), TransportError> {
-        self.transport.send_event(ClientEvent::SessionPause).await
+        self.commands.pause_session().await
     }
 
     /// Resumes a paused session.
     pub async fn resume_session(&self) -> Result<(), TransportError> {
-        self.transport.send_event(ClientEvent::SessionResume).await
+        self.commands.resume_session().await
     }
 
     /// Stops the active session unconditionally.
     pub async fn stop_session(&self) -> Result<(), TransportError> {
-        self.transport.send_event(ClientEvent::SessionStop).await
+        self.commands.stop_session().await
     }
 
     /// Clears all screen annotations.
     pub async fn clear_annotations(&self) -> Result<(), TransportError> {
-        self.transport
-            .send_event(ClientEvent::AnnotationsClear)
-            .await
+        self.commands.clear_annotations().await
     }
 
     /// Forwards a `GuardianCard` user approval decision back to `SessionActor`.
@@ -637,12 +603,8 @@ impl DesktopSessionController {
         approved: bool,
         scope: ApprovalScope,
     ) -> Result<(), TransportError> {
-        self.transport
-            .send_event(ClientEvent::ComputerSafetyDecision {
-                check_id,
-                approved,
-                scope,
-            })
+        self.commands
+            .approve_safety_check(check_id, approved, scope)
             .await
     }
 

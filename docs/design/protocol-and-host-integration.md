@@ -682,6 +682,12 @@ finals and physical controls use its `TaskLease`; the overlay daemon is display-
 The HUD sends the current task ID with steering, pause, resume and approval decisions.
 A new goal gets a new actor, not an event collector competing with the old one.
 
+For embedded callers, `DesktopSessionController` and its `DesktopCommandHandle`
+share a sender, submission sequence and cursor speed. Only the controller owns
+the receiver until `into_transport` transfers it to an executor. This API
+addresses a single session, not a replacement for task-scoped HUD or MCP
+controls, which must reject obsolete IDs and reserve capacity for stop.
+
 The opt-in microphone downmixes to 16 kHz mono PCM16 in 20 ms packets. Two consecutive
 voiced packets trigger onset. Continuous speech produces a prefix every 320 ms, with
 an additional clause trigger at a 280 ms pause. Final silence is 680 ms, measured
