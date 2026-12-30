@@ -18,7 +18,7 @@ skydive-copilot.workspace = true
 skydive-guardian.workspace = true
 skydive-platform.workspace = true
 skydive-proto.workspace = true
-skydive-server.workspace = true
+skydive-server = { workspace = true, features = ["lab-profiles"] }
 skydive-transport.workspace = true
 tokio.workspace = true
 

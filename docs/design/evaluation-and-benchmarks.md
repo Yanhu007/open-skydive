@@ -327,7 +327,14 @@ packets, with endpointing silence appended at EOF. Missing or invalid clips neve
 fall back to reference text. Audio stays local; `--live` sends the recognized final
 instruction and fixture images to the configured Copilot endpoint.
 
-**Profiles.** `standard` keeps low effort and an available previous keyframe.
+**Profiles.** `skydive-lab` enables `skydive-server/lab-profiles` for the
+three isolated ablations below. A separate build of the server, MCP or
+desktop without the lab uses only `standard` and the explicit `adaptive`
+opt-in. A workspace build unifies Cargo features; this does not change
+the runtime defaults or expose profile selection to a remote client.
+`instant_router` is an independent session option.
+
+`standard` keeps low effort and an available previous keyframe.
 `current_frame` is a lab ablation that omits both the previous keyframe and
 motion-only previews on routine requests. It preserves speech anchors, inspection
 and recovery context. `minimal_effort` requests `none` on routine static turns,

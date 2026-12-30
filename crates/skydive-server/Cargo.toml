@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+lab-profiles = []
+
 [dependencies]
 axum.workspace = true
 base64.workspace = true

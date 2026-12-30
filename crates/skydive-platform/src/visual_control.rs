@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use skydive_proto::{
     CommandBody, CueColor, DragFeedback, MAX_TRACK_AGE_MS, Point, TRACK_REST_MS, TrackedTarget,
-    VisualBatch, VisualCue,
+    VisualBatch, VisualCue, VisualGesture,
 };
 use tokio::time::Instant;
 
-use crate::observation::{CaptureScope, changed_bands, thumbnail};
+use crate::observation::{CaptureScope, MotionWindow, changed_bands, thumbnail};
 use crate::settlement::{FrameDiffReport, TILE_GRID_DIM};
 use crate::{CapturedRgbaFrame, PlatformError, current_unix_ms};
 
@@ -30,6 +30,55 @@ pub(crate) struct VisualFeedback {
 }
 
 impl VisualFeedback {
+    /// The loss fence outlives a discarded sample window. Only a positioned
+    /// click can keep the track for the fresh pixel check at injection.
+    pub fn rejects_dispatch(
+        &self,
+        cmd: &CommandBody,
+        motion: Option<&mut MotionWindow>,
+        stale_track: &mut bool,
+        same_frame: bool,
+        first_in_batch: bool,
+    ) -> bool {
+        let follow = motion.as_ref().and_then(|w| w.target.as_ref());
+        let tracked_click =
+            follow.is_some() && matches!(cmd, CommandBody::Click { point: Some(_), .. });
+        *stale_track |= motion.as_ref().is_some_and(|w| w.lost_target);
+        *stale_track |= follow.is_some_and(|track| {
+            track.moved_since_decision()
+                || matches!(
+                    cmd,
+                    CommandBody::Click { point: None, .. }
+                        | CommandBody::ClickElement { .. }
+                        | CommandBody::Move { .. }
+                )
+                || track.pointer_expired(current_unix_ms())
+        });
+        let track = matches!(cmd, CommandBody::Track { .. });
+        let acts = cmd.mutates_desktop() || track || matches!(cmd, CommandBody::Move { .. });
+        if acts
+            && !tracked_click
+            && let Some(window) = motion
+        {
+            window.target = None;
+        }
+        let second_drag =
+            matches!(cmd, CommandBody::Drag { .. }) && self.batch.gesture == VisualGesture::Dragged;
+        let needs_frame = cmd.requires_visual_control() || second_drag || tracked_click;
+        (needs_frame && !same_frame)
+            || (track && !first_in_batch)
+            || self.batch.needs_observation(cmd)
+            || (*stale_track && acts)
+    }
+
+    pub fn applied(&mut self, cmd: &CommandBody) {
+        self.miss = None;
+        self.batch.record(cmd);
+        if self.batch.last_drag.is_none() {
+            self.drag = None;
+        }
+    }
+
     pub fn reset_batch(&mut self) {
         self.sequence = VisualSequence::Open;
         self.batch = VisualBatch::default();

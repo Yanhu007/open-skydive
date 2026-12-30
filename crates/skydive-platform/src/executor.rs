@@ -1219,51 +1219,23 @@ impl ClientExecutor {
                         let focused_pw = self.is_focused_password();
                         let dsl_line = sanitize_command_for_log(&cmd, focused_pw);
                         let hold_limit = held.as_ref().map(|key| key.limit);
-                        let follow = motion.as_ref().and_then(|w| w.target.as_ref());
-                        let tracked_click = follow.is_some()
-                            && matches!(cmd, CommandBody::Click { point: Some(_), .. });
-                        stale_track |= motion.as_ref().is_some_and(|w| w.lost_target);
-                        stale_track |= follow.is_some_and(|t| {
-                            t.moved_since_decision()
-                                || matches!(
-                                    cmd,
-                                    CommandBody::Click { point: None, .. }
-                                        | CommandBody::ClickElement { .. }
-                                        | CommandBody::Move { .. }
-                                )
-                                || t.pointer_expired(current_unix_ms())
-                        });
-                        if (cmd.mutates_desktop()
-                            || matches!(cmd, CommandBody::Move { .. } | CommandBody::Track { .. }))
-                            && !tracked_click
-                            && let Some(window) = &mut motion
-                        {
-                            window.target = None;
-                        }
-                        let second_drag = matches!(cmd, CommandBody::Drag { .. })
-                            && feedback
-                                .as_ref()
-                                .is_some_and(|f| f.batch.gesture == VisualGesture::Dragged);
-                        let invalid_visual =
-                            (cmd.requires_visual_control() || second_drag || tracked_click)
-                                && (!visual_control
-                                    || upd.frame_generation != self.decision_generation
-                                    || self.decision_frame.as_ref().is_none_or(|f| {
-                                        f.capture_ntp_ms != upd.input_video_capture_ntp_ms
-                                    })
-                                    || matches!(cmd, CommandBody::Track { .. })
-                                        && !batch_results.is_empty());
+                        let invalid_visual = if let Some(state) = feedback.as_deref() {
+                            let same_frame = upd.frame_generation == self.decision_generation
+                                && self.decision_frame.as_ref().is_some_and(|f| {
+                                    f.capture_ntp_ms == upd.input_video_capture_ntp_ms
+                                });
+                            state.rejects_dispatch(
+                                &cmd,
+                                motion.as_deref_mut(),
+                                &mut stale_track,
+                                same_frame,
+                                batch_results.is_empty(),
+                            )
+                        } else {
+                            cmd.requires_visual_control()
+                        };
                         let res = if outside_sequence
                             || invalid_visual
-                            || feedback
-                                .as_ref()
-                                .is_some_and(|f| f.batch.needs_observation(&cmd))
-                            || stale_track
-                                && (cmd.mutates_desktop()
-                                    || matches!(
-                                        cmd,
-                                        CommandBody::Track { .. } | CommandBody::Move { .. }
-                                    ))
                             || (matches!(self.unconfirmed, Some(Activation::Space))
                                 && matches!(&cmd, CommandBody::Press { key } | CommandBody::Hold { target: key } | CommandBody::KeyOnCue { key, .. } if key.eq_ignore_ascii_case("space")))
                         {
@@ -1369,11 +1341,7 @@ impl ClientExecutor {
                                             && hold_limit.is_some()))
                                 {
                                     if let Some(state) = feedback.as_deref_mut() {
-                                        state.miss = None;
-                                        state.batch.record(&cmd);
-                                        if state.batch.last_drag.is_none() {
-                                            state.drag = None;
-                                        }
+                                        state.applied(&cmd);
                                     }
                                     let applied_ms = current_unix_ms();
                                     if let Some(observer) = &self.event_observer {

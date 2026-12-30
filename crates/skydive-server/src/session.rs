@@ -328,10 +328,49 @@ impl SessionConfig {
 pub enum TurnProfile {
     #[default]
     Standard,
+    #[cfg(any(test, feature = "lab-profiles"))]
     CurrentFrame,
+    #[cfg(any(test, feature = "lab-profiles"))]
     MinimalEffort,
+    #[cfg(any(test, feature = "lab-profiles"))]
     SelectiveVerification,
     Adaptive,
+}
+
+#[derive(Default)]
+struct RequestOptions {
+    current_only: bool,
+    minimal_effort: bool,
+    verify_edits: bool,
+}
+
+impl TurnProfile {
+    fn request_options(self, routine: bool, moving: bool) -> RequestOptions {
+        let static_turn = routine && !moving;
+        match self {
+            Self::Standard => RequestOptions::default(),
+            Self::Adaptive => RequestOptions {
+                current_only: static_turn,
+                minimal_effort: static_turn,
+                verify_edits: true,
+            },
+            #[cfg(any(test, feature = "lab-profiles"))]
+            Self::CurrentFrame => RequestOptions {
+                current_only: routine,
+                ..RequestOptions::default()
+            },
+            #[cfg(any(test, feature = "lab-profiles"))]
+            Self::MinimalEffort => RequestOptions {
+                minimal_effort: static_turn,
+                ..RequestOptions::default()
+            },
+            #[cfg(any(test, feature = "lab-profiles"))]
+            Self::SelectiveVerification => RequestOptions {
+                verify_edits: true,
+                ..RequestOptions::default()
+            },
+        }
+    }
 }
 
 /// Local actor boundaries for the first parsed mutation of a model attempt.
@@ -1724,13 +1763,12 @@ impl SessionActor {
                 && primary.reasoning_effort() == ReasoningEffort::Low
                 && self.pending_inspect_summary.is_none()
                 && crop_webp.is_none();
-            let static_turn = routine && context_frames.is_empty() && tracked_target.is_none();
-            let verification_pending = self.verification != Verification::Clear
-                && (checkpoint
-                    || matches!(
-                        self.profile,
-                        TurnProfile::SelectiveVerification | TurnProfile::Adaptive
-                    ));
+            let moving = !context_frames.is_empty() || tracked_target.is_some();
+            let options = self
+                .profile
+                .request_options(routine && !speech_anchor, moving);
+            let verification_pending =
+                self.verification != Verification::Clear && (checkpoint || options.verify_edits);
             let routine_visual = visual_control
                 && routine
                 && !speech_anchor
@@ -1773,22 +1811,10 @@ impl SessionActor {
             if motion_budget.is_zero() {
                 return self.refresh_motion(metrics, next).await;
             }
-            if static_turn
-                && matches!(
-                    self.profile,
-                    TurnProfile::MinimalEffort | TurnProfile::Adaptive
-                )
-            {
+            if options.minimal_effort {
                 prefix.prefer_fast_action();
             }
-            // The lab's single-frame ablation must actually change animated
-            // trials. Production adaptive turns retain all temporal evidence.
-            let single_frame = !curr_webp.is_empty()
-                && match self.profile {
-                    TurnProfile::CurrentFrame => routine && !speech_anchor,
-                    TurnProfile::Adaptive => static_turn,
-                    _ => false,
-                };
+            let single_frame = !curr_webp.is_empty() && options.current_only;
             self.batch_activity = Activity::Idle;
             self.last_turn_dsl.clear();
             self.last_turn_truncated_count = 0;
@@ -1958,7 +1984,7 @@ impl SessionActor {
                         // A lone wait on a moving screen needs new pixels. An immediately
                         // following action can still form a batch; never cut a held gesture.
                         let motion_wait = matches!(cmd, CommandBody::Sleep { .. })
-                            && (!context_frames.is_empty() || tracked_target.is_some())
+                            && moving
                             && !speech_anchor
                             && !saw_inspect
                             && !saw_mutating_action;
