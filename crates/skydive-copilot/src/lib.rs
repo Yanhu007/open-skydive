@@ -219,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn watch_request_and_drag_measurement_do_not_change_primary_history() {
+    fn drag_measurement_does_not_change_primary_history() {
         use skydive_proto::{DragFeedback, Point, VisualGesture};
         let mut primary = ConversationPrefix::new(
             DEFAULT_COPILOT_MODEL,
@@ -234,16 +234,6 @@ mod tests {
             ..Default::default()
         };
         let before = primary.build_responses_payload(&tail).0;
-        let watch = primary.for_fast_watch("gpt-6-sol");
-        tail.fast_watch = true;
-        let request = watch.build_responses_payload(&tail).0;
-        assert_eq!(request["model"], "gpt-6-sol");
-        assert_eq!(request["reasoning"]["effort"], "none");
-        assert!(request.to_string().contains("ONE watch step"));
-        for i in 0..primary.prefix_len() {
-            assert_eq!(before["input"][i], request["input"][i]);
-        }
-        tail.fast_watch = false;
         tail.gesture = VisualGesture::Positioned;
         tail.visual_warning = Some(VisualWarning::LimitedVertical);
         tail.drag_feedback = Some(DragFeedback {
@@ -256,6 +246,9 @@ mod tests {
             destination: Some(Point::new(240.0, 200.0)),
         });
         let request = primary.build_responses_payload(&tail).0;
+        for i in 0..primary.prefix_len() {
+            assert_eq!(before["input"][i], request["input"][i]);
+        }
         assert!(request.to_string().contains("source patch moved +40,+0"));
         assert!(request.to_string().contains("destination patch: +100,+0"));
         assert!(request.to_string().contains("continued attachment"));
@@ -874,7 +867,7 @@ mod tests {
         }));
         let (observed, mut inputs) = tokio::sync::mpsc::unbounded_channel();
         let (reports, mut requests) = tokio::sync::mpsc::unbounded_channel();
-        let client = CopilotResponsesClient::new(provider)
+        let client = CopilotResponsesClient::new(provider.clone())
             .unwrap()
             .with_request_observer(Arc::new(move |t| {
                 let _ = reports.send(t);
@@ -938,6 +931,12 @@ mod tests {
             assert_eq!(replacement.end, RequestEnd::Response);
             assert_eq!(replacement.attempts[0].prior_ws_responses, Some(0));
             assert!(replacement.attempts[0].first_mutation_us.is_none());
+            provider.revoke_generation(1);
+            let (tx, _rx) = tokio::sync::mpsc::channel(2);
+            assert!(matches!(
+                client.stream_turn(&prefix, &bundle, tx).await,
+                Err(CopilotClientError::Auth(AuthError::Revoked(1)))
+            ));
             server.await.unwrap();
         })
         .await

@@ -40,8 +40,6 @@ const MAX_SCROLL_NOTCHES: i32 = 20;
 const OBSERVATION_DRAIN_GRACE: Duration = Duration::from_millis(250);
 /// Adaptive fallback when the executor has no shorter visual evidence limit.
 const MOTION_DECISION_BUDGET: Duration = Duration::from_secs(12);
-const WATCH_BUDGET: Duration = Duration::from_millis(2_500);
-const WATCH_TIMEOUTS_PER_GOAL: u8 = 2;
 const VERIFY_EDIT: &str = "Verify the result of the last edit or activation against the current screen. Do not repeat the action. Return done only for a verified result; otherwise inspect or continue with the missing step.";
 
 fn is_window_launch_hotkey(keys: &[String]) -> bool {
@@ -380,13 +378,6 @@ pub struct SessionMetrics {
     pub retries: usize,
     pub motion_refreshes: usize,
     pub motion_refresh_timeouts: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fast_model: Option<String>,
-    pub fast_watches: usize,
-    /// Watches that requested a fresh primary decision without dispatching.
-    pub fast_handoffs: usize,
-    pub fast_timeouts: usize,
-    pub fast_skipped: usize,
     pub fresh_retries: usize,
     /// Proposed completions withheld for an edit or gesture check, not transport retries.
     pub verification_challenges: usize,
@@ -482,8 +473,7 @@ impl SessionState {
     }
 }
 
-/// Consumed at the start of one turn. Only a primary wait can arm a watch;
-/// a handoff is a normal primary decision, not a retry of a challenged answer.
+/// Consumed at the start of one turn. All visual continuations require a newer frame.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum NextObservation {
     #[default]
@@ -491,7 +481,7 @@ enum NextObservation {
     AfterWait,
     Following,
     AfterGesture(VisualGesture),
-    Handoff,
+    GestureRecovery,
     MotionRefresh,
     Retry,
 }
@@ -647,7 +637,6 @@ pub struct SessionActor {
     prefix: Option<ConversationPrefix>,
     prev_keyframe: Option<ScreenFramePayload>,
     visual: VisualControl,
-    watch_timeouts: u8,
     origin_reference: EditReference,
     idle_rejection: Option<Rejection>,
     last_sent_input: Option<ReplayKey>,
@@ -700,7 +689,6 @@ impl SessionActor {
             prefix: None,
             prev_keyframe: None,
             visual: VisualControl::default(),
-            watch_timeouts: 0,
             origin_reference: EditReference::default(),
             idle_rejection: None,
             last_sent_input: None,
@@ -853,12 +841,6 @@ impl SessionActor {
             .await
     }
 
-    async fn handoff_watch(&mut self, metrics: &mut SessionMetrics) -> Result<(), TransportError> {
-        metrics.fast_handoffs += 1;
-        self.visual.next = NextObservation::Handoff;
-        self.request_observation().await
-    }
-
     async fn reject_observation(
         &mut self,
         reason: &str,
@@ -956,7 +938,6 @@ impl SessionActor {
                         prefix.append_steer(&text);
                     } else {
                         self.unresolved_batch = None;
-                        self.watch_timeouts = 0;
                         self.visual.enabled =
                             visual_control && mode == skydive_proto::ExecutionMode::Act;
                         let mut goal = text.clone();
@@ -1186,7 +1167,7 @@ impl SessionActor {
                         self.visual.next = next;
                     } else if gesture != VisualGesture::Idle {
                         // A partially failed gesture may still have changed the screen.
-                        self.visual.next = NextObservation::Handoff;
+                        self.visual.next = NextObservation::GestureRecovery;
                     }
                     self.state = if self.goal_completed {
                         SessionState::Idle
@@ -1216,7 +1197,7 @@ impl SessionActor {
                     if following {
                         self.visual.next = NextObservation::Following;
                     } else if interrupted_gesture {
-                        self.visual.next = NextObservation::Handoff;
+                        self.visual.next = NextObservation::GestureRecovery;
                         self.pending_inspect_summary = Some(
                             "Part or all of the gesture was rejected. Check which steps already took effect on the new screen. Do not replay the whole batch.".into(),
                         );
@@ -1244,7 +1225,7 @@ impl SessionActor {
                     let mut context = format_ax_diff(&diff, self.consecutive_inspect_turns);
                     if matches!(
                         self.visual.next,
-                        NextObservation::Retry | NextObservation::Handoff
+                        NextObservation::Retry | NextObservation::GestureRecovery
                     ) && let Some(guard) = self.pending_inspect_summary.take()
                     {
                         context.push('\n');
@@ -1755,23 +1736,10 @@ impl SessionActor {
                 && !speech_anchor
                 && !verification_pending
                 && drag_feedback.is_none();
-            let passive_visual = routine_visual && tracked_target.is_none();
-            let observer = self.runner.fast_watch_model().filter(|model| {
-                passive_visual
-                    && primary.model() == DEFAULT_COPILOT_MODEL
-                    && *model != primary.model()
-            });
-            let after_wait = next == NextObservation::AfterWait
-                && fresh
-                && (!context_frames.is_empty() || previous.is_some());
-            let budget_left = self.watch_timeouts < WATCH_TIMEOUTS_PER_GOAL;
-            metrics.fast_skipped += usize::from(observer.is_some() && after_wait && !budget_left);
-            let watch_model = observer.filter(|_| after_wait && budget_left);
-            let fast_watch = watch_model.is_some();
             let mut prefix = if replanning {
                 primary.replan_view()
             } else {
-                watch_model.map_or_else(|| primary.clone(), |model| primary.for_fast_watch(model))
+                primary.clone()
             };
             if retrying_rejection {
                 prefix.escalate_effort();
@@ -1826,8 +1794,9 @@ impl SessionActor {
             self.last_turn_truncated_count = 0;
             // After a passive wait two distinct recent samples already cover
             // the motion interval. Do not upload an older full-size endpoint.
-            let trim_history = after_wait
-                && passive_visual
+            let trim_history = next == NextObservation::AfterWait
+                && routine_visual
+                && tracked_target.is_none()
                 && !single_frame
                 && context_frames.len() == 2
                 && context_frames[0].frame.webp_bytes != context_frames[1].frame.webp_bytes
@@ -1857,8 +1826,6 @@ impl SessionActor {
                 gesture,
                 tracked_target,
                 drag_feedback,
-                prewarm_watch: observer.is_some() && !after_wait && budget_left,
-                fast_watch,
                 capture_ntp_ms,
                 prev_capture_ntp_ms,
                 context_frames: if single_frame {
@@ -1873,10 +1840,6 @@ impl SessionActor {
             };
 
             metrics.begin_request(&prefix, &tail);
-            if let Some(model) = watch_model {
-                metrics.fast_model.get_or_insert_with(|| model.to_owned());
-                metrics.fast_watches += 1;
-            }
             metrics.retries += usize::from(attempt > 0);
             let (tx, mut rx) = mpsc::channel(32);
             let runner = Arc::clone(&self.runner);
@@ -1907,21 +1870,14 @@ impl SessionActor {
             let mut parse_errors: Vec<String> = Vec::new();
             let mut completed_telemetry: Option<ServerEvent> = None;
             let mut observation_deadline = None;
-            let decision_deadline = tokio::time::Instant::now()
-                + if fast_watch {
-                    WATCH_BUDGET.min(motion_budget)
-                } else {
-                    motion_budget
-                };
+            let decision_deadline = tokio::time::Instant::now() + motion_budget;
             // A retry sees the same observation, not evidence that an earlier gap was fixed.
-            let mut accepting_checkpoint =
-                !fast_watch && !signals.contains(&OutcomeSignal::PendingWork);
+            let mut accepting_checkpoint = !signals.contains(&OutcomeSignal::PendingWork);
 
             let mut upstream_err = None;
             let mut receiving = true;
             while receiving || !worker.is_empty() {
                 let awaiting_decision = first_action_ms.is_none() && completed_telemetry.is_none();
-                let draining_watch = fast_watch && completed_telemetry.is_some();
                 let item = tokio::select! {
                     biased;
                     event = self.transport.recv_event() => {
@@ -1932,19 +1888,9 @@ impl SessionActor {
                         continue;
                     }
                     () = async { tokio::time::sleep_until(decision_deadline).await },
-                        if upstream_err.is_none() && (draining_watch
-                            || awaiting_decision && (refresh_stalled_motion || fast_watch)) => {
+                        if upstream_err.is_none() && awaiting_decision && refresh_stalled_motion => {
                         worker.abort_all();
-                        if draining_watch {
-                            break;
-                        }
                         // No command or approval to replay.
-                        if fast_watch && WATCH_BUDGET <= motion_budget {
-                            self.watch_timeouts += 1;
-                            metrics.fast_timeouts += 1;
-                            return self.handoff_watch(metrics).await;
-                        }
-                        metrics.fast_handoffs += usize::from(fast_watch);
                         return self.refresh_motion(metrics, next).await;
                     }
                     () = async {
@@ -2031,18 +1977,10 @@ impl SessionActor {
                         if batch_truncated {
                             if passive_wait_sent && matches!(cmd, CommandBody::Sleep { .. }) {
                                 metrics.coalesced_waits += 1;
-                            } else if !fast_watch {
+                            } else {
                                 truncated_commands_dropped = true;
                             }
                             continue;
-                        }
-                        if fast_watch
-                            && !matches!(cmd, CommandBody::Track { .. } | CommandBody::Sleep { .. })
-                        {
-                            // `inspect` and any out-of-scope output return control.
-                            // Never pass the proposed action to Guardian or to the primary.
-                            worker.abort_all();
-                            return self.handoff_watch(metrics).await;
                         }
                         if cmd.requires_visual_control() && !visual_control {
                             parse_errors.push(
@@ -2470,15 +2408,13 @@ impl SessionActor {
                                 }
                                 let inspecting = matches!(cmd, CommandBody::Inspect);
                                 let visual_boundary = cmd.requires_visual_control();
-                                passive_wait_sent = passive_wait && !fast_watch;
+                                passive_wait_sent = passive_wait;
                                 if matches!(cmd, CommandBody::Track { .. })
                                     || (tracked_target.is_some()
                                         && !saw_mutating_action
                                         && (passive_wait || inspecting))
                                 {
                                     self.visual.next = NextObservation::Following;
-                                } else if fast_watch {
-                                    self.visual.next = NextObservation::Handoff;
                                 } else if passive_wait
                                     && routine
                                     && !speech_anchor
@@ -2509,18 +2445,13 @@ impl SessionActor {
                                     || visual_boundary
                                     || passive_wait
                                 {
-                                    let grace =
-                                        tokio::time::Instant::now() + OBSERVATION_DRAIN_GRACE;
-                                    observation_deadline.get_or_insert(if fast_watch {
-                                        grace.min(decision_deadline)
-                                    } else {
-                                        grace
+                                    observation_deadline.get_or_insert_with(|| {
+                                        tokio::time::Instant::now() + OBSERVATION_DRAIN_GRACE
                                     });
                                 } else {
                                     observation_deadline = None;
                                 }
-                                if fast_watch
-                                    || passive_wait
+                                if passive_wait
                                     || terminal
                                     || triggers_boundary_after_emit
                                     || (visual_boundary && !awaiting_cue_followup)
@@ -2573,10 +2504,6 @@ impl SessionActor {
                         }
                     }
                     StreamedTurnItem::ParseError(err) => {
-                        if fast_watch && !batch_truncated {
-                            worker.abort_all();
-                            return self.handoff_watch(metrics).await;
-                        }
                         tracing::warn!(error = %err, "skipping malformed DSL line from upstream stream");
                         if visual_control {
                             batch_truncated = true;
@@ -2633,9 +2560,6 @@ impl SessionActor {
                 return Ok(());
             }
 
-            if fast_watch && !saw_non_inspect {
-                return self.handoff_watch(metrics).await;
-            }
             if let Some(reason) = held_input {
                 let mut message = verification::intervention(reason);
                 if reason == OutcomeSignal::DestinationChanged && can_review {

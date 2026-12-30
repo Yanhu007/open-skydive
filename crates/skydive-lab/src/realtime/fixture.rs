@@ -143,7 +143,6 @@ pub(super) fn display() -> DisplayInfo {
 #[serde(rename_all = "snake_case")]
 pub(super) enum DecisionRole {
     Actor,
-    Watch,
     Review,
 }
 
@@ -188,8 +187,6 @@ impl Decision {
             effort: prefix.reasoning_effort(),
             role: if prefix.is_review() {
                 DecisionRole::Review
-            } else if tail.fast_watch {
-                DecisionRole::Watch
             } else {
                 DecisionRole::Actor
             },

@@ -290,8 +290,8 @@ it to another item. After loss,
 keep sampling authorized motion previews without following the pointer.
 Discarding that sample window on a capture error or a Guardian check
 does not clear the loss. A policy approval cannot replace a new observation.
-The next primary observation signals that the track was lost; it cannot
-delegate that recovery to a watcher. Cancellation still discards all state.
+The next primary observation signals that the track was lost. Cancellation
+still discards all tracking state.
 
 The local replay buffer still spans at most three seconds. If its oldest
 sample can no longer bridge the start of the decision, the executor may
@@ -389,31 +389,12 @@ and the required count.
 
 #### One-step watch
 
-With visual controls active, set `SKYDIVE_FAST_MODEL=gpt-6-sol` or
-`SKYDIVE_FAST_MODEL=gpt-5.4-nano` on the **Copilot runner**. Other values
-warn and disable delegation. This is independent of `SKYDIVE_MODEL`: the
-primary must be `gpt-6.1-terra`. Other providers and offline policies do not
-participate.
-
-Only a successful standalone `sleep` on a routine primary turn can arm the
-watch. Require a newer same-scope screen with temporal evidence. Exclude
-speech anchors, inspection context, crops, active target or drag feedback,
-pending selective verification and recovery. The watch request uses a
-minimal-effort clone, not a change to the stored prefix. It can dispatch
-one `sleep` or `track` through the normal guards. `inspect` means handoff.
-An out-of-scope line, malformed or empty output, or a 2.5 s decision timeout
-also returns to the primary via a fresh inspection, without replaying the
-proposal. Provider failures remain explicit errors. A successful watch
-returns to the primary on the next settled screen; watches never chain.
-
-The runner maintains a separate watch WebSocket. It may prewarm its
-vision-enabled handshake during an eligible primary request or reopen a
-missing primary socket during a watch. Neither operation submits a second
-prompt or holds up the active turn. Both sockets use the
-same request-scoped token provider and generation checks. Dropping an
-unfinished watch discards only its socket. Two missed watch deadlines
-disable further delegation and watch prewarming for that goal. A normal
-handoff does not consume this budget. Steering and resuming do not reset it.
+**Retired.** Remove `SKYDIVE_FAST_MODEL` from experimental configurations.
+The primary takes the next decision on fresh pixels; the runner no longer
+opens an observer socket or applies a second-model deadline. `SKYDIVE_MODEL`,
+Guardian and independent result review are unchanged. See the
+[archived protocol](https://github.com/Yanhu007/open-skydive/blob/259d2d9f13182af0104a3f56cc151ccdef42147c/docs/design/protocol-and-host-integration.md#one-step-watch)
+and [live results](../research/miniskydive-realtime-comparison.md#live-one-step-watch-experiments).
 
 ### 1.2 Screen Overlay, Teaching & Ink Grammar
 
@@ -541,8 +522,7 @@ present, except during inspection, recovery, speech, pending selective
 verification or drag feedback. The sidecar subtracts time since capture
 and skips inference entirely if that budget is already spent. Remote mode
 times from request start to avoid assuming synchronized clocks; the
-executor still checks the source timestamp. The earlier of the visual
-deadline and any watch budget wins.
+executor still checks the source timestamp.
 
 Expiry sends `computer.inspect.started` rather than a command or a completed
 batch. The replacement needs a matching newer observation and cannot start
@@ -550,14 +530,14 @@ another motion refresh. For visual control it has its own eight-second
 evidence deadline even though the inspection normally has no previews. A
 second expiry ends the goal with `stale_observation` and reason
 `motion_refresh_exhausted`. The budget is per stalled decision, not a
-global cap on unrelated actions in a multi-step goal. Normal inspections,
-watch handoffs and the non-visual adaptive fallback do not inherit this
+global cap on unrelated actions in a multi-step goal. Normal inspections
+and the non-visual adaptive fallback do not inherit this
 deadline. Neither path retries dispatched input.
 
 With visual controls and no speech anchor, an empty or invalid response or
 a challenged terminal requests a new observation before the one allowed
 retry. Preserve the challenge when attaching the inspection result. A missing,
-old or mismatched screen on visual recovery or watch handoff produces
+old or mismatched screen on visual recovery or after a routine visual wait produces
 `stale_observation`, not a decision on the old screenshot.
 
 - A replacement input receives `input.accepted` and, for an outstanding batch, a

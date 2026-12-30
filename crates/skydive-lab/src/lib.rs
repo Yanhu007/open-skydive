@@ -2002,7 +2002,6 @@ mod tests {
                 assert_eq!(metrics.requests, 3);
                 assert_eq!(metrics.drag_measurements, usize::from(enabled));
                 assert_eq!(metrics.manipulation_checks, usize::from(enabled));
-                assert_eq!(metrics.fast_watches, 0);
             }
         }
 

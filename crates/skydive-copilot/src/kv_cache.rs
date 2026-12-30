@@ -266,10 +266,6 @@ pub struct TemporalVisionBundle {
     pub tracked_target: Option<TrackedTarget>,
     pub drag_feedback: Option<DragFeedback>,
     pub visual_warning: Option<VisualWarning>,
-    /// Transport hint only: open a watch socket during this primary turn.
-    pub prewarm_watch: bool,
-    /// A single non-activating watch step delegated by the primary model.
-    pub fast_watch: bool,
     /// Sensor time of the image used for grounding (zero for untimed inputs).
     pub capture_ntp_ms: u64,
     /// Sensor time of the preceding keyframe when it is included.
@@ -380,15 +376,6 @@ impl ConversationPrefix {
 
     pub fn model(&self) -> &str {
         &self.model
-    }
-
-    /// Route only this request. Never change the stored model, effort or history.
-    #[must_use]
-    pub fn for_fast_watch(&self, model: &str) -> Self {
-        let mut request = self.clone();
-        model.clone_into(&mut request.model);
-        request.prefer_fast_action();
-        request
     }
 
     /// Apply to a per-request clone only; never reduce deliberate recovery effort.
@@ -723,11 +710,7 @@ impl ConversationPrefix {
             Some(ax) => format!("Current desktop observation (with AX/UIA inspect):\n{ax}"),
             None => "Current desktop observation. Emit next atomic DSL lines.".to_owned(),
         };
-        if tail.fast_watch {
-            prompt_text.push_str(
-                "\nYou have ONE watch step only. To follow a requested moving object emit `track x,y` at the center of the object visible now, not a temporary cue. If nothing actionable has changed emit `sleep 150`. If ready for input, uncertain, finished or needing a decision, emit `inspect` to return to the primary model. No clicks, keys, drag, completion or prose.",
-            );
-        } else if tail.visual_control && !tail.curr_screen_webp.is_empty() {
+        if tail.visual_control && !tail.curr_screen_webp.is_empty() {
             prompt_text.push_str(
                 "\nLive visual controls (normalized 0..1000):\n\
                  - When asked to follow a moving object, emit `track x,y` ALONE at its center as soon as identified. Track the object carrying a temporary cue, not the cue. Local tracking moves only the pointer, following the same patch while you think for up to 8 seconds. `sleep 150` keeps tracking. Do not restart a valid track. When activation is allowed, use an explicit coordinate on the current screen. An intermediate result is not the end of a multi-step task.\n\
@@ -743,11 +726,9 @@ impl ConversationPrefix {
                 "\nFor a tracking task, follow the same target across frames, not its original position. If the goal requests pointer tracking, move to the current target instead of waiting. An intermediate result is not the end of a multi-step task.",
             );
         }
-        if !tail.fast_watch {
-            prompt_text.push_str(
-                "\nEnd your response after inspect. If waiting for a change, emit one sleep and stop. For a sustained key, emit hold, sleep, release in one response. Use hotkey for chords. New pixels arrive only on the next turn.",
-            );
-        }
+        prompt_text.push_str(
+            "\nEnd your response after inspect. If waiting for a change, emit one sleep and stop. For a sustained key, emit hold, sleep, release in one response. Use hotkey for chords. New pixels arrive only on the next turn.",
+        );
         if let Observation::CompareOriginal(check) = self.observation {
             prompt_text.push_str("\nImage 1 is a pre-edit reference (reduced overview or title above a crop), not the previous frame. Compare it with the current screen. Match the same document and visible labels, not pixel positions. Never use reference coordinates for input. ");
             prompt_text.push_str(match check {
@@ -756,7 +737,7 @@ impl ConversationPrefix {
             });
         }
         let guidance = self.progress.guidance();
-        if !tail.fast_watch && !guidance.is_empty() {
+        if !guidance.is_empty() {
             prompt_text.push('\n');
             prompt_text.push_str(&guidance);
         }

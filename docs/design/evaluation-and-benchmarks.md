@@ -361,16 +361,12 @@ commands from triggered inputs and the application's own outcome. An expected
 timeout in a negative control must produce no input. Scripted probes can show
 what the executor supports but are not independent task successes.
 
-For an isolated routing comparison, keep `SKYDIVE_VISUAL_CONTROL=1` and the
-primary model fixed and vary only `SKYDIVE_FAST_MODEL` on the live Copilot
-runner. A comparison with `main` measures the whole build, not the router.
-`calls.fast_model` appears only when used. Count `fast_watches` and
-`fast_handoffs` (watches returning without dispatch) alongside all attempted
-requests, including those interrupted before usage arrived. `fast_timeouts`
-is the subset that exceeded the 2.5 s decision budget. `fast_skipped` counts
-eligible turns kept on the primary after the second timeout. Do not combine
-runs sharing a socket with runs using independent prewarmed sockets. `fresh_retries`
-counts new inspection requests for a retry, not all nacks. `coalesced_waits`
+The [retired routing experiment](protocol-and-host-integration.md#one-step-watch)
+used the `watch` role and `fast_*` counters. Use the [archived reader guide](https://github.com/Yanhu007/open-skydive/blob/259d2d9f13182af0104a3f56cc151ccdef42147c/docs/design/evaluation-and-benchmarks.md#matched-realtime-replay)
+for those reports. Current reports omit those fields. Count **all** requests,
+including interruptions before usage arrived, in either format.
+
+`fresh_retries` counts new inspection requests for a retry, not all nacks. `coalesced_waits`
 counts discarded repeat sleeps in one stream; `drag_measurements` counts
 accepted next-frame estimates, not completed drops. For a compound drag and
 hold, measure the full gesture from the drag preflight. `manipulation_checks`
@@ -391,14 +387,13 @@ Use the input log to separate rejections before any move from subsequent
 loss. `limited_drags` counts repeated, independently measured shortfalls;
 `alignment_rechecks` is the subset that withheld an immediate activation
 for a new observation. Neither a shortfall nor its absence proves placement.
-Offline runs do not contact a watch model even when the environment
-variable is set. Compare [fixed-input checks](../research/miniskydive-realtime-comparison.md#first-implementation-and-fixed-input-checks)
+Compare [fixed-input checks](../research/miniskydive-realtime-comparison.md#first-implementation-and-fixed-input-checks)
 separately from live decisions, task passes and provider usage.
 
 ```sh
 cargo test -p skydive-platform --lib visual_control
 cargo test -p skydive-lab --lib -- tracking_catches retiring_a_track cue_tap conditional_hold drag_feedback unchecked_peer separate_drag unchanged_cue
-cargo test -p skydive-server --lib -- track_is_a_boundary limited_drag gesture placement_needs watch visual_recovery visual_wait visual_motion expired_sidecar
+cargo test -p skydive-server --lib -- track_is_a_boundary limited_drag gesture placement_needs visual_recovery visual_wait visual_motion expired_sidecar
 ```
 
 **Reading the JSON.** Exit code 0 means every trial passed its oracle, 1 means
@@ -444,7 +439,7 @@ Offline cold/warm labels denote order, not network connections.
   post-fence injection. The stricter stop oracle has a new input ID;
   never pair an old stop score with a new one.
 - `samples[].decisions` records the runner's current WebP **before** each
-  decision: `at_us`, `role` (`actor`, `watch` or `review`), effort, previous keyframe age when present, preview
+  decision: `at_us`, `role` (`actor` or `review`), effort, previous keyframe age when present, preview
   count, crop presence and whether the rendered confirmation is visible.
   Live replays honor the runner's independent review capability. Count
   review requests, images and usage in total work, but attribute dispatched

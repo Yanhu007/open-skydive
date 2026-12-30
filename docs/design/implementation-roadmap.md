@@ -209,9 +209,9 @@ interrupt to fence, decision-frame age, ACK and confirmed state. Count stale inj
 after cancellation (must be zero), duplicate actions and task completion. Keep the
 [existing system and real-device gates](evaluation-and-benchmarks.md#4-local-development--dual-os-real-device-evaluation-workflow).
 
-**Visual follow-up.** Keep the [one-step watch](protocol-and-host-integration.md#one-step-watch)
-and visual controls off by default. Compare the watch on and off at the same
-revision. Judge correct picks, verified manipulation and total time, not
+**Visual follow-up.** Keep visual controls off by default. The
+[one-step watch](protocol-and-host-integration.md#one-step-watch) is retired.
+Judge correct picks, verified manipulation and total time, not
 faster first tokens or [shorter waits in isolation](../research/miniskydive-realtime-comparison.md#position-feedback-and-repeat-waits).
 
 ### General desktop optimization goals
@@ -381,7 +381,7 @@ successful grasps. Keep experimental behavior off by default.
 | P0 dynamic target tracking | Sampling and tracking shipped behind a switch. The [default retest](../research/miniskydive-realtime-comparison.md#targeted-a1-and-e4-retest) tied at 9/40; the [later tracker](../research/miniskydive-realtime-comparison.md#visual-control-experiment) reached 16/40 vs 10/40 but took longer. | P0-A below. Track identity, not just the pointer. |
 | P0 timing across gestures | Real drags, holds, cue checks and [position feedback](../research/miniskydive-realtime-comparison.md#position-feedback-and-repeat-waits) exist. One verified E4 lift ended in a drop. | Preserve the existing gates in P0. P1-A must close the remaining manipulation loop. |
 | P1 stale decisions and timeouts | Target rejection, fresh retries and an opt-in 12 s refresh exist. A2 first passed 1/4. One live command took 75.321 s. | Promote recovery to P0-B and avoid repeated work in P0-C. |
-| P1 fast and slow models | The [live experiments](../research/miniskydive-realtime-comparison.md#live-one-step-watch-experiments) are complete, not successful: no usable watcher command in either cohort. | P1-B is conditional on the P0 baseline. No automatic rollout. |
+| P1 fast and slow models | The [live experiments](../research/miniskydive-realtime-comparison.md#live-one-step-watch-experiments) are complete, not successful: no usable watcher command in either cohort. | Sequential delegation is retired. Any parallel observer needs a separate lab proposal, not a product flag. |
 | P2 complete acceptance | Browser trials and deterministic replay are available, not native speech or dual-OS evidence. | P2 remains open, including the full recording and user-interruption gates. |
 
 **Execution order.** Start with the [decision-age audit](../research/miniskydive-realtime-comparison.md#decision-age-audit)

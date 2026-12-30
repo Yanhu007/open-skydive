@@ -863,6 +863,13 @@ feedback; pointer tracking and its activation guards are unchanged.
 
 ## Live one-step watch experiments
 
+**Disposition, 2026-12-30:** retired from the runner and replay reports.
+No command arrived in 29 shared-socket attempts; all five isolated-socket
+attempts timed out. Use the pinned revisions below for reproduction; the
+[convergence tracker](../design/implementation-checklist.md#realtime-convergence-tracker)
+preserves the last build with delegation. This removes an unsuccessful
+opt-in path, not latency from the default path.
+
 **December 24, 2026.** We tested two separate questions: how the visual
 build compared with `main`, and whether delegating an observation to
 `gpt-6-sol` improved that **same build**. We used the site's official
@@ -875,7 +882,7 @@ policy, a prewarmed primary connection and the same unmodified
 The reference was [`main` at `ac1ae71`](https://github.com/Yanhu007/open-skydive/tree/ac1ae71dec446ff6b9a97d99b20284a3a28dbfbc).
 Both candidate arms set `SKYDIVE_VISUAL_CONTROL=1`. **Terra** used
 `gpt-6.1-terra` throughout. **Terra + Sol** also set
-`SKYDIVE_FAST_MODEL=gpt-6-sol`. The [watch](../design/protocol-and-host-integration.md#one-step-watch)
+`SKYDIVE_FAST_MODEL=gpt-6-sol`. The [watch](https://github.com/Yanhu007/open-skydive/blob/259d2d9f13182af0104a3f56cc151ccdef42147c/docs/design/protocol-and-host-integration.md#one-step-watch)
 could request a wait, follow a patch or hand back control. Only the primary
 could issue an activation or a terminal. The production defaults are not
 either of these experimental configurations.
@@ -1011,7 +1018,7 @@ the stale input. The existing opt-in adaptive policy refreshed after
 12.001 s and started the replacement request at 12.061 s. Neither moved
 the pointer. This checks cancellation and recovery, not task success.
 
-**Decision:** keep visual control and watch delegation opt-in. During the
+**Decision at the time:** keep visual control and watch delegation opt-in. During the
 live trials the new builds never reused the same sensor timestamp on
 consecutive requests, including 15 fresh retries in the first cohort and
 10 in the retest. This is a freshness check, not evidence that the application

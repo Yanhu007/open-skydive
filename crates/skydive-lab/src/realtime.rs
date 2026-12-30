@@ -78,12 +78,6 @@ impl TurnRunner for ReplayRunner {
             .is_some_and(TurnRunner::supports_review)
     }
 
-    fn fast_watch_model(&self) -> Option<&str> {
-        self.upstream
-            .as_deref()
-            .and_then(TurnRunner::fast_watch_model)
-    }
-
     fn stream_turn<'a>(
         &'a self,
         prefix: &'a ConversationPrefix,
@@ -761,10 +755,6 @@ struct Summary {
     motion_refreshes: usize,
     motion_refresh_timeouts: usize,
     fresh_retries: usize,
-    fast_watches: usize,
-    fast_handoffs: usize,
-    fast_timeouts: usize,
-    fast_skipped: usize,
     coalesced_waits: usize,
     verification_challenges: usize,
     verification_followups: usize,
@@ -841,10 +831,6 @@ fn summarize(
         motion_refreshes: group.iter().map(|s| s.calls.motion_refreshes).sum(),
         motion_refresh_timeouts: group.iter().map(|s| s.calls.motion_refresh_timeouts).sum(),
         fresh_retries: group.iter().map(|s| s.calls.fresh_retries).sum(),
-        fast_watches: group.iter().map(|s| s.calls.fast_watches).sum(),
-        fast_handoffs: group.iter().map(|s| s.calls.fast_handoffs).sum(),
-        fast_timeouts: group.iter().map(|s| s.calls.fast_timeouts).sum(),
-        fast_skipped: group.iter().map(|s| s.calls.fast_skipped).sum(),
         coalesced_waits: group.iter().map(|s| s.calls.coalesced_waits).sum(),
         verification_challenges: group.iter().map(|s| s.calls.verification_challenges).sum(),
         verification_followups: group.iter().map(|s| s.calls.verification_followups).sum(),

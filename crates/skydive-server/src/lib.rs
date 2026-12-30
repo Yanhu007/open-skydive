@@ -466,10 +466,6 @@ mod tests {
         struct GatedRunner(mpsc::UnboundedSender<GatedTurn>);
 
         impl TurnRunner for GatedRunner {
-            fn fast_watch_model(&self) -> Option<&str> {
-                Some("gpt-6-sol")
-            }
-
             fn stream_turn<'a>(
                 &'a self,
                 prefix: &'a ConversationPrefix,
@@ -532,7 +528,7 @@ mod tests {
             }
         }
 
-        async fn start_watch_test(
+        async fn start_gated_turns(
             visual: bool,
             policy: TurnProfile,
         ) -> (
@@ -542,7 +538,7 @@ mod tests {
         ) {
             let (runner, turns) = mpsc::unbounded_channel();
             let (mut client, server) = in_memory_pair(16);
-            let mut config = SessionConfig::sidecar("watch").with_instant_router(false);
+            let mut config = SessionConfig::sidecar("gated").with_instant_router(false);
             // These synthetic peer timestamps start at 20, not the host's Unix time.
             config.server_mode = skydive_proto::ServerMode::Remote;
             config.model = DEFAULT_COPILOT_MODEL.into();
@@ -667,7 +663,7 @@ mod tests {
                 (4_000, false, true, false),
             ] {
                 let (mut client, mut turns, task) =
-                    start_watch_test(true, TurnProfile::Standard).await;
+                    start_gated_turns(true, TurnProfile::Standard).await;
                 let first = turns.recv().await.unwrap();
                 let wait = CommandBody::Sleep { ms: 150 };
                 first.emit(wait.clone()).await;
@@ -704,7 +700,8 @@ mod tests {
 
         #[tokio::test(start_paused = true)]
         async fn visual_motion_expires_once_without_reusing_a_remote_clock() {
-            let (mut client, mut turns, task) = start_watch_test(true, TurnProfile::Standard).await;
+            let (mut client, mut turns, task) =
+                start_gated_turns(true, TurnProfile::Standard).await;
             let mut first = turns.recv().await.unwrap();
             assert!(
                 timeout(Duration::from_millis(7_999), client.recv_event())
@@ -784,13 +781,12 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
-        async fn only_a_visual_wait_can_delegate_one_non_activating_step() {
+        async fn visual_wait_coalesces_sleeps_and_discards_speculative_input() {
             for visual in [true, false] {
                 let (mut client, mut turns, task) =
-                    start_watch_test(visual, TurnProfile::Standard).await;
+                    start_gated_turns(visual, TurnProfile::Standard).await;
                 let first = turns.recv().await.unwrap();
                 assert_eq!(first.model, DEFAULT_COPILOT_MODEL);
-                assert_eq!(first.observation.prewarm_watch, visual);
                 let wait = CommandBody::Sleep { ms: 150 };
                 first.emit(wait.clone()).await;
                 if visual {
@@ -798,141 +794,50 @@ mod tests {
                 }
                 finish_one(&mut client, first, wait.clone(), 40).await;
                 let second = turns.recv().await.unwrap();
-                assert_eq!(second.observation.fast_watch, visual);
-                assert_eq!(
-                    second.model,
-                    if visual {
-                        "gpt-6-sol"
-                    } else {
-                        DEFAULT_COPILOT_MODEL
-                    }
-                );
+                assert_eq!(second.model, DEFAULT_COPILOT_MODEL);
+                assert_eq!(second.effort, ReasoningEffort::Low);
+                assert_eq!(second.observation.capture_ntp_ms, 40);
+                assert!(second.observation.inspect_summary.is_none());
                 second.emit(wait.clone()).await;
                 if visual {
-                    assert_eq!(second.effort, ReasoningEffort::Minimal);
                     second.emit(CommandBody::Press { key: "Tab".into() }).await;
                 }
                 finish_one(&mut client, second, wait, 60).await;
                 let third = turns.recv().await.unwrap();
-                assert_eq!(third.model, DEFAULT_COPILOT_MODEL);
-                assert_eq!(third.effort, ReasoningEffort::Low);
                 assert_eq!(third.observation.capture_ntp_ms, 60);
+                assert_eq!(third.observation.inspect_summary.is_some(), visual);
                 client.send_event(ClientEvent::SessionStop).await.unwrap();
                 let metrics = task.await.unwrap();
-                assert_eq!(
-                    (
-                        metrics.requests,
-                        metrics.fast_watches,
-                        metrics.coalesced_waits
-                    ),
-                    (3, usize::from(visual), usize::from(visual))
-                );
+                assert_eq!(metrics.requests, 3);
+                assert_eq!(metrics.coalesced_waits, usize::from(visual));
             }
         }
 
         #[tokio::test(start_paused = true)]
-        async fn watcher_timeout_inspect_and_forbidden_input_require_a_fresh_primary_decision() {
-            for action in [
-                None,
-                Some(CommandBody::Inspect),
-                Some(CommandBody::Press {
-                    key: "Space".into(),
-                }),
-                Some(CommandBody::Done {
-                    summary: "unverified".into(),
-                }),
-            ] {
+        async fn visual_wait_requires_a_newer_frame_in_the_same_generation() {
+            for current in [frame(20, 1), frame(40, 2)] {
                 let (mut client, mut turns, task) =
-                    start_watch_test(true, TurnProfile::Standard).await;
+                    start_gated_turns(true, TurnProfile::Standard).await;
                 let first = turns.recv().await.unwrap();
                 let wait = CommandBody::Sleep { ms: 150 };
                 first.emit(wait.clone()).await;
-                finish_one(&mut client, first, wait, 40).await;
-                let mut watch = turns.recv().await.unwrap();
-                assert!(watch.observation.fast_watch);
-                if let Some(action) = action {
-                    watch.emit(action).await;
-                } else {
-                    assert!(
-                        timeout(Duration::from_millis(2499), client.recv_event())
-                            .await
-                            .is_err()
-                    );
-                }
-                timeout(Duration::from_millis(10), reply_to_refresh(&mut client, 60))
-                    .await
-                    .unwrap();
-                watch.release.closed().await;
-                assert!(watch.commands.is_closed());
-                let next = turns.recv().await.unwrap();
-                assert_eq!(next.model, DEFAULT_COPILOT_MODEL);
-                assert_eq!(next.observation.capture_ntp_ms, 60);
-                assert!(next.observation.inspect_summary.is_some());
+                finish_with_observation(&mut client, first, wait, current, vec![], None).await;
+                assert!(matches!(
+                    timeout(Duration::from_secs(1), client.recv_event()).await.unwrap(),
+                    Some(ServerEvent::Error { code, reason, .. })
+                        if code == "stale_observation" && reason == "retry_requires_new_pixels"
+                ));
+                assert!(turns.try_recv().is_err());
                 client.send_event(ClientEvent::SessionStop).await.unwrap();
-                let metrics = task.await.unwrap();
-                assert_eq!(
-                    (metrics.fast_watches, metrics.fast_handoffs, metrics.retries),
-                    (1, 1, 0)
-                );
+                assert_eq!(task.await.unwrap().requests, 1);
             }
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn slow_watches_stop_consuming_the_goal_budget() {
-            let (mut client, mut turns, task) = start_watch_test(true, TurnProfile::Standard).await;
-            let wait = CommandBody::Sleep { ms: 150 };
-            for at in [40, 100] {
-                let primary = turns.recv().await.unwrap();
-                primary.emit(wait.clone()).await;
-                finish_one(&mut client, primary, wait.clone(), at).await;
-                let mut watch = turns.recv().await.unwrap();
-                assert!(watch.observation.fast_watch);
-                timeout(
-                    Duration::from_secs(3),
-                    reply_to_refresh(&mut client, at + 20),
-                )
-                .await
-                .unwrap();
-                watch.release.closed().await;
-                let repair = turns.recv().await.unwrap();
-                assert!(repair.observation.inspect_summary.is_some());
-                repair.emit(wait.clone()).await;
-                finish_one(&mut client, repair, wait.clone(), at + 40).await;
-            }
-            let idle = turns.recv().await.unwrap();
-            assert!(!idle.observation.prewarm_watch);
-            idle.emit(wait.clone()).await;
-            finish_one(&mut client, idle, wait, 160).await;
-            let mut skipped = turns.recv().await.unwrap();
-            assert_eq!(skipped.model, DEFAULT_COPILOT_MODEL);
-            assert!(!skipped.observation.prewarm_watch);
-
-            let mut input = voice_input(false);
-            if let ClientEvent::InputTextAppend { visual_control, .. } = &mut input {
-                *visual_control = true;
-            }
-            client.push_screen_frame(frame(180, 1));
-            client.send_event(input).await.unwrap();
-            skipped.release.closed().await;
-            let new_goal = turns.recv().await.unwrap();
-            assert!(new_goal.observation.prewarm_watch);
-            client.send_event(ClientEvent::SessionStop).await.unwrap();
-            let metrics = task.await.unwrap();
-            assert_eq!(
-                (
-                    metrics.fast_watches,
-                    metrics.fast_timeouts,
-                    metrics.fast_skipped
-                ),
-                (2, 2, 1)
-            );
         }
 
         #[tokio::test(start_paused = true)]
         async fn visual_recovery_keeps_the_guard_and_rejects_an_old_frame() {
             for at in [20, 40] {
                 let (mut client, mut turns, task) =
-                    start_watch_test(true, TurnProfile::Standard).await;
+                    start_gated_turns(true, TurnProfile::Standard).await;
                 let first = turns.recv().await.unwrap();
                 first.finish();
                 reply_to_refresh(&mut client, at).await;
@@ -976,7 +881,7 @@ mod tests {
                 ),
                 (TurnProfile::Adaptive, true, CommandBody::Sleep { ms: 150 }),
             ] {
-                let (mut client, mut turns, task) = start_watch_test(visual, policy).await;
+                let (mut client, mut turns, task) = start_gated_turns(visual, policy).await;
                 let action = turns.recv().await.unwrap();
                 let edit = CommandBody::Text {
                     content: "Note".into(),
@@ -1009,7 +914,7 @@ mod tests {
                 .await;
                 let result = turns.recv().await.unwrap();
                 assert_eq!(result.effort, ReasoningEffort::Medium);
-                assert!(!result.observation.fast_watch);
+                assert_eq!(result.model, DEFAULT_COPILOT_MODEL);
                 let context = result.observation.inspect_summary.as_deref().unwrap();
                 assert!(context.contains("Verify the result"));
                 if read == CommandBody::Inspect {
@@ -1038,7 +943,7 @@ mod tests {
                 (60, 1, Some(CommandBody::Sleep { ms: 150 })),
             ] {
                 let (mut client, mut turns, task) =
-                    start_watch_test(false, TurnProfile::Adaptive).await;
+                    start_gated_turns(false, TurnProfile::Adaptive).await;
                 let action = turns.recv().await.unwrap();
                 let edit = CommandBody::Press { key: "Tab".into() };
                 action.emit(edit.clone()).await;
@@ -1087,10 +992,10 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
-        async fn pending_verification_and_interrupted_watches_stay_with_the_primary() {
+        async fn a_visual_wait_preserves_pending_verification_and_remains_interruptible() {
             for verify in [true, false] {
                 let (mut client, mut turns, task) =
-                    start_watch_test(true, TurnProfile::SelectiveVerification).await;
+                    start_gated_turns(true, TurnProfile::SelectiveVerification).await;
                 if verify {
                     let edit = turns.recv().await.unwrap();
                     let cmd = CommandBody::Press { key: "Tab".into() };
@@ -1102,7 +1007,7 @@ mod tests {
                 idle.emit(wait.clone()).await;
                 finish_one(&mut client, idle, wait, 60).await;
                 let mut next = turns.recv().await.unwrap();
-                assert_eq!(next.observation.fast_watch, !verify);
+                assert_eq!(next.model, DEFAULT_COPILOT_MODEL);
                 if verify {
                     next.emit(CommandBody::Done {
                         summary: "done".into(),
@@ -1365,7 +1270,7 @@ mod tests {
             use skydive_proto::{CommandExecutionResult, TrackedTarget};
             for sensor_time in [40, 41] {
                 let (mut client, mut turns, task) =
-                    start_watch_test(true, TurnProfile::Standard).await;
+                    start_gated_turns(true, TurnProfile::Standard).await;
                 let mut first = turns.recv().await.unwrap();
                 assert!(first.observation.visual_control);
                 assert!(first.observation.tracked_target.is_none());
@@ -1505,7 +1410,8 @@ mod tests {
 
         #[tokio::test(start_paused = true)]
         async fn a_gesture_cannot_be_verified_against_its_own_decision_frame() {
-            let (mut client, mut turns, task) = start_watch_test(true, TurnProfile::Standard).await;
+            let (mut client, mut turns, task) =
+                start_gated_turns(true, TurnProfile::Standard).await;
             let first = turns.recv().await.unwrap();
             let drag = CommandBody::Drag {
                 from: Point::new(200.0, 510.0),
@@ -1526,7 +1432,7 @@ mod tests {
         async fn limited_drag_rechecks_activation_without_replaying_it() {
             for confirmed in [true, false] {
                 let (mut client, mut turns, task) =
-                    start_watch_test(true, TurnProfile::Standard).await;
+                    start_gated_turns(true, TurnProfile::Standard).await;
                 let to = Point::new(500.0, 500.0);
                 let mut from = Point::new(300.0, 300.0);
                 for (at, observed) in [
@@ -1606,7 +1512,8 @@ mod tests {
 
         #[tokio::test(start_paused = true)]
         async fn a_rejected_second_stroke_does_not_report_or_replay_the_first() {
-            let (mut client, mut turns, task) = start_watch_test(true, TurnProfile::Standard).await;
+            let (mut client, mut turns, task) =
+                start_gated_turns(true, TurnProfile::Standard).await;
             let mut first = turns.recv().await.unwrap();
             for line in ["drag 100,100 300,100", "drag 600,400 750,420"] {
                 first
@@ -1654,7 +1561,8 @@ mod tests {
         async fn placement_needs_a_fresh_check_and_can_reacquire_instead_of_finishing() {
             use skydive_proto::VisualGesture;
 
-            let (mut client, mut turns, task) = start_watch_test(true, TurnProfile::Standard).await;
+            let (mut client, mut turns, task) =
+                start_gated_turns(true, TurnProfile::Standard).await;
             let first = turns.recv().await.unwrap();
             let drag = CommandBody::Drag {
                 from: Point::new(160.0, 400.0),
@@ -1669,7 +1577,7 @@ mod tests {
 
             let positioned = turns.recv().await.unwrap();
             assert_eq!(positioned.observation.gesture, VisualGesture::Dragged);
-            assert!(!positioned.observation.fast_watch);
+            assert_eq!(positioned.model, DEFAULT_COPILOT_MODEL);
             positioned.emit(activate.clone()).await;
             finish_one(&mut client, positioned, activate, 60).await;
             let released = turns.recv().await.unwrap();
