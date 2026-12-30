@@ -41,9 +41,14 @@ not a live-model score or a new run of `259d2d9`.
 - [x] **C1.3 Consolidate control (`b89a5c9`).** One embedded command implementation, both public APIs. HUD/MCP control-plane tests cover steering, approvals, delayed speech and cancellation. The executor remains the only receiver for a live task; physical UX is a release check.
 - [x] **C1.4 Isolate experiments (`1719769`).** Separate product builds omit the three [lab ablations](evaluation-and-benchmarks.md#matched-realtime-replay). Keep adaptive, visual, motion and window policies opt-in. Check track identity, cue order and drag feedback before dispatch.
 - [x] **C1.5 Bound responsibilities (`c9a640f`).** Share Guardian events across dispatch paths. Separate result evidence, post-input observation and cancellation previews. Actor and executor loops fell from 1,328/1,269 to 1,148/1,184 lines; these are still large. Keep drag/hold release, uncertain receipts, single-use approval, capture exclusion, operator priority, connection retirement and direct-read regressions.
-- [ ] **C1.6 Close hosted G0.** Local ARM: 312 tests, strict Clippy, fmt, six system probes and 14 Guardian controls passed. Preserve the [Intel tracking failures](../research/miniskydive-realtime-comparison.md#tracking-after-a-delayed-sensor-read) and [two incomplete Clippy runs](https://github.com/Yanhu007/open-skydive/actions/runs/52528321186). On [`c9a640f`](https://github.com/Yanhu007/open-skydive/actions/runs/52745243844), Intel and Windows completed G0; [ARM](https://github.com/Yanhu007/open-skydive/actions/runs/52745243844/job/163248246739) and its [capacity-only retry](https://github.com/Yanhu007/open-skydive/actions/runs/52745243844/job/163259137750) acquired no runner. Require a complete hosted matrix; do not loosen budgets or discard failures.
+- [x] **C1.6 Close hosted G0.** [All three jobs completed on `e914826`](https://github.com/Yanhu007/open-skydive/actions/runs/52753058264), a documentation-only follow-up to the frozen core. No test, timeout or workflow changes. Local ARM: 312 tests, strict Clippy, fmt, six system probes and 14 Guardian controls passed. G0 is not product acceptance.
 
-Local interruptions: three timed gesture tests failed across runs in a
+Retain the [Intel tracking failures](../research/miniskydive-realtime-comparison.md#tracking-after-a-delayed-sensor-read)
+and [two incomplete Clippy runs](https://github.com/Yanhu007/open-skydive/actions/runs/52528321186).
+On [`c9a640f`](https://github.com/Yanhu007/open-skydive/actions/runs/52745243844), Intel and Windows completed G0;
+[ARM](https://github.com/Yanhu007/open-skydive/actions/runs/52745243844/job/163248246739) and its
+[capacity-only retry](https://github.com/Yanhu007/open-skydive/actions/runs/52745243844/job/163259137750)
+acquired no runner. Locally, three timed gesture tests failed across runs in a
 directory with over 458,000 entries. The identical test executable passed
 all three together from a small directory. A separate semantic-input
 timeout coincided with macOS Secure Input active on recheck. Neither
