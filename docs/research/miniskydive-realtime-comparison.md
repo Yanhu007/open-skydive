@@ -13,10 +13,10 @@ The [decision-age audit](#decision-age-audit) and
 inform the [visual reliability plan](../design/implementation-roadmap.md#visual-reliability-plan).
 
 **[Application commits and retained outcomes](#application-commits-and-retained-outcomes):**
-the isolated prototype waited for a specific application transaction and
-then took one fresh frame. It improved delayed read-back against the
-reduced core, but missed the speed gates against `main`. A commit can
-contain the wrong value or be superseded. Do not ship this shortcut.
+the prototype verified more delayed writes in two browser replays, but
+neither met the speed gates against `main`. In eight sets of controls, the
+same visible result and commit status accompanied a retained write, a
+wrong value and a later reversal. Do not ship this shortcut.
 
 **[Reduced core and the settlement floor](#reduced-core-and-the-settlement-floor):**
 the cleanup preserved the same 105/128 browser outcomes. Faster capture
@@ -4034,40 +4034,83 @@ WebP images. Include the probe's live target recheck in first-input time.
 Measure verified completion only on joint successes. Do not pool windows
 or treat this `source: replay` study as a promotion holdout.
 
-In window A, `main` retained 96/128 outcomes and the reduced core
-103/128. The prototype retained **125/128**, including 29/32 delayed
-transactions. On the three remaining scrolls, the value and UI matched
-but the later full-image hash differed. Keep these as failures. The cause
-of the pixel differences is unknown. No extra input or model request
-was needed. Post-input pulls totaled 128, 384 and 128 respectively.
+**Coverage.** Both windows reached 384/384 starts. Window B was not
+continuous: the post-run check detected macOS Secure Input at start 356.
+We kept that failed `main` attempt and the original 356 lines byte for
+byte. Once protection was no longer active, a new process and database
+ran only the 28 untouched starts in order, using the frozen builds and
+the same Chrome, Node and SQLite versions. The interruption split one
+rename case across processes. All three initial image hashes still matched.
 
-| Window A, 24 joint successes per family vs `main` | First input P50/P95, main vs probe (ms) | Verified P50/P95, main vs probe (ms) | Entire P50 budget (ms) | Probe after input alone, P50 (ms) |
-| --- | ---: | ---: | ---: | ---: |
-| Selection | 3.798/4.973 vs 3.587/5.396 | 53.206/89.395 vs 55.514/91.408 | 42.565 | 51.493 |
-| Pin | 4.139/5.182 vs 3.492/4.010 | 55.905/89.344 vs 58.535/95.928 | 44.724 | 53.903 |
-| Rename | 4.379/5.216 vs 3.624/4.355 | 53.932/88.377 vs 54.936/88.664 | 43.146 | 50.632 |
-| Scroll | 9.564/14.620 vs 8.011/14.467 | 72.509/91.461 vs 91.137/107.274 | 58.007 | 81.027 |
+| Window | Verified / 128: main, core, probe | Of which delayed / 32 | Post-input frames delivered: main, core, probe |
+| --- | ---: | ---: | ---: |
+| A | 96, 103, **125** | 0, 7, 29 | 128, 384, 128 |
+| B | 95, 108, **123** | 0, 12, 28 | 128, 384, 127 |
 
-The last column excludes both the initial action and independent read.
-Even that interval exceeded the entire budget in every family. Against
-the **reduced core**, the probe cut verified P50 by 67.9-79.7% on 24-28
-joint successes per family. That is not the product comparison. Against
-**pinned main**, neither clock met the median target in any family.
+The probe lost a different immediate rename in B: its frame failed the
+freshness check on a case that both controls passed. On three delayed
+scrolls in A and four in B, the stored value and UI matched but the later
+full-image hash differed. The pixel differences remain unexplained. None
+of these starts earns credit.
 
-**Coverage limits.** Window B stopped after 356 of 384 starts when the
-post-run check reported macOS Secure Input. Retain that `main` attempt
-as failed, along with a separate stale-frame rejection on the prototype.
-The prefix is not a second complete comparison. The remaining 28 starts
-and the separately frozen 232 browser controls did not run. Do not
-substitute calibration or storage-only controls for them.
+**Speed against pinned `main`: FAIL in both windows.** All joint successes
+were immediate writes. The two clocks below are nearest-rank P50/P95 in
+ms. The budget is 80% of `main`'s verified P50 on those same inputs.
+The last two columns are separate diagnostics, not additional clocks to sum.
 
-In **unscored calibration**, a rollback, lost notification, conflicting
-revision, different action or resource, replacement control or tab, and
-compensation during capture each withheld completion. Simulated takeover
-while waiting or sampling paused the client. There were two counterexamples:
-the client reported completion for a matching commit with the wrong value
-and for a correct commit the application later reversed. Without enrollment,
-ordinary visual settlement also returned before one delayed write.
+| Window / task | Pairs | First input: main vs probe | Verified: main vs probe | Budget | Probe after input, P50 | Probe input + screenshot, P50 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A / Selection | 24 | 3.798/4.973 vs 3.587/5.396 | 53.206/89.395 vs 55.514/91.408 | 42.565 | 51.493 | 48.646 |
+| A / Pin | 24 | 4.139/5.182 vs 3.492/4.010 | 55.905/89.344 vs 58.535/95.928 | 44.724 | 53.903 | 49.259 |
+| A / Rename | 24 | 4.379/5.216 vs 3.624/4.355 | 53.932/88.377 vs 54.936/88.664 | 43.146 | 50.632 | 47.719 |
+| A / Scroll | 24 | 9.564/14.620 vs 8.011/14.467 | 72.509/91.461 vs 91.137/107.274 | 58.007 | 81.027 | 64.054 |
+| B / Selection | 24 | 4.132/5.382 vs 3.654/5.061 | 83.919/90.327 vs 70.370/90.033 | 67.135 | 65.868 | 60.102 |
+| B / Pin | 24 | 4.175/5.058 vs 3.372/5.195 | 53.507/73.717 vs 53.662/76.701 | 42.806 | 49.503 | 47.909 |
+| B / Rename | 22 | 4.351/5.491 vs 3.719/5.614 | 53.227/87.896 vs 55.121/91.026 | 42.582 | 50.016 | 46.785 |
+| B / Scroll | 24 | 8.411/12.688 vs 6.356/11.981 | 84.596/90.284 vs 92.450/108.764 | 67.677 | 84.879 | 64.451 |
+
+Only B / Scroll met the first-input gate. Its verified P50 and P95 both
+rose. Only B / Selection improved verified P50, by 16.1% rather than the
+required 20%. Against the **reduced core** the probe cut verified P50 by
+67.9-79.7% in A and 67.5-80.3% in B. That is not the product comparison.
+The [comparator](../design/evaluation-and-benchmarks.md#automatic-desktop-verdict)
+reports first pass as `INCONCLUSIVE` on replay, not a holdout win.
+
+From input return to executor return alone, the probe exceeded the entire
+budget in all but B / Selection. As a further diagnostic, take just the
+elapsed time through input return plus the subsequent CDP screenshot and
+delivery duration **per trial**, then take the median. Even omitting all
+other post-input work, that subtotal exceeded budget in all four families
+in A and in Pin and Rename in B. Optimizing receipt handling alone cannot
+close those gaps at these observed costs. This is not a native capture limit.
+
+**Separate browser controls (232/232).** The probe ran 160 starts. The
+core ran only the 72 shared controls, reported completion on all 72 and
+verified 16. The mixes differ; do not compare pooled rates or add these
+to the timing windows. Across all 1,000 browser starts we observed one
+input per start, no model requests and no recorded input violations.
+
+| Probe disposition | Starts | Independent result |
+| --- | ---: | --- |
+| Completed and verified | 38 | 8 immediate, 6 delayed, 8 duplicate notices, 8 unrelated notices followed by the right one, 8 immediate without enrollment |
+| Completed but not verified | 26 | 8 wrong stored values, 8 later reversals, 8 premature returns without enrollment, 2 delayed scrolls with a different final image |
+| Failed | 80 | 48 timeouts, 8 rollbacks, 16 replaced recipients or tabs, 8 reversals during capture |
+| Paused | 16 | Simulated takeover while waiting or sampling; no further input |
+
+The 48 timeouts include eight each for a missing notice, another action,
+another resource, a conflicting revision, a late commit and a late rollback.
+Correct refusals are not task successes. An unregistered application took
+the ordinary visual path; losing an expected notice did not grant that path.
+
+**Eight matched triples, two distinct errors.** For each of four tasks in
+two layouts, the input, visible events, full frame sequence, commit status
+and revision matched across three runs. Operation and recipient IDs were
+checked within each run, not reused between runs. All three reported
+`Completed`. In one run the application retained the right value. In
+another it stored the old value despite showing the right one, detectable
+by reading the store at return. In the third, even that read matched the
+successful run. A second transaction reversed the write 459-1,001 ms
+after return. These were injected conditions, not estimates of prevalence.
 
 **What a commit can prove.** Replay the 128 application requests from
 window A against a separate SQLite store, with four branches per request.
@@ -4081,7 +4124,8 @@ that initially committed the correct content and then compensated it in a
 second transaction. Reopening the database confirmed the final values.
 
 Separately, changing one of nine fields in each of the 128 recorded
-notices admitted none of the 1,152 mismatches. In 32 in-memory actor
+notices admitted none of the 1,152 mismatches. The original notice sent
+after cancellation was also ignored each time. In 32 in-memory actor
 controls, pause or stop retired the batch while the provider was blocked
 before or after sampling. Each kept one prior input and issued no more.
 The cancellation watermark took 15/23 microseconds P50/P95. This is
@@ -4098,5 +4142,6 @@ and the original promotion criteria.
 
 Local SHA-256 prefixes: prototype patch `ec4f4379ccdf`, driver `09c667c33449`,
 plans A/B/controls `7a347c777f1d` / `8066a11cec22` / `be88c892e51a`,
-A ledger `3fb9a7a31d17`, interrupted B prefix `9ab79ff55803`,
-storage ledger `1e21b347f027`, cancellation ledger `e80db6efebf7`.
+A/B/control ledgers `3fb9a7a31d17` / `ef38b8966673` / `4ca6611091ea`,
+original B prefix `9ab79ff55803`, storage ledger `1e21b347f027`,
+cancellation ledger `e80db6efebf7`, offline audit archive `db8cad77f362`.

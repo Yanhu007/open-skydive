@@ -60,19 +60,27 @@ used an isolated `CARGO_TARGET_DIR` and unchanged protections and deadlines.
 
 - [x] **C2.1 Development baseline (`c9a640f`).** Freeze three release builds, instant router only, all 128 old inputs and six arm orders. Initial images matched on all 384 starts. The full and reduced builds retained identical outcomes including the same 23 misses. Keep [continuous capture](../research/miniskydive-realtime-comparison.md#continuous-capture-and-direct-read-priority) and the 118 tracking controls separate.
 - [x] **C2.2 Local decomposition (`c9a640f`).** Measure screenshot delivery, bridge, decode and gaps separately. Replay masking and encoding off the task clock. Verified completion failed in all four families, even without inference.
-- [ ] **C2.3 Live comparison.** The frozen core (`22dad5d9cc39`) still lacked non-interactive login access on 2026-12-31. The previously authorized binary is unchanged. With silent access on the actual builds, freeze matched goals, provider settings and order before measuring. Include lost first passes, retries and all starts. Do not pool cold, warm, scripted and zero-model paths.
+- [ ] **C2.3 Live comparison: planned, zero starts.** On 2026-12-31 both frozen builds (`16a010e79b14`, `22dad5d9cc39`) failed the [non-interactive access check](../../README.md#reuse-keychain-access-in-local-macos-experiments). Do not substitute the previously authorized executable.
+
+The local protocol (`9271faf5f6ff`, SHA-256 prefix) freezes two rounds of
+[`bench-realtime`](evaluation-and-benchmarks.md#matched-realtime-replay)
+per build per window: 72 standard and 60 readiness starts, `gpt-6.1-terra`,
+default transport, reversed build order in the second window. The offline
+control matched all 132 input keys; the live plans accepted none of the
+offline pairs. Count all starts, lost successes and retries. Separate cold,
+warm and zero-model paths. This can detect regressions from cleanup, not
+prove a speedup against `4159b98`, whose lab lacks this command.
 
 ### 3. Test feasibility before expanding scope
 
 - [x] **C3.0 Stop the capture-only hypothesis (`c9a640f`).** A memory source with 120 Hz synthetic wakes still returned intermediate pixels on 32/32 delayed inputs. The unchanged 50 ms minimum exceeds three recomputed family budgets. No native listener or capture rollout.
-- [x] **C3.1 Bounded lab prototype (`c9a640f`, patch SHA-256 prefix `ec4f4379ccdf`).** Tested a versioned transaction receipt and one fresh authorized frame in an isolated build. The complete window retained 125/128 effects versus 103/128 on the reduced core and 96/128 on pinned `main`. An exact commit can be followed by a compensating write. The normal path remained in place for unregistered applications.
-- [x] **C3.2 Decision: stop.** On all four families, the prototype's median time from input return to executor return alone exceeded the entire completion budget against `main`. The first-input gate also failed. Do not change defaults, shorten timers or spend the independent holdout on this approach. Reopen only for a different mechanism that addresses both outcome finality and the latency floor. Live inference remains separate under C2.3.
+- [x] **C3.1 Bounded lab prototype (`c9a640f`, patch SHA-256 prefix `ec4f4379ccdf`).** Two [transaction receipt replays](../research/miniskydive-realtime-comparison.md#application-commits-and-retained-outcomes) completed 384/384 starts each. Verified outcomes per 128 starts (A, B): probe 125, 123; reduced core 103, 108; pinned `main` 96, 95. B retained the 356-start prefix including the Secure Input failure. Only the remaining 28 ran in a new process.
+- [x] **C3.2 Decision: stop.** Neither window met both speed gates against `main`. Of 232 separate browser controls, 160 ran on the probe and 72 on the core. The probe reported completion on all eight wrong writes and all eight later reversals. Reading the value at return caught only the first kind of error. Keep calibration, the 512 storage-only cases and 32 cancellation checks separate. Do not change defaults or shorten timers.
 
-**Incomplete evidence, not a pass:** macOS Secure Input interrupted window B
-after 356/384 starts. Preserve the failed start and immutable prefix. The
-last 28 starts and 232 separate browser controls remain unrun. Keep
-unscored calibration, the 512 storage-only cases and the 32 cancellation
-checks separate from application results.
+**Next:** C2.3 requires silent access on the builds being compared. Do not
+spend the independent holdout on the rejected shortcut. Reopen C3 only
+for a different mechanism that can verify both the intended content and
+the end of application work within the measured latency budgets.
 
 ### 4. Independent acceptance
 

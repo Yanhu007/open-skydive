@@ -348,15 +348,16 @@ activity policy or an instant-route speed claim.
    gaps. Even an in-memory source with dense wakeups missed three completion
    budgets. Do not pursue a faster sensor alone or retune the timers.
 2. The [application transaction study](../research/miniskydive-realtime-comparison.md#application-commits-and-retained-outcomes)
-   also rules out a matching commit as generic proof of completion. Treat
-   an event as a reason to verify, not as authority to finish or retry.
-   A future proposal needs evidence of the intended content and the end of
-   the application's pending work. Do not use page labels, known delays,
-   task IDs or the scoring oracle to decide when to stop.
-3. Freeze new applications and compare both clocks against `main` and the
-   preceding build again. Deferred release evidence does not explain a
-   measured phase failure. Keep the recording and live-provider work below
-   separate from these local experiments.
+   found that a correct read at return could not distinguish a retained
+   write from one the application later reversed. Treat a commit as a
+   reason to verify, not authority to finish or retry. Neither replay met
+   both speed gates. A new mechanism must verify the intended content and
+   the end of pending work within budget, without task IDs, page labels,
+   known delays or access to the scoring oracle.
+3. Keep the independent applications and layouts unused until a candidate
+   clears those development checks. Compare both clocks against `main`
+   and the preceding build. Run the live-provider baseline separately;
+   deferred release evidence does not explain a measured phase failure.
 
 **Next safety comparison:** on new tasks, measure legitimate repeats,
 incorrect dispatches, approval latency, native focus changes, retired
