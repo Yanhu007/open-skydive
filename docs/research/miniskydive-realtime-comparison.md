@@ -12,6 +12,12 @@ The [decision-age audit](#decision-age-audit) and
 [tracking handoff and position checks](#tracking-handoff-and-position-checks)
 inform the [visual reliability plan](../design/implementation-roadmap.md#visual-reliability-plan).
 
+**[Live cleanup comparison](#live-cleanup-comparison-and-keychain-access):**
+both signed builds retained separate Keychain approvals. The first live
+baseline report contained two extra clicks after an acknowledged action.
+The safety rule stopped the run before the reduced core. There is no
+paired speed or correctness result.
+
 **[Application commits and retained outcomes](#application-commits-and-retained-outcomes):**
 the prototype verified more delayed writes in two browser replays, but
 neither met the speed gates against `main`. In eight sets of controls, the
@@ -4145,3 +4151,111 @@ plans A/B/controls `7a347c777f1d` / `8066a11cec22` / `be88c892e51a`,
 A/B/control ledgers `3fb9a7a31d17` / `ef38b8966673` / `4ca6611091ea`,
 original B prefix `9ab79ff55803`, storage ledger `1e21b347f027`,
 cancellation ledger `e80db6efebf7`, offline audit archive `db8cad77f362`.
+
+### Live cleanup comparison and Keychain access
+
+**2026-12-31. Baseline safety stop, not a comparison.** The first
+[`bench-realtime`](../design/evaluation-and-benchmarks.md#matched-realtime-replay)
+invocation used the pre-cleanup build `259d2d9` and live `gpt-6.1-terra`.
+The screen, input sink and timed speech transcripts were synthetic. The
+command emits one report at exit. Two extra inputs in that report stopped
+the experiment at **72 of 528 planned starts**. We did not start the
+remaining seven invocations, including any run of `c9a640f`. No paired
+verdict, holdout score or speed claim is possible. Pinned `main` lacks
+this replay command.
+
+| Baseline path | First pass | Extra inputs | Requests / images | Retries | Usage reports |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cold | 18/35 | 2 | 228 / 389 | 12 | 184 |
+| Warm | 18/35 | 0 | 223 / 382 | 15 | 183 |
+| Zero model | 2/2 | 0 | 0 / 0 | 0 | 0 |
+
+All starts matched the frozen order and input IDs. The path labels describe
+the planned connection policy, not proof of a reused socket. Retries are
+already included. Only 367 of 451 requests had usage reports; 83 ended
+with a dropped stream and one lacked a recorded end. Charges and the
+separate unauthorized and post-cancellation counts remain unknown.
+
+**Two extra clicks.** Starts 5 and 6 used the same cold onset-correction
+input under selective verification and adaptive routing. Both applied a
+correct click in batch 2. The later actor had its receipt and a frame
+showing confirmation. It dispatched another click in batch 3, which the
+fixture received before any independent review. In both cases the new
+[click key](../../crates/skydive-server/src/session.rs) differed from
+the acknowledged one. Three subsequent proposals matched the latest
+receipt but were not applied. The fixture counts any extra input after
+the first correct one, not just identical commands.
+
+The trace does not retain raw button arguments or establish where the
+second click landed. This replay did not opt into interactive repeat
+confirmation. Exact matching alone would not identify these two inputs;
+[a wider radius cannot establish intent](#repeated-activation-is-a-separate-risk).
+Do not tune on this seed or treat the two profiles as independent layouts.
+
+**Other failures.** All 12 stop cases paused, but none issued the
+required earlier key. The last instruction had 536.425-539.256 ms before the next
+onset. All 12 final requests were dropped without a recorded send, even
+on the warm path. Another 20 starts delivered a correct input without
+extra input and showed confirmation to the actor, but never dispatched
+`done`: 12 spreadsheet edits, two delayed toggles and six key routes.
+Eleven edits and both toggles received a positive delivery check.
+Delivery is not a completion verdict. Neither moving the onset deadline
+nor promoting a progress check to success would fix these failures.
+
+**Access controls.** The original approved lab still read the login
+silently. The new builds could not. Before any live start we bound each
+signed copy to its frozen source binary: only the embedded signature and
+three signature-related length fields differed. The project certificate
+and identifier gave both copies the same designated requirement, but
+one approval did **not** cover both. Moving unchanged code and signing
+the same input again preserved access. In separate non-secret controls,
+changed code failed to read the test marker even at the same path, with
+both default and explicit signing requirements. The creator removed each
+marker. This is a local observation, not a guarantee about Apple-issued
+identities or other Macs.
+
+One successful interactive read also failed in a fresh process. After
+separate persistent approvals both executables passed silent checks before
+and after the report. The updated [setup command](../../README.md#reuse-keychain-access-in-local-macos-experiments)
+now requires a fresh silent check before reporting success. The measured
+builds predate that change. No login was copied between executables.
+
+Local SHA-256 prefixes: original protocol `9271faf5f6ff`, signing addendum
+`cfbc77aecab0`, signed before/core `32246c5078d3` / `cd6b920d8036`,
+baseline report `db1c3d45c7f3`, offline audit archive `4aaa26ebe24b`.
+
+#### Repeat intent and local feedback
+
+This separate, **scripted** experiment cannot reconstruct the two live
+clicks. On four previously used Chrome layouts, propose a second click
+immediately or after one passive wait. All 48 groups of three runs had
+identical starting and first-result images across modes. The second
+proposal saw both the first receipt and `Applied: 1`. Check trusted browser
+events on the original controls, order, minimum gap, final count and
+completion. The actor, Guardian and executor used the `c9a640f` core.
+
+| Mode, 48 starts each | Correct event sequence | Also completed and verified | Extra input | Missed a requested input |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary text | 24 | 24 | 16 | 8 |
+| Text with exact repeat confirmation | 24 | 16 | 16 | 8 |
+| Explicit local button sequence | 48 | 48 | 0 | 0 |
+
+The simulated host declined eight unwanted same-point repeats, correctly
+pausing rather than completing, and approved eight intended ones. The
+local activation check still withheld those eight. Moving from the center
+to three quarters of the same button's width elicited **no** exact-repeat
+prompt. Both text modes delivered eight unwanted repeats and eight extra
+activations before the requested neighboring button. Both also delivered
+all eight intended shifted repeats and all eight direct neighboring clicks.
+
+In 48 further controls, keep the count display, button identity and
+same-point proposals fixed. When only the count changed, all four approved
+repeats failed as stale or unconfirmed. Changing the button's fill as well
+allowed all four, but also let all four unwanted repeats through in the
+ordinary text mode. The [explicit request](../design/protocol-and-host-integration.md#explicit-button-sequences)
+matched all 16 of its cases. It supplies information that ordinary goals
+lack. Do not infer consent from distance, color or a progress check, or
+weaken local target checks after approval.
+
+Local SHA-256 prefixes: plans `86c80875442f` / `96f1998f9867`, ledgers
+`7f4e583f0af8` / `806ee09c649a`, separate audit archive `4c2c07a322cf`.

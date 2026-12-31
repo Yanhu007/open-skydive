@@ -60,16 +60,9 @@ used an isolated `CARGO_TARGET_DIR` and unchanged protections and deadlines.
 
 - [x] **C2.1 Development baseline (`c9a640f`).** Freeze three release builds, instant router only, all 128 old inputs and six arm orders. Initial images matched on all 384 starts. The full and reduced builds retained identical outcomes including the same 23 misses. Keep [continuous capture](../research/miniskydive-realtime-comparison.md#continuous-capture-and-direct-read-priority) and the 118 tracking controls separate.
 - [x] **C2.2 Local decomposition (`c9a640f`).** Measure screenshot delivery, bridge, decode and gaps separately. Replay masking and encoding off the task clock. Verified completion failed in all four families, even without inference.
-- [ ] **C2.3 Live comparison: planned, zero starts.** On 2026-12-31 both frozen builds (`16a010e79b14`, `22dad5d9cc39`) failed the [non-interactive access check](../../README.md#reuse-keychain-access-in-local-macos-experiments). Do not substitute the previously authorized executable.
-
-The local protocol (`9271faf5f6ff`, SHA-256 prefix) freezes two rounds of
-[`bench-realtime`](evaluation-and-benchmarks.md#matched-realtime-replay)
-per build per window: 72 standard and 60 readiness starts, `gpt-6.1-terra`,
-default transport, reversed build order in the second window. The offline
-control matched all 132 input keys; the live plans accepted none of the
-offline pairs. Count all starts, lost successes and retries. Separate cold,
-warm and zero-model paths. This can detect regressions from cleanup, not
-prove a speedup against `4159b98`, whose lab lacks this command.
+- [x] **C2.3a Access on the frozen pair.** [Separate signed copies](../../README.md#reuse-keychain-access-in-local-macos-experiments) of `259d2d9` and `c9a640f` passed silent checks in fresh processes before and after the first report. Each required its own approval. Matching local signatures alone did not transfer access. Do not replace these copies or infer access for a rebuild.
+- [ ] **C2.3b Live comparison: [baseline safety stop](../research/miniskydive-realtime-comparison.md#live-cleanup-comparison-and-keychain-access).** The first `259d2d9` report passed 38/72 with two extra clicks. Stopped at the first observable boundary; 456 starts remain unrun. There is no live result for `c9a640f` and no paired verdict. Preserve the failed baseline; do not rerun the same plan or substitute another executable.
+- [x] **C2.3c [Repeat controls](../research/miniskydive-realtime-comparison.md#repeat-intent-and-local-feedback).** Separate scripted panels on four existing layouts: changing position within one button escaped exact confirmation. A trusted button sequence retained the requested order and count. Neither a changed pixel nor an approval alone proved success.
 
 ### 3. Test feasibility before expanding scope
 
@@ -77,9 +70,11 @@ prove a speedup against `4159b98`, whose lab lacks this command.
 - [x] **C3.1 Bounded lab prototype (`c9a640f`, patch SHA-256 prefix `ec4f4379ccdf`).** Two [transaction receipt replays](../research/miniskydive-realtime-comparison.md#application-commits-and-retained-outcomes) completed 384/384 starts each. Verified outcomes per 128 starts (A, B): probe 125, 123; reduced core 103, 108; pinned `main` 96, 95. B retained the 356-start prefix including the Secure Input failure. Only the remaining 28 ran in a new process.
 - [x] **C3.2 Decision: stop.** Neither window met both speed gates against `main`. Of 232 separate browser controls, 160 ran on the probe and 72 on the core. The probe reported completion on all eight wrong writes and all eight later reversals. Reading the value at return caught only the first kind of error. Keep calibration, the 512 storage-only cases and 32 cancellation checks separate. Do not change defaults or shorten timers.
 
-**Next:** C2.3 requires silent access on the builds being compared. Do not
-spend the independent holdout on the rejected shortcut. Reopen C3 only
-for a different mechanism that can verify both the intended content and
+**Next:** require a trusted source of recipient and repeat intent before
+testing a broader policy. Keep ordinary clicks, intentional repeats,
+neighboring controls, replacement and cancellation as separate controls.
+Do not widen a distance threshold. Keep the independent holdout unused.
+Reopen C3 only for a mechanism that can verify the intended content and
 the end of application work within the measured latency budgets.
 
 ### 4. Independent acceptance
