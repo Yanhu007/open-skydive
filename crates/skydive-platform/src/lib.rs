@@ -3,10 +3,13 @@
 //! and accessibility inspection.
 
 pub mod app_notes;
+mod buttons;
 pub mod capture;
 pub mod capture_ring;
 pub mod coordinates;
+mod drag;
 pub mod executor;
+mod held_key;
 pub mod hotkey;
 pub mod ink_tracking;
 pub mod input_guards;
@@ -19,13 +22,16 @@ pub mod macos_capture;
 #[cfg(target_os = "macos")]
 pub mod macos_hook;
 pub mod magic_tag;
+mod observation;
 pub mod permissions_guide;
 pub mod recorder;
 pub mod remote_executor;
 pub mod secure_mask;
 pub mod settlement;
+pub mod speech;
 pub mod trace_log;
 pub mod traits;
+mod visual_control;
 pub mod voice;
 #[cfg(target_os = "windows")]
 pub mod windows;
@@ -41,6 +47,7 @@ pub mod windows_dxgi;
 pub mod windows_hook;
 
 pub use app_notes::{AppNotesStore, MAX_APP_NOTE_APPS, MAX_NOTES_PER_APP, ReadinessReport};
+pub use buttons::{ButtonProgress, ButtonSequence, ButtonTargetChange};
 pub use capture::{
     CapturedRgbaFrame, ComposedHit, MultiDisplayLayout, ThumbnailRegion, build_cursor_crop_payload,
     build_focused_screen_frame_payload, build_multi_display_frame_payload,
@@ -53,8 +60,8 @@ pub use coordinates::{
     magnetic_snap_logical,
 };
 pub use executor::{
-    ClickPacingObserver, ClientExecutor, CommandObserver, ExecutorConfig, ExecutorOutcome,
-    ExecutorStatus,
+    ClickPacingObserver, ClientExecutor, CommandObserver, EventObserver, ExecutorConfig,
+    ExecutorEvent, ExecutorGoal, ExecutorOutcome, ExecutorStatus,
 };
 pub use hotkey::{GlobalHotkeyGuard, GlobalHotkeySpec};
 pub use ink_tracking::{AnchoredAnnotation, InkTracker, transform_command_for_window};
@@ -65,6 +72,7 @@ pub use input_guards::{
 pub use magic_tag::{
     BASE_MAGIC_TAG, DOUBLE_ESC_WINDOW, RawInputEvent, SyntheticEventTag, YieldAction, YieldDetector,
 };
+pub use observation::speech_onset_preview;
 pub use permissions_guide::{
     PermissionGuideCallout, PermissionStep, SystemSettingsPage, build_permission_guide,
     detect_system_settings_page,
@@ -88,8 +96,8 @@ pub use trace_log::{
     DEFAULT_TRACE_DIR, SessionTraceLogger, TraceRecord, redact_secrets, sanitize_command_for_log,
 };
 pub use traits::{
-    AccessibilityProvider, AccessibilitySnapshot, DisplayTopologyProvider, DragEvent,
-    InputInjector, PlatformError, ScreenCaptureProvider,
+    AccessibilityId, AccessibilityProvider, AccessibilitySnapshot, DisplayTopologyProvider,
+    DragEvent, InputInjector, PlatformError, ScreenCaptureProvider,
 };
 pub use voice::{
     AUDIO_SAMPLE_RATE_48K, LocalSttClient, LoopbackTarget, NoiseEscapingVad, OnnxSttModel,
@@ -212,6 +220,24 @@ mod tests {
     }
 
     #[test]
+    fn settlement_sampling_does_not_restart_at_uneven_tile_edges() {
+        let (w, h) = (1537, 1031);
+        let mut frame = vec![0; w * h * 4];
+        let mut detector = SettlementDetector::default();
+        detector.push_rgba_frame(w, h, &frame);
+        // The grid splits at x=97 and y=65, but sampling stays on a 3x2 lattice.
+        for (x, y) in [(96, 64), (99, 66), (1536, 1030), (193, 0), (0, 65)] {
+            frame[4 * (y * w + x)] = 255;
+        }
+        let report = detector.push_rgba_frame(w, h, &frame);
+        let mut expected = [0; 32];
+        for index in [0, 17, 255] {
+            expected[index / 8] |= 1 << (index % 8);
+        }
+        assert_eq!(report.dirty_grid_256bit, expected);
+    }
+
+    #[test]
     fn yield_detector_distinguishes_synthetic_events_and_double_esc() {
         let tag = SyntheticEventTag::from_nonce(0xDEAD_BEEF);
         let mut detector = YieldDetector::new(tag);
@@ -290,6 +316,37 @@ mod tests {
         let crop = build_cursor_crop_payload(&frame, 32, 32, 32).unwrap();
         assert_eq!(crop.crop_px, 32);
         assert_eq!(&crop.webp_bytes[..4], b"RIFF");
+    }
+
+    #[test]
+    fn single_display_scaling_preserves_pixel_phase_and_rejects_missing_rows() {
+        let mut frame = CapturedRgbaFrame {
+            capture_ntp_ms: 1234,
+            display_id: 3,
+            width: 7,
+            height: 5,
+            rgba: (0..35_u8).flat_map(|n| [n, 0, 0, 255]).collect(),
+        };
+        let mut detector = SettlementDetector::default();
+        let publish = |frame: &CapturedRgbaFrame, detector: &mut SettlementDetector| {
+            build_multi_display_frame_payload(frame, &[], detector, 4, 17)
+        };
+        let (payload, _, layout) = publish(&frame, &mut detector).unwrap();
+        assert!(layout.is_none());
+        assert_eq!((payload.display_id, payload.frame_generation), (3, 17));
+        let image = image::load_from_memory(&payload.webp_bytes)
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(image.dimensions(), (4, 2));
+        assert_eq!(
+            image.pixels().map(|p| p[0]).collect::<Vec<_>>(),
+            [0, 1, 3, 5, 14, 15, 17, 19]
+        );
+        frame.rgba.truncate(7 * 4);
+        assert!(matches!(
+            publish(&frame, &mut detector),
+            Err(PlatformError::Capture(_))
+        ));
     }
 
     #[cfg(target_os = "macos")]
@@ -389,6 +446,74 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_millis(4));
         assert_eq!(frame.width, 32);
         assert!(ring.frames_captured() >= 1);
+    }
+
+    #[test]
+    fn capture_ring_yields_until_all_direct_reads_finish_even_on_error() {
+        use std::sync::{Arc, Mutex, mpsc};
+
+        struct Source {
+            entered: mpsc::Sender<u16>,
+            release: [Mutex<mpsc::Receiver<()>>; 2],
+            ticks: mpsc::Sender<()>,
+        }
+
+        impl ScreenCaptureProvider for Source {
+            fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+                if display_id != 0 {
+                    return self.capture_fresh(display_id);
+                }
+                self.ticks.send(()).unwrap();
+                Ok(CapturedRgbaFrame {
+                    capture_ntp_ms: current_unix_ms(),
+                    display_id,
+                    width: 1,
+                    height: 1,
+                    rgba: vec![255; 4],
+                })
+            }
+
+            fn capture_fresh(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+                self.entered.send(display_id).unwrap();
+                self.release[usize::from(display_id)]
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap();
+                Err(PlatformError::Capture("read failed".into()))
+            }
+        }
+
+        let (entered, reads) = mpsc::channel();
+        let (ticks, background) = mpsc::channel();
+        let (first, primary) = mpsc::channel();
+        let (last, secondary) = mpsc::channel();
+        let source = Source {
+            entered,
+            release: [Mutex::new(primary), Mutex::new(secondary)],
+            ticks,
+        };
+        let ring = PersistentCaptureRing::start(Arc::new(source), 0, 500).unwrap();
+        let limit = Duration::from_secs(2);
+        background.recv_timeout(limit).unwrap(); // synchronous prime
+        background.recv_timeout(limit).unwrap(); // worker is running
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| ring.capture_fresh(0));
+            assert_eq!(reads.recv_timeout(limit).unwrap(), 0);
+            let b = scope.spawn(|| ring.capture_display(1));
+            assert_eq!(reads.recv_timeout(limit).unwrap(), 1);
+            first.send(()).unwrap();
+            assert!(a.join().unwrap().is_err());
+            assert_eq!(ring.capture_display(0).unwrap().display_id, 0);
+            // One background read may already have crossed the admission check.
+            let _ = background.try_iter().count();
+            let overtook = background.recv_timeout(Duration::from_millis(60)).is_ok()
+                && background.recv_timeout(Duration::from_millis(60)).is_ok();
+            last.send(()).unwrap();
+            assert!(b.join().unwrap().is_err());
+            assert!(!overtook, "background polls bypassed a waiting direct read");
+            background.recv_timeout(limit).unwrap();
+        });
     }
 
     #[test]
@@ -846,7 +971,7 @@ mod tests {
         assert!(pacing_seen.load(Ordering::Acquire));
         assert_eq!(*clicks.lock().unwrap(), 0);
 
-        // End cleanly
+        // A later terminal from the peer cannot override the latched takeover.
         server
             .send_event(ServerEvent::ComputerCommands {
                 batch_seq: 3,
@@ -863,7 +988,7 @@ mod tests {
             .await
             .unwrap();
         let outcome = exec_task.await.unwrap();
-        assert_eq!(outcome.status, ExecutorStatus::Completed);
+        assert_eq!(outcome.status, ExecutorStatus::PausedByUser);
     }
 
     #[tokio::test]
@@ -890,7 +1015,10 @@ mod tests {
                 Ok(None)
             }
             fn inspect_frontmost(&self) -> Result<AccessibilitySnapshot, PlatformError> {
-                Ok(AccessibilitySnapshot::default())
+                Ok(AccessibilitySnapshot {
+                    frontmost_app: "Editor".into(),
+                    ..AccessibilitySnapshot::default()
+                })
             }
             fn try_background_invoke(&self, _x: f32, _y: f32) -> Result<bool, PlatformError> {
                 *self.invokes.lock().unwrap() += 1;
@@ -1010,7 +1138,10 @@ mod tests {
             .await
             .unwrap();
 
-        let outcome = exec_task.await.unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(3), exec_task)
+            .await
+            .expect("a stable semantic target should not need a recovery turn")
+            .unwrap();
         assert_eq!(outcome.status, ExecutorStatus::Completed);
         assert_eq!(*invokes.lock().unwrap(), 1);
         assert_eq!(*values.lock().unwrap(), vec!["BackgroundValue".to_owned()]);

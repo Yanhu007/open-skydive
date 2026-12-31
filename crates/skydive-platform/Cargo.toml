@@ -12,6 +12,7 @@ image.workspace = true
 ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+skydive-guardian.workspace = true
 skydive-proto.workspace = true
 skydive-transport.workspace = true
 thiserror.workspace = true

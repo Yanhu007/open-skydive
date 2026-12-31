@@ -15,6 +15,20 @@ use skydive_platform::{
 use skydive_proto::HostAuthLease;
 use skydive_server::{CopilotTurnRunner, ScriptedTurnRunner, TurnRunner};
 
+fn write_rpc(out: &Mutex<io::Stdout>, message: &impl serde::Serialize) -> io::Result<()> {
+    let line = serde_json::to_string(message)?;
+    let mut out = out
+        .lock()
+        .map_err(|_| io::Error::other("MCP output lock poisoned"))?;
+    writeln!(out, "{line}")?;
+    out.flush()
+}
+
+fn join_task(task: std::thread::JoinHandle<io::Result<()>>) -> io::Result<()> {
+    task.join()
+        .map_err(|_| io::Error::other("MCP task worker failed"))?
+}
+
 #[allow(clippy::too_many_lines)]
 fn main() -> io::Result<()> {
     let dry_run = std::env::args().any(|a| a == "--dry-run");
@@ -74,10 +88,16 @@ fn main() -> io::Result<()> {
         }
     }));
 
-    let _yield_monitor = start_yield_monitor(tag, backend.human_interrupt_flag(), dry_run);
-    let dispatcher = McpDispatcher::new(backend);
+    let _yield_monitor = start_yield_monitor(
+        tag,
+        backend.human_interrupt_flag(),
+        backend.task_controls(),
+        dry_run,
+    );
+    let dispatcher = Arc::new(McpDispatcher::new(backend));
     let settings_store = skydive_mcp::HostSettingsStore::new();
-    let upgrade_gate = skydive_mcp::IdleUpgradeGate::new();
+    let upgrade_gate = Arc::new(skydive_mcp::IdleUpgradeGate::new());
+    let mut task: Option<std::thread::JoinHandle<io::Result<()>>> = None;
 
     let stdin = io::stdin();
 
@@ -90,6 +110,13 @@ fn main() -> io::Result<()> {
         let Ok(req) = serde_json::from_str::<JsonRpcRequest>(trimmed) else {
             continue;
         };
+        if task
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+            && let Some(done) = task.take()
+        {
+            join_task(done)?;
+        }
         if req.method == "host/update_auth" {
             if let Some(provider) = &token_provider
                 && let Some(token) = req.params.get("bearer_token").and_then(|v| v.as_str())
@@ -216,6 +243,39 @@ fn main() -> io::Result<()> {
             }
             continue;
         }
+        if req.is_computer_task() {
+            if task.is_some() {
+                upgrade_gate.leave_task();
+                write_rpc(
+                    &stdout,
+                    &serde_json::json!({
+                        "jsonrpc": "2.0", "id": req.id,
+                        "error": { "code": -32001, "message": "another desktop task is already running" }
+                    }),
+                )?;
+                continue;
+            }
+            let dispatcher = dispatcher.clone();
+            let output = stdout.clone();
+            let gate = upgrade_gate.clone();
+            task = Some(
+                std::thread::Builder::new()
+                    .name("mcp-task".into())
+                    .spawn(move || {
+                        let response = dispatcher.handle_with_progress(req, &|notification| {
+                            if let Err(err) = write_rpc(&output, &notification) {
+                                eprintln!("MCP task notification failed: {err}");
+                            }
+                        });
+                        gate.leave_task();
+                        if let Some(response) = response {
+                            write_rpc(&output, &response)?;
+                        }
+                        Ok(())
+                    })?,
+            );
+            continue;
+        }
         let maybe_resp = dispatcher.handle(req);
         upgrade_gate.leave_task();
         if let Some(resp) = maybe_resp {
@@ -225,6 +285,9 @@ fn main() -> io::Result<()> {
                 out.flush()?;
             }
         }
+    }
+    if let Some(done) = task {
+        join_task(done)?;
     }
     Ok(())
 }
@@ -334,15 +397,14 @@ fn build_native_providers(_tag: SyntheticEventTag, _dry_run: bool) -> NativeProv
 fn start_yield_monitor(
     tag: SyntheticEventTag,
     flag: Arc<std::sync::atomic::AtomicBool>,
+    controls: skydive_transport::TaskControls,
     dry_run: bool,
 ) -> Option<skydive_platform::windows_hook::Win32PhysicalInputMonitor> {
     if dry_run {
         return None;
     }
     skydive_platform::windows_hook::Win32PhysicalInputMonitor::start(tag, move |action| {
-        if action != skydive_platform::YieldAction::IgnoreSynthetic {
-            flag.store(true, Ordering::Release);
-        }
+        interrupt_task(action, &flag, &controls);
     })
     .ok()
 }
@@ -351,21 +413,38 @@ fn start_yield_monitor(
 fn start_yield_monitor(
     tag: SyntheticEventTag,
     flag: Arc<std::sync::atomic::AtomicBool>,
+    controls: skydive_transport::TaskControls,
     dry_run: bool,
 ) -> Option<skydive_platform::macos_hook::MacOsPhysicalInputMonitor> {
     if dry_run {
         return None;
     }
-    skydive_platform::macos_hook::MacOsPhysicalInputMonitor::start(tag, move |_action| {
-        flag.store(true, Ordering::Release);
+    skydive_platform::macos_hook::MacOsPhysicalInputMonitor::start(tag, move |action| {
+        interrupt_task(action, &flag, &controls);
     })
     .ok()
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn interrupt_task(
+    action: skydive_platform::YieldAction,
+    flag: &std::sync::atomic::AtomicBool,
+    controls: &skydive_transport::TaskControls,
+) {
+    if action != skydive_platform::YieldAction::IgnoreSynthetic
+        && (!flag.swap(true, Ordering::AcqRel)
+            || action == skydive_platform::YieldAction::AbortDoubleEsc)
+        && let Err(err) = controls.interrupt(true)
+    {
+        tracing::warn!(%err, "MCP physical interruption was not delivered");
+    }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn start_yield_monitor(
     _tag: SyntheticEventTag,
     _flag: Arc<std::sync::atomic::AtomicBool>,
+    _controls: skydive_transport::TaskControls,
     _dry_run: bool,
 ) -> Option<()> {
     None

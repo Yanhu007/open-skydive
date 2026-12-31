@@ -1,44 +1,283 @@
 //! CLI runner for `skydive-lab` system acceptance benchmarks and community evaluation suites:
 //! - `skydive-lab` (default: 6 system acceptance benchmarks)
+//! - `skydive-lab authorize-keychain [--check]` (macOS only; use a saved login)
 //! - `skydive-lab eval-grounding [--dataset <json> --images <dir> --live --limit <n>]`
 //! - `skydive-lab eval-safety [--corpus <json>]`
 //! - `skydive-lab eval-waa [--tasks <json> --live --record-video --limit <n>]`
+//! - `skydive-lab bench-realtime [--runs <rounds>] [--live [--prewarm-on-speech]] [--audio-dir <dir> | --readiness]`
+//! - `skydive-lab compare-desktop BASELINE CANDIDATE [--phase] [--plan FILE] [--evidence DIR]`
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use skydive_copilot::{CopilotResponsesClient, StaticTokenProvider};
+#[cfg(target_os = "macos")]
+use security_framework::os::macos::keychain::{KeychainUserInteractionLock, SecKeychain};
+use skydive_copilot::{CopilotResponsesClient, TokenProvider, standalone};
 use skydive_lab::bench_speed::run_offline_speed_benchmark;
+use skydive_lab::comparison::{Scope, Verdict, compare_in_scope};
 use skydive_lab::grounding::{
     aggregate_grounding_report, builtin_grounding_smoke_samples, evaluate_grounding_live,
     load_grounding_dataset, score_grounding_prediction,
 };
 use skydive_lab::safety_eval::{builtin_safety_corpus, evaluate_safety_corpus, load_safety_corpus};
 use skydive_lab::waa_eval::{
-    aggregate_waa_report, builtin_macos_gui_tasks, builtin_waa_starter_tasks, load_waa_tasks,
-    run_waa_task_with_options,
+    RecordedWaaRun, WaaControls, aggregate_waa_report, builtin_macos_gui_tasks,
+    builtin_waa_starter_tasks, load_waa_tasks, run_controlled_waa_task, run_waa_task_with_options,
 };
 use skydive_lab::{
     run_cjk_emoji_encoding_benchmark, run_human_yield_benchmark, run_local_sidecar_ttfa_benchmark,
     run_multi_dpi_grid_hit_benchmark, run_settlement_throughput_benchmark,
     run_zero_focus_steal_benchmark, run_zero_self_occlusion_benchmark,
 };
+#[cfg(target_os = "macos")]
+use skydive_platform::macos_hook::MacOsPhysicalInputMonitor as PhysicalInputMonitor;
+#[cfg(target_os = "windows")]
+use skydive_platform::windows_hook::Win32PhysicalInputMonitor as PhysicalInputMonitor;
 use skydive_platform::{
     CoordinateMapper, DisplayInfo, InputInjector, PlatformError, SyntheticEventTag,
 };
-use skydive_proto::{CommandBody, HostAuthLease, MouseButton};
+use skydive_proto::{CommandBody, MouseButton};
 use skydive_server::{CopilotTurnRunner, ScriptedTurnRunner, TurnRunner};
+#[cfg(target_os = "macos")]
+use std::process::{Command, Stdio};
 
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "macos")]
+    let _keychain = keychain_policy(
+        &args,
+        std::env::var_os("SKYDIVE_COPILOT_TOKEN").is_some()
+            || std::env::var_os("SKYDIVE_COPILOT_ENDPOINT").is_some(),
+    )
+    .unwrap_or_else(|error| {
+        eprintln!("error: {error}");
+        std::process::exit(2);
+    });
     match args.first().map(String::as_str) {
+        #[cfg(target_os = "macos")]
+        Some("authorize-keychain") => {
+            if let Err(err) = standalone::check_keychain_access().await {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+            if args.len() == 1
+                && let Err(err) = std::env::current_exe()
+                    .and_then(|exe| verify_keychain_reuse(&mut Command::new(exe)))
+            {
+                eprintln!("error: cannot confirm reusable Keychain access: {err}");
+                std::process::exit(2);
+            }
+            println!("This lab executable can read the saved login.");
+        }
+        #[cfg(not(target_os = "macos"))]
+        Some("authorize-keychain") => {
+            eprintln!("error: authorize-keychain is available only on macOS");
+            std::process::exit(2);
+        }
         Some("eval-grounding") => run_eval_grounding(&args[1..]).await,
         Some("eval-safety") => run_eval_safety(&args[1..]).await,
         Some("eval-waa") => run_eval_waa(&args[1..]).await,
         Some("bench-speed") => run_bench_speed(&args[1..]),
+        Some("compare-desktop") => match run_comparison(&args[1..]) {
+            Ok(Verdict::Pass) => {}
+            Ok(Verdict::Fail) => std::process::exit(1),
+            Ok(Verdict::Inconclusive) => std::process::exit(3),
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+        },
+        Some("bench-realtime") => match run_realtime(&args[1..]).await {
+            Ok(true) => {}
+            Ok(false) => std::process::exit(1),
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+        },
         _ => run_system_benchmarks().await,
     }
+}
+
+#[cfg(target_os = "macos")]
+fn verify_keychain_reuse(lab: &mut Command) -> std::io::Result<()> {
+    // A one-time Allow also satisfies the initial read. Only a new process
+    // with interaction disabled can establish that the next run is ready.
+    let status = lab
+        .args(["authorize-keychain", "--check"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(std::io::Error::other(format!(
+            "Keychain allowed one read, but a new process could not reuse it ({status}). \
+             Choose Always Allow only for a trusted build. No retry was attempted."
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn one_time_access_must_not_report_reusable_authorization() {
+    let mut denied = Command::new("/usr/bin/false");
+    assert!(verify_keychain_reuse(&mut denied).is_err());
+    assert!(denied.get_args().eq(["authorize-keychain", "--check"]));
+    verify_keychain_reuse(&mut Command::new("/usr/bin/true")).expect("silent access");
+}
+
+#[cfg(target_os = "macos")]
+fn keychain_policy(
+    args: &[String],
+    explicit_config: bool,
+) -> Result<Option<KeychainUserInteractionLock>, &'static str> {
+    if args.first().is_some_and(|s| s == "authorize-keychain") {
+        match &args[1..] {
+            [] => {
+                eprintln!(
+                    "If prompted for the saved open-skydive login, choose Always Allow to trust this lab executable."
+                );
+                return Ok(None);
+            }
+            [flag] if flag == "--check" => {}
+            _ => return Err("Usage: skydive-lab authorize-keychain [--check]"),
+        }
+    } else if explicit_config || !args.iter().any(|s| s == "--live") {
+        return Ok(None);
+    }
+    // This setting is process-wide. Keep it in the lab executable, not a
+    // library shared by the desktop, and hold it through lease refreshes.
+    let guard = SecKeychain::disable_user_interaction()
+        .map_err(|_| "Cannot start a non-interactive Keychain session.")?;
+    Ok(Some(guard))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn live_and_check_never_prompt_but_authorization_is_explicit() {
+    let policy = |args: &[&str], explicit| {
+        keychain_policy(
+            &args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+            explicit,
+        )
+    };
+    for args in [
+        ["authorize-keychain", "--check"],
+        ["eval-waa", "--live"],
+        ["eval-grounding", "--live"],
+        ["bench-realtime", "--live"],
+    ] {
+        let _guard = policy(&args, false)
+            .expect("valid command")
+            .expect("silent mode");
+        assert!(!SecKeychain::user_interaction_allowed().expect("Keychain policy"));
+    }
+    assert!(
+        policy(&["authorize-keychain"], false)
+            .expect("explicit consent")
+            .is_none()
+    );
+    assert!(policy(&["authorize-keychain", "--live"], false).is_err());
+    assert!(
+        policy(&["bench-realtime"], false)
+            .expect("offline")
+            .is_none()
+    );
+    assert!(
+        policy(&["bench-realtime", "--live"], true)
+            .expect("explicit token")
+            .is_none()
+    );
+}
+
+fn run_comparison(args: &[String]) -> Result<Verdict, String> {
+    let [baseline, candidate, options @ ..] = args else {
+        return Err(
+            "compare-desktop BASELINE CANDIDATE [--phase] [--plan FILE] [--evidence DIR]".into(),
+        );
+    };
+    let mut scope = Scope::Promotion;
+    let mut plan = None;
+    let mut evidence = None;
+    let mut options = options.iter();
+    while let Some(flag) = options.next() {
+        let mut path = || {
+            options
+                .next()
+                .filter(|s| !s.starts_with("--"))
+                .map(Path::new)
+                .ok_or_else(|| format!("missing path for {flag}"))
+        };
+        match flag.as_str() {
+            "--phase" if scope == Scope::Promotion => scope = Scope::Phase,
+            "--plan" if plan.is_none() => plan = Some(path()?),
+            "--evidence" if evidence.is_none() => evidence = Some(path()?),
+            _ => {
+                return Err(format!(
+                    "unknown or repeated compare-desktop argument: {flag}"
+                ));
+            }
+        }
+    }
+    let report = compare_in_scope(
+        Path::new(baseline),
+        Path::new(candidate),
+        plan,
+        evidence,
+        scope,
+    )?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?
+    );
+    Ok(report.verdict)
+}
+
+async fn run_realtime(args: &[String]) -> Result<bool, String> {
+    let mut rounds = 3;
+    let mut live = false;
+    let mut readiness = false;
+    let mut prewarm_on_speech = false;
+    let mut audio_dir = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--runs" => {
+                rounds = args
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("missing or invalid --runs")?;
+            }
+            "--live" => live = true,
+            "--readiness" => readiness = true,
+            "--prewarm-on-speech" => prewarm_on_speech = true,
+            "--audio-dir" => {
+                audio_dir = Some(PathBuf::from(
+                    args.next().ok_or("missing --audio-dir path")?,
+                ));
+            }
+            _ => return Err(format!("unknown bench-realtime argument: {arg}")),
+        }
+    }
+    let report = if prewarm_on_speech {
+        if !live || readiness {
+            return Err("--prewarm-on-speech requires --live without --readiness".into());
+        }
+        skydive_lab::realtime::run_speech_prewarm(rounds, audio_dir.as_deref()).await?
+    } else if readiness {
+        if audio_dir.is_some() {
+            return Err("--readiness uses text only; remove --audio-dir".into());
+        }
+        skydive_lab::realtime::run_readiness(rounds, live).await?
+    } else {
+        skydive_lab::realtime::run_replay(rounds, live, audio_dir.as_deref()).await?
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?
+    );
+    Ok(report.passed)
 }
 
 fn run_bench_speed(args: &[String]) {
@@ -107,6 +346,7 @@ async fn run_eval_waa(args: &[String]) {
     } else {
         std::env::temp_dir().join("skydive-waa-eval")
     };
+    let builtin_waa = tasks_path.is_none() && suite == "waa";
     let specs = if let Some(path) = tasks_path {
         match load_waa_tasks(&path) {
             Ok(s) => s,
@@ -123,21 +363,32 @@ async fn run_eval_waa(args: &[String]) {
 
     let count = limit.map_or(specs.len(), |l| l.min(specs.len()));
     let mut outcomes = Vec::with_capacity(count);
+    let controls = WaaControls::default();
+    let provider = if live {
+        Some(live_provider().await)
+    } else {
+        None
+    };
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let tag = SyntheticEventTag::for_current_process();
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let _monitor = live.then(|| {
+        let guard = controls.clone();
+        PhysicalInputMonitor::start(tag, move |action| guard.on_input(action)).unwrap_or_else(
+            |err| {
+                eprintln!("error: cannot run live WAA without physical input monitoring: {err}");
+                std::process::exit(2);
+            },
+        )
+    });
 
     for spec in &specs[..count] {
-        if live {
-            let Ok(token) = std::env::var("SKYDIVE_COPILOT_TOKEN") else {
-                eprintln!("error: SKYDIVE_COPILOT_TOKEN must be set for --live");
-                std::process::exit(1);
-            };
-            let provider = Arc::new(StaticTokenProvider::from_lease(HostAuthLease {
-                bearer_token: token,
-                profile_generation: 1,
-                expires_at_unix_ms: u64::MAX,
-                endpoint: std::env::var("SKYDIVE_COPILOT_ENDPOINT").ok(),
-            }));
-            let client =
-                CopilotResponsesClient::new(provider).expect("failed to build Copilot client");
+        if controls.interrupted() {
+            break;
+        }
+        if let Some(provider) = &provider {
+            let client = CopilotResponsesClient::new(provider.clone())
+                .expect("failed to build Copilot client");
             let runner: Arc<dyn TurnRunner> = Arc::new(CopilotTurnRunner::new(client));
 
             #[cfg(target_os = "windows")]
@@ -149,7 +400,6 @@ async fn run_eval_waa(args: &[String]) {
                     .displays()
                     .unwrap_or_default();
                 let mapper = CoordinateMapper::new(displays);
-                let tag = SyntheticEventTag::for_current_process();
                 let injector: Arc<dyn InputInjector> =
                     Arc::new(skydive_platform::windows::Win32InputInjector::new(tag));
                 let a11y: Arc<dyn skydive_platform::AccessibilityProvider> = Arc::new(
@@ -157,7 +407,7 @@ async fn run_eval_waa(args: &[String]) {
                 );
                 let cap: Arc<dyn skydive_platform::ScreenCaptureProvider> =
                     Arc::new(skydive_platform::windows_capture::Win32DesktopCapture::new());
-                run_waa_task_with_options(
+                run_controlled_waa_task(
                     spec,
                     runner,
                     mapper,
@@ -166,6 +416,7 @@ async fn run_eval_waa(args: &[String]) {
                     Some(cap),
                     record_video,
                     record_on_failure,
+                    &controls,
                 )
                 .await
             };
@@ -177,7 +428,6 @@ async fn run_eval_waa(args: &[String]) {
                     .displays()
                     .unwrap_or_default();
                 let mapper = CoordinateMapper::new(displays);
-                let tag = SyntheticEventTag::for_current_process();
                 let injector: Arc<dyn InputInjector> =
                     Arc::new(skydive_platform::macos::MacOsInputInjector::new(tag));
                 let a11y: Arc<dyn skydive_platform::AccessibilityProvider> = Arc::new(
@@ -185,7 +435,7 @@ async fn run_eval_waa(args: &[String]) {
                 );
                 let cap: Arc<dyn skydive_platform::ScreenCaptureProvider> =
                     Arc::new(skydive_platform::macos_capture::MacOsDesktopCapture::new());
-                run_waa_task_with_options(
+                run_controlled_waa_task(
                     spec,
                     runner,
                     mapper,
@@ -194,11 +444,12 @@ async fn run_eval_waa(args: &[String]) {
                     Some(cap),
                     record_video,
                     record_on_failure,
+                    &controls,
                 )
                 .await
             };
             #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-            let outcome = run_waa_task_with_options(
+            let outcome = run_controlled_waa_task(
                 spec,
                 runner,
                 CoordinateMapper::new(Vec::new()),
@@ -207,6 +458,7 @@ async fn run_eval_waa(args: &[String]) {
                 None,
                 false,
                 false,
+                &controls,
             )
             .await;
 
@@ -241,11 +493,28 @@ async fn run_eval_waa(args: &[String]) {
         }
     }
 
-    let report = aggregate_waa_report(outcomes);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report).unwrap_or_default()
-    );
+    let mut report = aggregate_waa_report(outcomes);
+    if builtin_waa
+        && live
+        && cfg!(any(target_os = "macos", target_os = "windows"))
+        && record_video
+        && !record_on_failure
+    {
+        report.recorded_run = Some(RecordedWaaRun {
+            platform: std::env::consts::OS.into(),
+            model: skydive_server::SessionConfig::sidecar("report").model,
+            build_id: std::env::var("SKYDIVE_LAB_BUILD_ID").ok(),
+        });
+    }
+    let json = serde_json::to_string_pretty(&report).unwrap_or_else(|err| {
+        eprintln!("error: cannot serialize WAA report: {err}");
+        std::process::exit(2);
+    });
+    println!("{json}");
+    if controls.interrupted() {
+        eprintln!("error: physical input stopped WAA; no further tasks will run");
+        std::process::exit(3);
+    }
 }
 
 struct DryRunInjector;
@@ -324,6 +593,13 @@ async fn run_system_benchmarks() {
     println!("  [6] Local Sidecar TTFA Overhead : {ttfa_dur:?}");
 }
 
+async fn live_provider() -> Arc<dyn TokenProvider> {
+    standalone::provider().await.unwrap_or_else(|err| {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    })
+}
+
 async fn run_eval_grounding(args: &[String]) {
     let mut dataset_path: Option<PathBuf> = None;
     let mut images_dir = PathBuf::from(".");
@@ -362,16 +638,7 @@ async fn run_eval_grounding(args: &[String]) {
             }
         };
         if live {
-            let Ok(token) = std::env::var("SKYDIVE_COPILOT_TOKEN") else {
-                eprintln!("error: SKYDIVE_COPILOT_TOKEN must be set for --live");
-                std::process::exit(1);
-            };
-            let provider = Arc::new(StaticTokenProvider::from_lease(HostAuthLease {
-                bearer_token: token,
-                profile_generation: 1,
-                expires_at_unix_ms: u64::MAX,
-                endpoint: std::env::var("SKYDIVE_COPILOT_ENDPOINT").ok(),
-            }));
+            let provider = live_provider().await;
             let client = Arc::new(
                 CopilotResponsesClient::new(provider).expect("failed to build Copilot client"),
             );

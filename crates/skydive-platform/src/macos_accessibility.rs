@@ -10,7 +10,7 @@ use std::ptr::null;
 use skydive_proto::{InteractiveNode, RectPx};
 
 use crate::macos_capture::{CGPoint, CGSize};
-use crate::traits::{AccessibilityProvider, AccessibilitySnapshot, PlatformError};
+use crate::traits::{AccessibilityId, AccessibilityProvider, AccessibilitySnapshot, PlatformError};
 
 type AXUIElementRef = *const c_void;
 type AXValueRef = *const c_void;
@@ -22,6 +22,9 @@ type CFBooleanRef = *const c_void;
 type CFTypeID = usize;
 
 const K_AX_ERROR_SUCCESS: AXError = 0;
+const K_AX_ERROR_INVALID_UI_ELEMENT: AXError = -25_202;
+const K_AX_ERROR_ATTRIBUTE_UNSUPPORTED: AXError = -25_205;
+const K_AX_ERROR_NO_VALUE: AXError = -25_212;
 const K_AX_VALUE_CGPOINT_TYPE: u32 = 1;
 const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
@@ -62,6 +65,7 @@ unsafe extern "C" {
     static kCFBooleanTrue: CFBooleanRef;
     fn CFRelease(cf: CFTypeRef);
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
+    fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> u8;
     fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
     fn CFStringGetTypeID() -> CFTypeID;
     fn CFBooleanGetTypeID() -> CFTypeID;
@@ -104,6 +108,29 @@ impl Drop for OwnedCf {
     }
 }
 
+/// An owned AX reference used only for identity and liveness, never for dispatch.
+pub struct AxIdentity(OwnedCf);
+
+// SAFETY: Retained AX references are immutable. Uses are limited to CFEqual,
+// read-only AXRole / AXElementBusy lookups and CFRelease; no action is exposed.
+unsafe impl Send for AxIdentity {}
+unsafe impl Sync for AxIdentity {}
+
+impl PartialEq for AxIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        // SAFETY: Both non-null CF references remain owned for the comparison.
+        unsafe { CFEqual(self.0.as_ptr(), other.0.as_ptr()) != 0 }
+    }
+}
+
+impl Eq for AxIdentity {}
+
+impl std::fmt::Debug for AxIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AxIdentity(..)")
+    }
+}
+
 fn cf_str(s: &CStr) -> Option<OwnedCf> {
     // SAFETY: `s` is a valid NUL-terminated C string.
     let ptr = unsafe { CFStringCreateWithCString(null(), s.as_ptr(), K_CF_STRING_ENCODING_UTF8) };
@@ -111,14 +138,20 @@ fn cf_str(s: &CStr) -> Option<OwnedCf> {
 }
 
 fn copy_ax_attr(el: AXUIElementRef, attr: &CStr) -> Option<OwnedCf> {
-    let key = cf_str(attr)?;
+    copy_ax_attr_result(el, attr).ok().flatten()
+}
+
+fn copy_ax_attr_result(el: AXUIElementRef, attr: &CStr) -> Result<Option<OwnedCf>, AXError> {
+    let Some(key) = cf_str(attr) else {
+        return Ok(None);
+    };
     let mut out: CFTypeRef = null();
     // SAFETY: `el` and `key` are valid non-null CF/AX references.
     let err = unsafe { AXUIElementCopyAttributeValue(el, key.as_ptr(), &raw mut out) };
     if err != K_AX_ERROR_SUCCESS {
-        return None;
+        return Err(err);
     }
-    OwnedCf::from_raw(out)
+    Ok(OwnedCf::from_raw(out))
 }
 
 fn cf_to_string(val: CFTypeRef) -> Option<String> {
@@ -155,6 +188,10 @@ fn copy_ax_string(el: AXUIElementRef, attr: &CStr) -> Option<String> {
 
 fn copy_ax_bool(el: AXUIElementRef, attr: &CStr) -> Option<bool> {
     let val = copy_ax_attr(el, attr)?;
+    cf_bool(&val)
+}
+
+fn cf_bool(val: &OwnedCf) -> Option<bool> {
     // SAFETY: Verify `CFBoolean` type ID before calling `CFBooleanGetValue`.
     let is_bool = unsafe { CFGetTypeID(val.as_ptr()) == CFBooleanGetTypeID() };
     if !is_bool {
@@ -266,10 +303,8 @@ impl MacOsAccessibilityProvider {
         // SAFETY: Read-only ApplicationServices trust check.
         unsafe { AXIsProcessTrusted() }
     }
-}
 
-impl AccessibilityProvider for MacOsAccessibilityProvider {
-    fn element_at_point(&self, x: f32, y: f32) -> Result<Option<InteractiveNode>, PlatformError> {
+    fn hit(x: f32, y: f32) -> Result<Option<OwnedCf>, PlatformError> {
         if !Self::is_trusted() {
             return Err(PlatformError::Accessibility(
                 "macOS Accessibility permission not granted (System Settings -> Privacy & Security -> Accessibility)".to_owned(),
@@ -287,13 +322,12 @@ impl AccessibilityProvider for MacOsAccessibilityProvider {
         if err != K_AX_ERROR_SUCCESS {
             return Ok(None);
         }
-        let Some(el) = OwnedCf::from_raw(hit) else {
-            return Ok(None);
-        };
-        Ok(Some(ax_element_to_node(el.as_ptr())))
+        Ok(OwnedCf::from_raw(hit))
     }
 
-    fn inspect_frontmost(&self) -> Result<AccessibilitySnapshot, PlatformError> {
+    fn snapshot(
+        require_focus: bool,
+    ) -> Result<(AccessibilitySnapshot, Option<OwnedCf>), PlatformError> {
         if !Self::is_trusted() {
             return Err(PlatformError::Accessibility(
                 "macOS Accessibility permission not granted".to_owned(),
@@ -306,7 +340,7 @@ impl AccessibilityProvider for MacOsAccessibilityProvider {
         })?;
 
         let Some(app) = copy_ax_attr(sys.as_ptr(), c"AXFocusedApplication") else {
-            return Ok(AccessibilitySnapshot::default());
+            return Ok((AccessibilitySnapshot::default(), None));
         };
         let frontmost_app = copy_ax_string(app.as_ptr(), c"AXTitle").unwrap_or_default();
 
@@ -319,8 +353,11 @@ impl AccessibilityProvider for MacOsAccessibilityProvider {
         let focused_element = copy_ax_attr(sys.as_ptr(), c"AXFocusedUIElement")
             .map(|el| ax_element_to_node(el.as_ptr()));
 
-        let focused_window = copy_ax_attr(app.as_ptr(), c"AXFocusedWindow")
-            .or_else(|| copy_ax_attr(app.as_ptr(), c"AXMainWindow"));
+        let focused_window = match copy_ax_attr(app.as_ptr(), c"AXFocusedWindow") {
+            None if require_focus => return Err(PlatformError::WindowChanged),
+            None => copy_ax_attr(app.as_ptr(), c"AXMainWindow"),
+            window => window,
+        };
 
         let window_bounds = focused_window
             .as_ref()
@@ -328,16 +365,133 @@ impl AccessibilityProvider for MacOsAccessibilityProvider {
             .unwrap_or_default();
 
         let mut nodes = Vec::new();
-        if let Some(win) = focused_window {
+        if let Some(win) = &focused_window {
             collect_interactive_nodes(win.as_ptr(), &mut nodes);
         }
 
-        Ok(AccessibilitySnapshot {
+        let snapshot = AccessibilitySnapshot {
             frontmost_app,
             window_bounds,
             focused_element,
             interactive_nodes: nodes,
-        })
+        };
+        Ok((snapshot, focused_window))
+    }
+
+    fn check_focus(self, window: &AccessibilityId) -> Result<(), PlatformError> {
+        // The focused window can change within one app during traversal or hit testing.
+        if &self.foreground_window_identity()? != window {
+            return Err(PlatformError::WindowChanged);
+        }
+        Ok(())
+    }
+}
+
+impl AccessibilityProvider for MacOsAccessibilityProvider {
+    fn element_at_point(&self, x: f32, y: f32) -> Result<Option<InteractiveNode>, PlatformError> {
+        Ok(Self::hit(x, y)?.map(|el| ax_element_to_node(el.as_ptr())))
+    }
+
+    fn inspect_frontmost(&self) -> Result<AccessibilitySnapshot, PlatformError> {
+        Self::snapshot(false).map(|(snapshot, _)| snapshot)
+    }
+
+    fn inspect_button_window(
+        &self,
+    ) -> Result<(AccessibilitySnapshot, AccessibilityId), PlatformError> {
+        let (snapshot, window) = Self::snapshot(true)?;
+        let id = AccessibilityId::Ax(AxIdentity(window.ok_or(PlatformError::WindowChanged)?));
+        self.check_focus(&id)?;
+        Ok((snapshot, id))
+    }
+
+    fn foreground_window_identity(&self) -> Result<AccessibilityId, PlatformError> {
+        // SAFETY: `AXUIElementCreateSystemWide` returns an owned reference.
+        let current = OwnedCf::from_raw(unsafe { AXUIElementCreateSystemWide() })
+            .and_then(|sys| copy_ax_attr(sys.as_ptr(), c"AXFocusedApplication"))
+            .and_then(|app| copy_ax_attr(app.as_ptr(), c"AXFocusedWindow"))
+            .ok_or(PlatformError::WindowChanged)?;
+        Ok(AccessibilityId::Ax(AxIdentity(current)))
+    }
+
+    fn focused_input_identity(&self) -> Result<(AccessibilityId, AccessibilityId), PlatformError> {
+        if !Self::is_trusted() || crate::input_guards::is_os_secure_input_enabled() {
+            return Err(PlatformError::StaleTarget);
+        }
+        // SAFETY: The system-wide element and copied attributes are owned references.
+        let sys = OwnedCf::from_raw(unsafe { AXUIElementCreateSystemWide() })
+            .ok_or(PlatformError::WindowChanged)?;
+        let focused = copy_ax_attr(sys.as_ptr(), c"AXFocusedUIElement")
+            .ok_or(PlatformError::WindowChanged)?;
+        let role = copy_ax_string(focused.as_ptr(), c"AXRole").ok_or(PlatformError::StaleTarget)?;
+        let subrole = copy_ax_string(focused.as_ptr(), c"AXSubrole");
+        if is_password_element(&role, subrole.as_deref()) {
+            return Err(PlatformError::StaleTarget);
+        }
+        let owner =
+            copy_ax_attr(focused.as_ptr(), c"AXWindow").ok_or(PlatformError::WindowChanged)?;
+        let window = AccessibilityId::Ax(AxIdentity(owner));
+        self.check_focus(&window)?;
+        let focused = AxIdentity(focused);
+        if copy_ax_attr(sys.as_ptr(), c"AXFocusedUIElement")
+            .map(AxIdentity)
+            .as_ref()
+            != Some(&focused)
+            || crate::input_guards::is_os_secure_input_enabled()
+        {
+            return Err(PlatformError::WindowChanged);
+        }
+        Ok((window, AccessibilityId::Ax(focused)))
+    }
+
+    fn identify_button(
+        &self,
+        window: &AccessibilityId,
+        (x, y): (f32, f32),
+        expected: &InteractiveNode,
+    ) -> Result<AccessibilityId, PlatformError> {
+        let hit = Self::hit(x, y)?.ok_or(PlatformError::StaleTarget)?;
+        let owner = copy_ax_attr(hit.as_ptr(), c"AXWindow").ok_or(PlatformError::WindowChanged)?;
+        if &AccessibilityId::Ax(AxIdentity(owner)) != window {
+            return Err(PlatformError::WindowChanged);
+        }
+        if copy_ax_bool(hit.as_ptr(), c"AXEnabled") != Some(true)
+            || ax_element_to_node(hit.as_ptr()) != *expected
+        {
+            return Err(PlatformError::StaleTarget);
+        }
+        self.check_focus(window)?;
+        Ok(AccessibilityId::Ax(AxIdentity(hit)))
+    }
+
+    fn button_identity_retired(&self, original: &AccessibilityId) -> bool {
+        let AccessibilityId::Ax(AxIdentity(element)) = original else {
+            return false;
+        };
+        matches!(
+            copy_ax_attr_result(element.as_ptr(), c"AXRole"),
+            Err(K_AX_ERROR_INVALID_UI_ELEMENT)
+        )
+    }
+
+    fn button_window_busy(&self, window: &AccessibilityId) -> Result<Option<bool>, PlatformError> {
+        let AccessibilityId::Ax(AxIdentity(element)) = window else {
+            return Err(PlatformError::WindowChanged);
+        };
+        let busy = match copy_ax_attr_result(element.as_ptr(), c"AXElementBusy") {
+            Ok(Some(value)) => Some(cf_bool(&value).ok_or_else(|| {
+                PlatformError::Accessibility("Invalid AXElementBusy value".into())
+            })?),
+            Ok(None) | Err(K_AX_ERROR_ATTRIBUTE_UNSUPPORTED | K_AX_ERROR_NO_VALUE) => None,
+            Err(K_AX_ERROR_INVALID_UI_ELEMENT) => return Err(PlatformError::WindowChanged),
+            Err(code) => {
+                return Err(PlatformError::Accessibility(format!(
+                    "AXElementBusy query failed ({code})"
+                )));
+            }
+        };
+        self.check_focus(window)?;
+        Ok(busy)
     }
 
     fn frontmost_app_name(&self) -> Option<String> {

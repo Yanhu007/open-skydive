@@ -19,6 +19,14 @@ pub enum PlatformError {
     /// Screen capture failed or permission was denied (e.g. macOS TCC).
     #[error("screen capture failed: {0}")]
     Capture(String),
+    #[error("desktop target changed or its previous activation is not yet confirmed")]
+    StaleTarget,
+    #[error(
+        "original button identity expired; verify prior effects before authorizing a new request"
+    )]
+    ButtonRetired,
+    #[error("foreground application or window changed or became unavailable")]
+    WindowChanged,
     /// Accessibility / `UIAutomation` query failed.
     #[error("accessibility query failed: {0}")]
     Accessibility(String),
@@ -31,11 +39,14 @@ pub enum PlatformError {
 }
 
 /// One phase of a left-button drag in global logical coordinates.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "phase", content = "at", rename_all = "snake_case")]
 pub enum DragEvent {
+    #[serde(rename = "down")]
     Press(f32, f32),
     Move(f32, f32),
     /// On cancellation release in place, never jump to the intended destination.
+    #[serde(rename = "up")]
     Release(Option<(f32, f32)>),
 }
 
@@ -52,6 +63,30 @@ pub struct AccessibilitySnapshot {
     pub interactive_nodes: Vec<InteractiveNode>,
 }
 
+/// Local, short-lived object identity. Never included in observations or traces.
+#[derive(PartialEq, Eq)]
+pub enum AccessibilityId {
+    Window {
+        handle: usize,
+        process_id: u32,
+    },
+    /// A provider's runtime ID, scoped to the identified window.
+    Runtime(Vec<i32>),
+    /// A runtime ID whose native host can be replaced within the same top-level window.
+    Hosted {
+        handle: usize,
+        runtime_id: Vec<i32>,
+    },
+    #[cfg(target_os = "macos")]
+    Ax(crate::macos_accessibility::AxIdentity),
+}
+
+impl std::fmt::Debug for AccessibilityId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AccessibilityId(..)")
+    }
+}
+
 /// Abstraction over OS synthetic pointer and keyboard injection.
 ///
 /// Implementations MUST stamp every injected event with [`SyntheticEventTag`].
@@ -61,6 +96,12 @@ pub trait InputInjector: Send + Sync {
 
     /// Moves the cursor to global logical coordinates `(x, y)`.
     fn move_cursor(&self, x: f32, y: f32) -> Result<(), PlatformError>;
+
+    /// Native pointer location for validating `click` without coordinates. A
+    /// virtual injector may instead use the executor's last dispatched move.
+    fn cursor_position(&self) -> Result<Option<(f32, f32)>, PlatformError> {
+        Ok(None)
+    }
 
     /// Performs a mouse click at the current or specified global logical coordinate.
     fn click(&self, button: MouseButton, at: Option<(f32, f32)>) -> Result<(), PlatformError>;
@@ -79,6 +120,12 @@ pub trait InputInjector: Send + Sync {
     /// Taps a single normalized key (e.g. `Return`, `Tab`, `Escape`).
     fn press_key(&self, key: &str) -> Result<(), PlatformError>;
 
+    /// Send a single tagged key-down and retain ownership until `release_all`.
+    /// Unsupported backends must not simulate a tap or acknowledge a no-op.
+    fn hold_key(&self, _key: &str) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported("sustained keyboard input"))
+    }
+
     /// Dispatches a keyboard shortcut chord (e.g. `["ctrl", "shift", "p"]`).
     fn hotkey(&self, keys: &[String]) -> Result<(), PlatformError>;
 
@@ -93,6 +140,46 @@ pub trait AccessibilityProvider: Send + Sync {
 
     /// Captures a concise interactive tree for the frontmost window.
     fn inspect_frontmost(&self) -> Result<AccessibilitySnapshot, PlatformError>;
+
+    /// Return the identity of the foreground window that supplied the snapshot.
+    /// Explicit sequences require identity, including on isolated desktops.
+    fn inspect_button_window(
+        &self,
+    ) -> Result<(AccessibilitySnapshot, AccessibilityId), PlatformError> {
+        Err(PlatformError::Unsupported("window identity"))
+    }
+
+    /// For a single hit test, native providers need not traverse the whole window.
+    fn foreground_window_identity(&self) -> Result<AccessibilityId, PlatformError> {
+        self.inspect_button_window().map(|(_, window)| window)
+    }
+
+    /// Foreground window and keyboard recipient, without reading the field value.
+    fn focused_input_identity(&self) -> Result<(AccessibilityId, AccessibilityId), PlatformError> {
+        Err(PlatformError::Unsupported("keyboard focus identity"))
+    }
+
+    /// Identify the actual hit, verifying its window and metadata in the same lookup.
+    fn identify_button(
+        &self,
+        _window: &AccessibilityId,
+        _point: (f32, f32),
+        _expected: &InteractiveNode,
+    ) -> Result<AccessibilityId, PlatformError> {
+        Err(PlatformError::Unsupported("button identity"))
+    }
+
+    /// Only true if the original object is known to be permanently invalid.
+    /// An unavailable control, a timeout or a different hit is not proof.
+    fn button_identity_retired(&self, _original: &AccessibilityId) -> bool {
+        false
+    }
+
+    /// Optional activity signal on the bound window, not a search of its
+    /// descendants. Missing evidence cannot clear a previously reported busy state.
+    fn button_window_busy(&self, _window: &AccessibilityId) -> Result<Option<bool>, PlatformError> {
+        Ok(None)
+    }
 
     /// Fast `< 0.2 ms` query returning only the frontmost application name without traversing the UI tree.
     fn frontmost_app_name(&self) -> Option<String> {
@@ -143,4 +230,9 @@ pub trait DisplayTopologyProvider: Send + Sync {
 pub trait ScreenCaptureProvider: Send + Sync {
     /// Captures a single RGBA8 frame for `display_id` (`0` = primary display).
     fn capture_display(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError>;
+
+    /// Request a new sensor sample, bypassing any streaming cache on timeout.
+    fn capture_fresh(&self, display_id: u16) -> Result<CapturedRgbaFrame, PlatformError> {
+        self.capture_display(display_id)
+    }
 }

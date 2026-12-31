@@ -20,6 +20,9 @@ pub const DEFAULT_COPILOT_MODEL: &str = "gpt-6.1-terra";
 /// Authentication errors returned by [`TokenProvider`] implementations.
 #[derive(Debug, Error)]
 pub enum AuthError {
+    /// No explicit token or saved standalone login is available.
+    #[error("Sign in with `skydive-cli login` on macOS or Windows, or set SKYDIVE_COPILOT_TOKEN")]
+    NotSignedIn,
     /// Host revoked the active profile generation.
     #[error("Copilot credentials revoked at profile generation {0}")]
     Revoked(u64),

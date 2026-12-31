@@ -7,16 +7,22 @@
 use skydive_proto::{InteractiveNode, RectPx};
 use windows::Win32::Foundation::{HWND as WinHwnd, POINT as WinPoint};
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, SAFEARRAY,
 };
+use windows::Win32::System::Ole::{
+    SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetElemsize,
+    SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayGetVartype,
+};
+use windows::Win32::System::Variant::VT_I4;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
-    IUIAutomationTextPattern, IUIAutomationValuePattern, TreeScope_Descendants,
-    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
-    UIA_EditControlTypeId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
-    UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TextPatternId, UIA_TreeItemControlTypeId,
-    UIA_ValuePatternId,
+    IUIAutomationLegacyIAccessiblePattern, IUIAutomationTextPattern, IUIAutomationValuePattern,
+    TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_ComboBoxControlTypeId, UIA_EditControlTypeId, UIA_HyperlinkControlTypeId,
+    UIA_InvokePatternId, UIA_IsLegacyIAccessiblePatternAvailablePropertyId,
+    UIA_LegacyIAccessiblePatternId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_RadioButtonControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
+    UIA_TextPatternId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
 };
 use windows::core::BSTR;
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
@@ -25,12 +31,13 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, WindowFromPoint,
+    EnumChildWindows, GA_ROOT, GUITHREADINFO, GWL_STYLE, GetAncestor, GetClassNameW,
+    GetForegroundWindow, GetGUIThreadInfo, GetWindowLongW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindowVisible, STATE_SYSTEM_BUSY, WindowFromPoint,
 };
 use windows_sys::core::BOOL;
 
-use crate::traits::{AccessibilityProvider, AccessibilitySnapshot, PlatformError};
+use crate::traits::{AccessibilityId, AccessibilityProvider, AccessibilitySnapshot, PlatformError};
 
 /// Win32 `ES_PASSWORD` edit control style bit (`0x0020`).
 const ES_PASSWORD_STYLE: i32 = 0x0020;
@@ -54,7 +61,10 @@ impl AccessibilityProvider for Win32AccessibilityProvider {
     fn element_at_point(&self, x: f32, y: f32) -> Result<Option<InteractiveNode>, PlatformError> {
         let px = x.round() as i32;
         let py = y.round() as i32;
-        if let Some(node) = uia_element_at_point(px, py) {
+        if let Some(node) = uia_element_at_point(px, py)
+            .as_ref()
+            .and_then(uia_elem_to_node)
+        {
             return Ok(Some(node));
         }
 
@@ -74,27 +84,158 @@ impl AccessibilityProvider for Win32AccessibilityProvider {
             return Ok(AccessibilitySnapshot::default());
         }
 
-        let frontmost_app = query_process_exe_name(fg).unwrap_or_else(|| read_window_text(fg));
-        let window_bounds = read_window_rect(fg).unwrap_or_default();
+        Ok(window_snapshot(fg))
+    }
 
-        // Prefer `IUIAutomation` so UWP (Calculator), Chromium, Electron, and Office expose real nodes.
-        let (focused_uia, mut nodes) = uia_inspect_window(fg);
-
-        if nodes.is_empty() {
-            let lparam = (&raw mut nodes) as LPARAM;
-            // SAFETY: `EnumChildWindows` synchronously invokes `enum_child_proc` with `lparam`.
-            unsafe {
-                EnumChildWindows(fg, Some(enum_child_proc), lparam);
-            }
+    fn inspect_button_window(
+        &self,
+    ) -> Result<(AccessibilitySnapshot, AccessibilityId), PlatformError> {
+        // SAFETY: Read-only foreground query; the handle is never dereferenced.
+        let fg = unsafe { GetForegroundWindow() };
+        let id = window_id(fg)?;
+        let snapshot = window_snapshot(fg);
+        if window_id(unsafe { GetForegroundWindow() })? != id {
+            return Err(PlatformError::WindowChanged);
         }
+        Ok((snapshot, id))
+    }
 
-        let focused_element = focused_uia.or_else(|| hwnd_to_node(fg));
-        Ok(AccessibilitySnapshot {
-            frontmost_app,
-            window_bounds,
-            focused_element,
-            interactive_nodes: nodes,
-        })
+    fn foreground_window_identity(&self) -> Result<AccessibilityId, PlatformError> {
+        // SAFETY: Read-only foreground query; never dereference the HWND.
+        window_id(unsafe { GetForegroundWindow() })
+    }
+
+    fn focused_input_identity(&self) -> Result<(AccessibilityId, AccessibilityId), PlatformError> {
+        let uia = create_uia().ok_or(PlatformError::WindowChanged)?;
+        // SAFETY: Query the foreground input queue and UIA on this thread. Keep
+        // only the host handle and copied runtime ID, not the COM interface.
+        unsafe {
+            let fg = GetForegroundWindow();
+            let window = window_id(fg)?;
+            let focused = uia
+                .GetFocusedElement()
+                .map_err(|_| PlatformError::WindowChanged)?;
+            let runtime_id = runtime_id(&focused).ok_or(PlatformError::StaleTarget)?;
+            let mut info = GUITHREADINFO {
+                cbSize: u32::try_from(size_of::<GUITHREADINFO>()).expect("GUI thread info size"),
+                ..Default::default()
+            };
+            if !focused.CurrentIsPassword().is_ok_and(|pw| !pw.as_bool())
+                || !focused
+                    .CurrentHasKeyboardFocus()
+                    .is_ok_and(windows::core::BOOL::as_bool)
+                || GetGUIThreadInfo(0, &raw mut info) == 0
+                || info.hwndFocus.is_null()
+                || GetAncestor(info.hwndFocus, GA_ROOT) != fg
+                || window_id(GetForegroundWindow())? != window
+            {
+                return Err(PlatformError::WindowChanged);
+            }
+            Ok((
+                window,
+                AccessibilityId::Hosted {
+                    handle: info.hwndFocus as usize,
+                    runtime_id,
+                },
+            ))
+        }
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn identify_button(
+        &self,
+        window: &AccessibilityId,
+        (x, y): (f32, f32),
+        expected: &InteractiveNode,
+    ) -> Result<AccessibilityId, PlatformError> {
+        let point = POINT {
+            x: x.round() as i32,
+            y: y.round() as i32,
+        };
+        let AccessibilityId::Window { process_id, .. } = window else {
+            return Err(PlatformError::WindowChanged);
+        };
+        // SAFETY: All window and UIA lookups are read-only on this thread.
+        unsafe {
+            let host = WindowFromPoint(point);
+            let root = GetAncestor(host, GA_ROOT);
+            if &window_id(root)? != window || root != GetForegroundWindow() {
+                return Err(PlatformError::WindowChanged);
+            }
+            let hit = uia_element_at_point(point.x, point.y).ok_or(PlatformError::StaleTarget)?;
+            if hit
+                .CurrentProcessId()
+                .ok()
+                .and_then(|id| u32::try_from(id).ok())
+                != Some(*process_id)
+                || read_uia_node(&hit, true).as_ref() != Some(expected)
+                || !hit.CurrentIsOffscreen().is_ok_and(|value| !value.as_bool())
+            {
+                return Err(PlatformError::StaleTarget);
+            }
+            let id = runtime_id(&hit).ok_or(PlatformError::StaleTarget)?;
+            if &window_id(GetForegroundWindow())? != window
+                || WindowFromPoint(point) != host
+                || GetAncestor(host, GA_ROOT) != root
+            {
+                return Err(PlatformError::WindowChanged);
+            }
+            // UIA can reuse a runtime ID after a child HWND is destroyed.
+            Ok(AccessibilityId::Hosted {
+                handle: host as usize,
+                runtime_id: id,
+            })
+        }
+    }
+
+    fn button_window_busy(&self, window: &AccessibilityId) -> Result<Option<bool>, PlatformError> {
+        let AccessibilityId::Window { process_id, .. } = window else {
+            return Err(PlatformError::WindowChanged);
+        };
+        let uia =
+            create_uia().ok_or_else(|| PlatformError::Accessibility("UIA unavailable".into()))?;
+        // SAFETY: Read only the current foreground root, checking its owner
+        // before and after querying the optional legacy accessibility pattern.
+        unsafe {
+            let fg = GetForegroundWindow();
+            if &window_id(fg)? != window {
+                return Err(PlatformError::WindowChanged);
+            }
+            let root = uia
+                .ElementFromHandle(WinHwnd(fg))
+                .map_err(|_| PlatformError::WindowChanged)?;
+            if root
+                .CurrentProcessId()
+                .ok()
+                .and_then(|id| u32::try_from(id).ok())
+                != Some(*process_id)
+            {
+                return Err(PlatformError::WindowChanged);
+            }
+            let available = root
+                .GetCurrentPropertyValue(UIA_IsLegacyIAccessiblePatternAvailablePropertyId)
+                .and_then(|value| bool::try_from(&value))
+                .map_err(|_| {
+                    PlatformError::Accessibility("Failed to query window activity support".into())
+                })?;
+            let busy = if available {
+                let state = root
+                    .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                        UIA_LegacyIAccessiblePatternId,
+                    )
+                    .and_then(|pattern| pattern.CurrentState())
+                    .map_err(|_| {
+                        PlatformError::Accessibility("Failed to read window activity".into())
+                    })?;
+                Some(state & STATE_SYSTEM_BUSY != 0)
+            } else {
+                None
+            };
+            if &window_id(GetForegroundWindow())? != window {
+                return Err(PlatformError::WindowChanged);
+            }
+            Ok(busy)
+        }
     }
 
     fn frontmost_app_name(&self) -> Option<String> {
@@ -174,6 +315,81 @@ impl AccessibilityProvider for Win32AccessibilityProvider {
     }
 }
 
+fn window_id(handle: HWND) -> Result<AccessibilityId, PlatformError> {
+    let mut pid = 0;
+    // SAFETY: Valid out-parameter; a missing or invalid window is rejected.
+    if handle.is_null()
+        || unsafe { GetWindowThreadProcessId(handle, &raw mut pid) } == 0
+        || pid == 0
+    {
+        return Err(PlatformError::WindowChanged);
+    }
+    Ok(AccessibilityId::Window {
+        handle: handle as usize,
+        process_id: pid,
+    })
+}
+
+fn window_snapshot(fg: HWND) -> AccessibilitySnapshot {
+    let frontmost_app = query_process_exe_name(fg).unwrap_or_else(|| read_window_text(fg));
+    let window_bounds = read_window_rect(fg).unwrap_or_default();
+    let (focused_uia, mut nodes) = uia_inspect_window(fg);
+    if nodes.is_empty() {
+        let lparam = (&raw mut nodes) as LPARAM;
+        // SAFETY: `EnumChildWindows` synchronously invokes `enum_child_proc` with `lparam`.
+        unsafe {
+            EnumChildWindows(fg, Some(enum_child_proc), lparam);
+        }
+    }
+    AccessibilitySnapshot {
+        frontmost_app,
+        window_bounds,
+        focused_element: focused_uia.or_else(|| hwnd_to_node(fg)),
+        interactive_nodes: nodes,
+    }
+}
+
+/// Copy the UIA runtime ID, not the apartment-local COM interface.
+fn runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
+    struct OwnedArray(*mut SAFEARRAY);
+    impl Drop for OwnedArray {
+        fn drop(&mut self) {
+            // SAFETY: GetRuntimeId transfers a non-null, unlocked array to the caller.
+            unsafe {
+                if let Err(err) = SafeArrayDestroy(self.0) {
+                    tracing::warn!(%err, "could not release UIA runtime ID");
+                }
+            }
+        }
+    }
+    // SAFETY: Validate dimensions, type and bounds before reading each i32.
+    unsafe {
+        let raw = element.GetRuntimeId().ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        let array = OwnedArray(raw);
+        if SafeArrayGetDim(array.0) != 1
+            || SafeArrayGetVartype(array.0).ok()? != VT_I4
+            || SafeArrayGetElemsize(array.0) as usize != size_of::<i32>()
+        {
+            return None;
+        }
+        let first = SafeArrayGetLBound(array.0, 1).ok()?;
+        let last = SafeArrayGetUBound(array.0, 1).ok()?;
+        if !(0..128).contains(&last.checked_sub(first)?) {
+            return None;
+        }
+        let mut id = Vec::new();
+        for index in first..=last {
+            let mut part = 0_i32;
+            SafeArrayGetElement(array.0, &raw const index, (&raw mut part).cast()).ok()?;
+            id.push(part);
+        }
+        Some(id)
+    }
+}
+
 fn create_uia() -> Option<IUIAutomation> {
     // SAFETY: Standard COM initialization on current thread (S_OK, S_FALSE, or RPC_E_CHANGED_MODE
     // all indicate COM is usable on this thread) followed by `CUIAutomation` instantiation.
@@ -183,11 +399,10 @@ fn create_uia() -> Option<IUIAutomation> {
     }
 }
 
-fn uia_element_at_point(x: i32, y: i32) -> Option<InteractiveNode> {
+fn uia_element_at_point(x: i32, y: i32) -> Option<IUIAutomationElement> {
     let uia = create_uia()?;
     // SAFETY: `ElementFromPoint` is a read-only UIA COM call.
-    let elem = unsafe { uia.ElementFromPoint(WinPoint { x, y }).ok()? };
-    uia_elem_to_node(&elem)
+    unsafe { uia.ElementFromPoint(WinPoint { x, y }).ok() }
 }
 
 fn uia_inspect_window(fg: HWND) -> (Option<InteractiveNode>, Vec<InteractiveNode>) {
@@ -302,6 +517,10 @@ fn take_trailing_chars(s: &str, max_chars: usize) -> String {
 }
 
 fn uia_elem_to_node(el: &IUIAutomationElement) -> Option<InteractiveNode> {
+    read_uia_node(el, false)
+}
+
+fn read_uia_node(el: &IUIAutomationElement, require_state: bool) -> Option<InteractiveNode> {
     // SAFETY: All calls are standard read-only `IUIAutomationElement` property getters.
     unsafe {
         let ctrl_type = el.CurrentControlType().ok()?;
@@ -321,12 +540,11 @@ fn uia_elem_to_node(el: &IUIAutomationElement) -> Option<InteractiveNode> {
             .unwrap_or_default()
             .trim()
             .to_owned();
-        let enabled = el
-            .CurrentIsEnabled()
-            .map_or(true, windows::core::BOOL::as_bool);
-        let is_password = el
-            .CurrentIsPassword()
-            .is_ok_and(windows::core::BOOL::as_bool);
+        let enabled = el.CurrentIsEnabled();
+        let is_password = el.CurrentIsPassword();
+        if require_state && (enabled.is_err() || is_password.is_err()) {
+            return None;
+        }
 
         Some(InteractiveNode {
             role,
@@ -337,8 +555,8 @@ fn uia_elem_to_node(el: &IUIAutomationElement) -> Option<InteractiveNode> {
                 width,
                 height,
             },
-            enabled,
-            is_password,
+            enabled: enabled.map_or(true, windows::core::BOOL::as_bool),
+            is_password: is_password.is_ok_and(windows::core::BOOL::as_bool),
         })
     }
 }

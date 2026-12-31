@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use skydive_proto::MouseButton;
 
 use crate::magic_tag::SyntheticEventTag;
-use crate::traits::{InputInjector, PlatformError};
+use crate::traits::{DragEvent, InputInjector, PlatformError};
 
 /// Computes the canonical uppercase colon-hex SHA-256 fingerprint of a DER-encoded X.509 certificate.
 pub fn compute_cert_sha256_fingerprint(cert_der: &[u8]) -> String {
@@ -100,6 +100,10 @@ pub enum RemoteControlAction {
         /// Optional target coordinate.
         at: Option<(f32, f32)>,
     },
+    Drag {
+        #[serde(flatten)]
+        event: DragEvent,
+    },
     /// Scroll wheel delta `(dy, dx)`.
     Scroll {
         /// Vertical scroll delta.
@@ -117,6 +121,8 @@ pub enum RemoteControlAction {
         /// Key name.
         key: String,
     },
+    /// Hold one key on the peer until `ReleaseAll` or peer disconnect.
+    HoldKey { key: String },
     /// Dispatch shortcut chord.
     Hotkey {
         /// Ordered chord key names.
@@ -203,6 +209,11 @@ impl InputInjector for RemoteInputExecutor {
             .send_action(RemoteControlAction::Click { button, at })
     }
 
+    fn drag_event(&self, event: DragEvent) -> Result<(), PlatformError> {
+        self.transport
+            .send_action(RemoteControlAction::Drag { event })
+    }
+
     fn scroll(&self, dy: i32, dx: i32) -> Result<(), PlatformError> {
         self.transport
             .send_action(RemoteControlAction::Scroll { dy, dx })
@@ -217,6 +228,12 @@ impl InputInjector for RemoteInputExecutor {
 
     fn press_key(&self, key: &str) -> Result<(), PlatformError> {
         self.transport.send_action(RemoteControlAction::PressKey {
+            key: key.to_owned(),
+        })
+    }
+
+    fn hold_key(&self, key: &str) -> Result<(), PlatformError> {
+        self.transport.send_action(RemoteControlAction::HoldKey {
             key: key.to_owned(),
         })
     }
@@ -241,9 +258,11 @@ pub fn dispatch_remote_action(
     match action {
         RemoteControlAction::MoveCursor { x, y } => local_injector.move_cursor(*x, *y),
         RemoteControlAction::Click { button, at } => local_injector.click(*button, *at),
+        RemoteControlAction::Drag { event } => local_injector.drag_event(*event),
         RemoteControlAction::Scroll { dy, dx } => local_injector.scroll(*dy, *dx),
         RemoteControlAction::UnicodeText { text } => local_injector.inject_unicode_text(text),
         RemoteControlAction::PressKey { key } => local_injector.press_key(key),
+        RemoteControlAction::HoldKey { key } => local_injector.hold_key(key),
         RemoteControlAction::Hotkey { keys } => local_injector.hotkey(keys),
         RemoteControlAction::ReleaseAll => local_injector.release_all(),
     }
@@ -289,6 +308,10 @@ mod tests {
                 .push(format!("click({btn:?},{at:?})"));
             Ok(())
         }
+        fn drag_event(&self, event: DragEvent) -> Result<(), PlatformError> {
+            self.0.lock().unwrap().push(format!("drag({event:?})"));
+            Ok(())
+        }
         fn scroll(&self, dy: i32, dx: i32) -> Result<(), PlatformError> {
             self.0.lock().unwrap().push(format!("scroll({dy},{dx})"));
             Ok(())
@@ -299,6 +322,10 @@ mod tests {
         }
         fn press_key(&self, key: &str) -> Result<(), PlatformError> {
             self.0.lock().unwrap().push(format!("press({key})"));
+            Ok(())
+        }
+        fn hold_key(&self, key: &str) -> Result<(), PlatformError> {
+            self.0.lock().unwrap().push(format!("hold({key})"));
             Ok(())
         }
         fn hotkey(&self, keys: &[String]) -> Result<(), PlatformError> {
@@ -363,19 +390,37 @@ mod tests {
         remote
             .click(MouseButton::Left, Some((120.0, 240.0)))
             .unwrap();
+        remote.drag_event(DragEvent::Press(10.0, 20.0)).unwrap();
+        remote.drag_event(DragEvent::Move(30.0, 40.0)).unwrap();
+        remote.drag_event(DragEvent::Release(None)).unwrap();
         remote.inject_unicode_text("hello remote").unwrap();
+        remote.hold_key("S").unwrap();
         remote.release_all().unwrap();
 
         let recorder = LocalRecorder(Mutex::new(Vec::new()));
         while let Ok(action) = rx.try_recv() {
-            dispatch_remote_action(&action, &recorder).unwrap();
+            let json = serde_json::to_value(&action).unwrap();
+            if let RemoteControlAction::Drag {
+                event: DragEvent::Press(..),
+            } = action
+            {
+                assert_eq!(
+                    json,
+                    serde_json::json!({"op":"drag","phase":"down","at":[10.0,20.0]})
+                );
+            }
+            dispatch_remote_action(&serde_json::from_value(json).unwrap(), &recorder).unwrap();
         }
         assert_eq!(
             *recorder.0.lock().unwrap(),
             vec![
                 "move(120,240)",
                 "click(Left,Some((120.0, 240.0)))",
+                "drag(Press(10.0, 20.0))",
+                "drag(Move(30.0, 40.0))",
+                "drag(Release(None))",
                 "text(hello remote)",
+                "hold(S)",
                 "release"
             ]
         );

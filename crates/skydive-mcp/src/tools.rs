@@ -91,7 +91,7 @@ pub fn tool_catalog() -> Vec<McpToolDescriptor> {
         },
         McpToolDescriptor {
             name: "computer_steer",
-            description: "Inject a mid-flight steering refinement into an active open-skydive task (<10ms preemption).",
+            description: "Submit a steering refinement for an open-skydive task.",
             input_schema: json!({
                 "type": "object",
                 "required": ["task_id", "instruction"],

@@ -16,11 +16,23 @@ use crate::traits::PlatformError;
 
 type CFMachPortRef = *mut c_void;
 type CFRunLoopSourceRef = *mut c_void;
+type CFRunLoopObserverRef = *mut c_void;
 type CFRunLoopRef = *mut c_void;
 type CGEventTapProxy = *mut c_void;
 type CGEventRef = *mut c_void;
 type CFStringRef = *const c_void;
 type CFTypeRef = *const c_void;
+
+const K_CF_RUN_LOOP_ENTRY: usize = 1;
+
+#[repr(C)]
+struct CFRunLoopObserverContext {
+    version: isize,
+    info: *mut c_void,
+    retain: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
+    release: Option<unsafe extern "C" fn(*const c_void)>,
+    copy_description: Option<unsafe extern "C" fn(*const c_void) -> CFStringRef>,
+}
 
 /// `kCGSessionEventTap` (1).
 const K_CG_SESSION_EVENT_TAP: u32 = 1;
@@ -76,12 +88,24 @@ unsafe extern "C" {
     fn CFMachPortInvalidate(port: CFMachPortRef);
     fn CFRunLoopGetCurrent() -> CFRunLoopRef;
     fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+    fn CFRunLoopObserverCreate(
+        allocator: *const c_void,
+        activities: usize,
+        repeats: u8,
+        order: isize,
+        callback: unsafe extern "C" fn(CFRunLoopObserverRef, usize, *mut c_void),
+        context: *mut CFRunLoopObserverContext,
+    ) -> CFRunLoopObserverRef;
+    fn CFRunLoopAddObserver(rl: CFRunLoopRef, observer: CFRunLoopObserverRef, mode: CFStringRef);
+    fn CFRunLoopObserverInvalidate(observer: CFRunLoopObserverRef);
     fn CFRunLoopRun();
     fn CFRunLoopStop(rl: CFRunLoopRef);
+    fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
 }
 
 type YieldCallback = Arc<dyn Fn(YieldAction) + Send + Sync>;
+type TapReady = std::sync::mpsc::Sender<Result<usize, String>>;
 
 struct TapContext {
     tap_port: Mutex<usize>,
@@ -143,9 +167,10 @@ impl Drop for MacOsPhysicalInputMonitor {
     fn drop(&mut self) {
         if self.run_loop_addr != 0 {
             let rl = self.run_loop_addr as CFRunLoopRef;
-            // SAFETY: `CFRunLoopStop` is documented thread-safe for stopping a live run loop.
+            // SAFETY: Stop is thread-safe. The entry observer retained our reference.
             unsafe {
                 CFRunLoopStop(rl);
+                CFRelease(rl);
             }
         }
         if let Some(handle) = self.join_handle.take() {
@@ -154,7 +179,21 @@ impl Drop for MacOsPhysicalInputMonitor {
     }
 }
 
-fn run_tap_loop(ctx: &Arc<TapContext>, tx: &std::sync::mpsc::Sender<Result<usize, String>>) {
+unsafe extern "C" fn tap_ready(_: CFRunLoopObserverRef, _: usize, info: *mut c_void) {
+    // SAFETY: The non-repeating observer runs on the thread borrowing `tx`
+    // and is invalidated before that borrow ends.
+    unsafe {
+        let tx = &*info.cast::<TapReady>();
+        let rl = CFRunLoopGetCurrent();
+        CFRetain(rl);
+        if tx.send(Ok(rl as usize)).is_err() {
+            CFRunLoopStop(rl);
+            CFRelease(rl);
+        }
+    }
+}
+
+fn run_tap_loop(ctx: &Arc<TapContext>, tx: &TapReady) {
     let mask = (1u64 << K_CG_EVENT_LEFT_MOUSE_DOWN)
         | (1u64 << K_CG_EVENT_RIGHT_MOUSE_DOWN)
         | (1u64 << K_CG_EVENT_MOUSE_MOVED)
@@ -209,11 +248,34 @@ fn run_tap_loop(ctx: &Arc<TapContext>, tx: &std::sync::mpsc::Sender<Result<usize
         rl
     };
 
-    let _ = tx.send(Ok(rl as usize));
-
-    // SAFETY: Blocks until `Drop` calls `CFRunLoopStop`.
+    // A stop issued before CFRunLoopRun enters its first mode can be lost.
+    // Publish readiness from inside that mode, not from the preceding line.
+    let mut context = CFRunLoopObserverContext {
+        version: 0,
+        info: std::ptr::from_ref(tx).cast_mut().cast(),
+        retain: None,
+        release: None,
+        copy_description: None,
+    };
+    // SAFETY: The observer borrows the sender only for this run. Invalidate
+    // it on the same thread before releasing the source and tap context.
     unsafe {
-        CFRunLoopRun();
+        let observer = CFRunLoopObserverCreate(
+            null(),
+            K_CF_RUN_LOOP_ENTRY,
+            0,
+            0,
+            tap_ready,
+            &raw mut context,
+        );
+        if observer.is_null() {
+            let _ = tx.send(Err("CFRunLoopObserverCreate returned null".to_owned()));
+        } else {
+            CFRunLoopAddObserver(rl, observer, kCFRunLoopCommonModes);
+            CFRunLoopRun();
+            CFRunLoopObserverInvalidate(observer);
+            CFRelease(observer);
+        }
         CFMachPortInvalidate(tap);
         CFRelease(source);
         CFRelease(tap);

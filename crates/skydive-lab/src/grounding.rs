@@ -280,10 +280,8 @@ pub async fn evaluate_grounding_live(
         );
         let prefix = ConversationPrefix::new(DEFAULT_COPILOT_MODEL, &prompt, ExecutionMode::Act);
         let bundle = TemporalVisionBundle {
-            prev_keyframe_webp: None,
             curr_screen_webp: webp,
-            cursor_crop_2x_webp: None,
-            inspect_summary: None,
+            ..TemporalVisionBundle::default()
         };
 
         let (tx, mut rx) = mpsc::channel(16);

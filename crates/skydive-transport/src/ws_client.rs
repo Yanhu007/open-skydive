@@ -1,6 +1,5 @@
 //! Remote HTTP/2 WebSocket `SkyLink v1` binary multiplexing client connector.
 
-use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
 use skydive_proto::{Envelope, FrameFlags, FrameType, ServerEvent};
 use tokio_tungstenite::connect_async;
@@ -21,31 +20,14 @@ pub async fn connect_remote_skylink(ws_url: &str) -> Result<ClientTransport, Tra
     let (mut ws_sink, mut ws_rx) = ws_stream.split();
 
     tokio::spawn(async move {
-        loop {
+        'bridge: loop {
             tokio::select! {
-                maybe_ev = bridge_server.recv_event() => {
-                    let Some(ev) = maybe_ev else { break; };
-                    let Ok(json) = serde_json::to_vec(&ev) else { continue; };
-                    let Ok(env) = Envelope::new(FrameType::ControlJson, FrameFlags::NONE, json) else { continue; };
-                    let Ok(encoded) = env.encode() else { continue; };
-                    if ws_sink.send(Message::Binary(encoded)).await.is_err() {
-                        break;
-                    }
-                }
-                maybe_frame = screen_slot.recv() => {
-                    let Some(frame) = maybe_frame else { break; };
-                    let (flags, payload) = frame.encode_with_flags();
-                    let Ok(env) = Envelope::new(FrameType::ScreenFrameWebP, flags, payload) else { continue; };
-                    let Ok(encoded) = env.encode() else { continue; };
-                    if ws_sink.send(Message::Binary(encoded)).await.is_err() {
-                        break;
-                    }
-                }
+                biased;
                 maybe_msg = ws_rx.next() => {
                     let Some(Ok(msg)) = maybe_msg else { break; };
                     match msg {
                         Message::Binary(bin) => {
-                            if let Ok(env) = Envelope::decode(Bytes::from(bin.to_vec()))
+                            if let Ok(env) = Envelope::decode(bin)
                                 && env.frame_type == FrameType::ControlJson
                                 && let Ok(srv_ev) = serde_json::from_slice::<ServerEvent>(&env.payload)
                                 && bridge_server.send_event(srv_ev).await.is_err()
@@ -55,6 +37,41 @@ pub async fn connect_remote_skylink(ws_url: &str) -> Result<ClientTransport, Tra
                         }
                         Message::Close(_) => break,
                         _ => {}
+                    }
+                }
+                // Flush the observation before the result that opens its next model turn.
+                maybe_frame = screen_slot.recv() => {
+                    let Some(observation) = maybe_frame else { break; };
+                    let mut frames = Vec::with_capacity(observation.context.len() + 2);
+                    for preview in observation.context {
+                        let (mut flags, payload) = preview.frame.encode_with_flags();
+                        if preview.speech_onset {
+                            flags = flags.union(FrameFlags::SPEECH_ONSET);
+                        }
+                        frames.push((FrameType::ContextFrameWebP, flags, payload));
+                    }
+                    let (flags, payload) = observation.current.encode_with_flags();
+                    frames.push((FrameType::ScreenFrameWebP, flags, payload));
+                    if let Some(crop) = bridge_server.try_take_cursor_crop() {
+                        frames.push((FrameType::CursorCropWebP, FrameFlags::NONE, crop.encode()));
+                    }
+                    for (kind, flags, payload) in frames {
+                        let Ok(encoded) = Envelope::new(kind, flags, payload).and_then(|env| env.encode()) else {
+                            tracing::error!("invalid outgoing SkyLink observation");
+                            break 'bridge;
+                        };
+                        if ws_sink.send(Message::Binary(encoded)).await.is_err() {
+                            break 'bridge;
+                        }
+                    }
+                }
+                maybe_ev = bridge_server.recv_event() => {
+                    let Some(ev) = maybe_ev else { break; };
+                    let Ok(json) = serde_json::to_vec(&ev) else { continue; };
+                    let Ok(env) = Envelope::new(FrameType::ControlJson, FrameFlags::NONE, json) else { continue; };
+                    let Ok(encoded) = env.encode() else { continue; };
+                    if ws_sink.send(Message::Binary(encoded)).await.is_err() {
+                        break;
                     }
                 }
             }

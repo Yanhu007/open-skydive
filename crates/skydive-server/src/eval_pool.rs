@@ -73,6 +73,7 @@ fn category(err: &CopilotClientError) -> &'static str {
     match err {
         CopilotClientError::Auth(_) => "auth",
         CopilotClientError::Http(_) => "transport",
+        CopilotClientError::ReceiverClosed => "receiver_closed",
         CopilotClientError::ApiStatus { .. } => "api",
         CopilotClientError::Upstream(ResponseTransport::WebSocket) => "ws_upstream",
         CopilotClientError::Upstream(ResponseTransport::Sse) => "sse_upstream",
@@ -392,12 +393,7 @@ mod tests {
         };
         let mut prefix = ConversationPrefix::new("model", "private input", ExecutionMode::Act);
         prefix.set_efforts(ReasoningEffort::High, ReasoningEffort::Low);
-        let tail = TemporalVisionBundle {
-            prev_keyframe_webp: None,
-            curr_screen_webp: bytes::Bytes::new(),
-            cursor_crop_2x_webp: None,
-            inspect_summary: None,
-        };
+        let tail = TemporalVisionBundle::default();
         let (tx, mut rx) = mpsc::channel(2);
         let error = meter
             .stream_turn(&prefix, &tail, tx)
@@ -459,12 +455,7 @@ mod tests {
             CopilotResponsesClient::new(provider(format!("http://{}", listener.local_addr()?)))?;
         let server = tokio::spawn(async move { axum::serve(listener, api).await });
         let prefix = ConversationPrefix::new("model", "test", ExecutionMode::Act);
-        let tail = TemporalVisionBundle {
-            prev_keyframe_webp: None,
-            curr_screen_webp: bytes::Bytes::new(),
-            cursor_crop_2x_webp: None,
-            inspect_summary: None,
-        };
+        let tail = TemporalVisionBundle::default();
         for expected in ["sse_upstream", "sse_eof"] {
             let (tx, mut rx) = mpsc::channel(4);
             let error = client

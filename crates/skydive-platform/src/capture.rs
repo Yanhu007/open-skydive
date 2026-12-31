@@ -1,6 +1,7 @@
 //! Cross-platform RGBA frame encoding to WebP, `2x` cursor crop extraction,
 //! and `SkyLink v1` `ScreenFramePayload` assembly.
 
+use std::borrow::Cow;
 use std::io::Cursor;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -34,8 +35,7 @@ pub fn current_unix_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// Encodes tightly packed RGBA8 pixels into a lossless WebP byte buffer.
-pub fn encode_rgba_to_webp(width: u32, height: u32, rgba: &[u8]) -> Result<Bytes, PlatformError> {
+fn checked_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<&[u8], PlatformError> {
     let expected = (width as usize)
         .saturating_mul(height as usize)
         .saturating_mul(4);
@@ -45,43 +45,44 @@ pub fn encode_rgba_to_webp(width: u32, height: u32, rgba: &[u8]) -> Result<Bytes
             rgba.len()
         )));
     }
+    Ok(&rgba[..expected])
+}
+
+/// Encodes tightly packed RGBA8 pixels into a lossless WebP byte buffer.
+pub fn encode_rgba_to_webp(width: u32, height: u32, rgba: &[u8]) -> Result<Bytes, PlatformError> {
+    let rgba = checked_rgba(width, height, rgba)?;
     let mut out = Vec::new();
     let encoder = WebPEncoder::new_lossless(Cursor::new(&mut out));
     encoder
-        .write_image(&rgba[..expected], width, height, ColorType::Rgba8.into())
+        .write_image(rgba, width, height, ColorType::Rgba8.into())
         .map_err(|e| PlatformError::Capture(format!("WebP encode failed: {e}")))?;
     Ok(Bytes::from(out))
 }
 
-/// Downscales an RGBA8 frame using fast box/nearest sampling when wider than `max_width`.
+/// Downscales an RGBA8 frame using nearest sampling when wider than `max_width`.
 pub fn downscale_rgba_if_needed(
     width: u32,
     height: u32,
     rgba: &[u8],
     max_width: u32,
 ) -> (u32, u32, Vec<u8>) {
+    let (w, h, pixels) = scaled_rgba(width, height, rgba, max_width);
+    (w, h, pixels.into_owned())
+}
+
+fn scaled_rgba(width: u32, height: u32, rgba: &[u8], max_width: u32) -> (u32, u32, Cow<'_, [u8]>) {
     if width <= max_width || max_width == 0 || width == 0 || height == 0 {
-        return (width, height, rgba.to_vec());
+        return (width, height, Cow::Borrowed(rgba));
     }
     let dst_w = max_width;
     let dst_h = ((u64::from(height) * u64::from(dst_w)) / u64::from(width)).max(1);
-    let dst_h = u32::try_from(dst_h).unwrap_or(1);
+    let dst_h = u32::try_from(dst_h).expect("downscaling cannot increase the height");
 
-    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
-    for dy in 0..dst_h {
-        let sy =
-            usize::try_from((u64::from(dy) * u64::from(height)) / u64::from(dst_h)).unwrap_or(0);
-        let src_row = sy * (width as usize) * 4;
-        let dst_row = (dy as usize) * (dst_w as usize) * 4;
-        for dx in 0..dst_w {
-            let sx =
-                usize::try_from((u64::from(dx) * u64::from(width)) / u64::from(dst_w)).unwrap_or(0);
-            let sp = src_row + sx * 4;
-            let dp = dst_row + (dx as usize) * 4;
-            out[dp..dp + 4].copy_from_slice(&rgba[sp..sp + 4]);
-        }
-    }
-    (dst_w, dst_h, out)
+    (
+        dst_w,
+        dst_h,
+        Cow::Owned(resize_rgba_exact(width, height, rgba, dst_w, dst_h)),
+    )
 }
 
 /// Extracts a native-resolution square crop (`crop_px x crop_px`, e.g. `256`) centered around
@@ -126,7 +127,7 @@ pub fn diff_rgba_frame(
     frame: &CapturedRgbaFrame,
     detector: &mut SettlementDetector,
 ) -> FrameDiffReport {
-    let (w, h, scaled) = downscale_rgba_if_needed(frame.width, frame.height, &frame.rgba, 320);
+    let (w, h, scaled) = scaled_rgba(frame.width, frame.height, &frame.rgba, 320);
     detector.push_rgba_frame(w as usize, h as usize, &scaled)
 }
 
@@ -142,6 +143,7 @@ pub fn build_focused_screen_frame_payload(
     let Some((left, top, right, bottom)) = focus_rect else {
         return build_screen_frame_payload(frame, detector, max_width);
     };
+    checked_rgba(frame.width, frame.height, &frame.rgba)?;
     let (w, h, mut scaled) =
         downscale_rgba_if_needed(frame.width, frame.height, &frame.rgba, max_width);
     if frame.width > 0 && frame.height > 0 && w > 0 && h > 0 {
@@ -194,8 +196,8 @@ pub fn build_screen_frame_payload(
     detector: &mut SettlementDetector,
     max_width: u32,
 ) -> Result<(ScreenFramePayload, FrameDiffReport), PlatformError> {
-    let (w, h, scaled) =
-        downscale_rgba_if_needed(frame.width, frame.height, &frame.rgba, max_width);
+    checked_rgba(frame.width, frame.height, &frame.rgba)?;
+    let (w, h, scaled) = scaled_rgba(frame.width, frame.height, &frame.rgba, max_width);
     let diff = detector.push_rgba_frame(w as usize, h as usize, &scaled);
     let webp_bytes = encode_rgba_to_webp(w, h, &scaled)?;
 
@@ -322,7 +324,7 @@ pub fn compose_multi_display_frame(
     let strip_w = ((total_w * 18) / 100).clamp(64, total_w / 3);
     let active_target_w = total_w.saturating_sub(strip_w + divider_px).max(160);
 
-    let (act_w, act_h, act_rgba) = downscale_rgba_if_needed(
+    let (act_w, act_h, act_rgba) = scaled_rgba(
         active_frame.width,
         active_frame.height,
         &active_frame.rgba,
@@ -421,42 +423,37 @@ pub fn build_multi_display_frame_payload(
     ),
     PlatformError,
 > {
-    let (composed, layout) =
-        compose_multi_display_frame(active_frame, secondary_frames, max_total_width);
-    let diff = detector.push_rgba_frame(
-        composed.width as usize,
-        composed.height as usize,
-        &composed.rgba,
-    );
-    let webp_bytes = encode_rgba_to_webp(composed.width, composed.height, &composed.rgba)?;
-    let payload = ScreenFramePayload {
-        capture_ntp_ms: composed.capture_ntp_ms,
-        display_id: composed.display_id,
-        width: u16::try_from(composed.width).unwrap_or(u16::MAX),
-        height: u16::try_from(composed.height).unwrap_or(u16::MAX),
-        dirty_grid_256bit: diff.dirty_grid_256bit,
-        frame_generation,
-        webp_bytes,
+    let (mut payload, diff, layout) = if secondary_frames.is_empty() {
+        let (payload, diff) = build_screen_frame_payload(active_frame, detector, max_total_width)?;
+        (payload, diff, None)
+    } else {
+        for frame in std::iter::once(active_frame).chain(secondary_frames) {
+            checked_rgba(frame.width, frame.height, &frame.rgba)?;
+        }
+        let (composed, layout) =
+            compose_multi_display_frame(active_frame, secondary_frames, max_total_width);
+        let (payload, diff) = build_screen_frame_payload(&composed, detector, 0)?;
+        (payload, diff, layout)
     };
+    payload.frame_generation = frame_generation;
     Ok((payload, diff, layout))
 }
 
 fn resize_rgba_exact(src_w: u32, src_h: u32, rgba: &[u8], dst_w: u32, dst_h: u32) -> Vec<u8> {
     let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
-    for dy in 0..dst_h {
-        let sy = usize::try_from((u64::from(dy) * u64::from(src_h)) / u64::from(dst_h.max(1)))
-            .unwrap_or(0)
-            .min(src_h.saturating_sub(1) as usize);
-        let src_row = sy * (src_w as usize) * 4;
-        let dst_row = (dy as usize) * (dst_w as usize) * 4;
-        for dx in 0..dst_w {
-            let sx = usize::try_from((u64::from(dx) * u64::from(src_w)) / u64::from(dst_w.max(1)))
-                .unwrap_or(0)
-                .min(src_w.saturating_sub(1) as usize);
-            let sp = src_row + sx * 4;
-            let dp = dst_row + (dx as usize) * 4;
-            if sp + 4 <= rgba.len() {
-                out[dp..dp + 4].copy_from_slice(&rgba[sp..sp + 4]);
+    // The exact column mapping is identical on every row, even at fractional scales.
+    let source = |index, src, dst| {
+        usize::try_from(u64::from(index) * u64::from(src) / u64::from(dst))
+            .expect("source coordinate fits its u32 dimension")
+    };
+    let columns: Vec<_> = (0..dst_w).map(|x| source(x, src_w, dst_w) * 4).collect();
+    for (y, row) in (0..dst_h).zip(out.chunks_exact_mut(dst_w as usize * 4)) {
+        let sy = source(y, src_h, dst_h);
+        let offset = sy * src_w as usize * 4;
+        for (pixel, &x) in row.chunks_exact_mut(4).zip(&columns) {
+            let start = offset + x;
+            if let Some(src) = rgba.get(start..start + 4) {
+                pixel.copy_from_slice(src);
             }
         }
     }

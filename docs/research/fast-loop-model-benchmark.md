@@ -4,6 +4,25 @@
 **Endpoints:** `wss://api.githubcopilot.com/responses` (`ws:/responses`, default) with automatic fallback to `POST https://api.githubcopilot.com/responses` (warm HTTP/2 streaming SSE)  
 **Test Payload:** Real desktop screenshot (`1280x720` WebP, 22,248 bytes) + `open-skydive` system prompt + single-line DSL task (`Open Calculator and compute 15 * 24.`).
 
+**Follow-up, 2026-12-27:** the [first-input study](miniskydive-realtime-comparison.md#first-input-request-timing)
+separates first response, first text, complete mutation and executor
+receipt. It compares matched Terra requests, not the historical model
+ranking below. The default remains WS. The SSE client no longer waits for
+HTTP EOF after an explicit `response.completed`.
+
+**Follow-up, 2026-12-28:** [prewarmed versus previously used sockets](miniskydive-realtime-comparison.md#socket-history-without-desktop-input)
+separates connection setup from first-request latency. Two independent
+used sockets beat fresh prewarm on nine common correct proposals, but
+only two triples matched on cached tokens. No task-level speed claim or
+change to the connection policy.
+
+**After integrating independent review:** the [two-window repeat](miniskydive-realtime-comparison.md#socket-history-and-long-tails)
+directly counted prior responses on the serving socket. On eight cache-matched
+triples, median time to the first parsed mutation was 2,164 ms on new prewarm
+and 1,332 / 1,453 ms on two used sockets. Only one of six end-to-end tasks
+completed in both arms. Keep the transport default. A separate fix releases
+an abandoned stream without waiting for another upstream delta.
+
 ---
 
 ## 1. Model TTFT & DSL Compliance Benchmark

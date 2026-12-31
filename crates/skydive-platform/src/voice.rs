@@ -212,7 +212,12 @@ impl LocalSttClient {
             SttBackend::WhisperCppLoopback { endpoint, .. } => {
                 let target = validate_loopback_stt_endpoint(endpoint)?;
                 let wav = encode_pcm16_wav(samples, STT_SAMPLE_RATE_16K);
-                post_loopback_multipart_wav(&target, &wav).await
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    post_loopback_multipart_wav(&target, &wav),
+                )
+                .await
+                .map_err(|_| PlatformError::Capture("local transcription timed out".to_owned()))?
             }
             SttBackend::OnnxRuntimeLocal { family, model_path } => {
                 if !model_path.exists() {
@@ -278,11 +283,18 @@ async fn post_loopback_multipart_wav(
 
     let mut raw = Vec::new();
     stream
+        .take(65_537)
         .read_to_end(&mut raw)
         .await
         .map_err(|e| PlatformError::Capture(format!("local STT read failed: {e}")))?;
 
-    let response_str = String::from_utf8_lossy(&raw);
+    if raw.len() > 65_536 {
+        return Err(PlatformError::Capture(
+            "local transcript exceeds 64 KiB".into(),
+        ));
+    }
+    let response_str = std::str::from_utf8(&raw)
+        .map_err(|_| PlatformError::Capture("local transcript is not UTF-8".into()))?;
     let (headers, resp_body) = response_str.split_once("\r\n\r\n").ok_or_else(|| {
         PlatformError::Capture("malformed HTTP response from local STT".to_owned())
     })?;
@@ -301,8 +313,7 @@ async fn post_loopback_multipart_wav(
     }
     if !(200..300).contains(&status_code) {
         return Err(PlatformError::Capture(format!(
-            "local STT returned HTTP {status_code}: {}",
-            resp_body.trim()
+            "local STT returned HTTP {status_code}"
         )));
     }
 
@@ -311,7 +322,9 @@ async fn post_loopback_multipart_wav(
     {
         return Ok(text.trim().to_owned());
     }
-    Ok(resp_body.trim().to_owned())
+    Err(PlatformError::Capture(
+        "local STT response has no JSON text field".into(),
+    ))
 }
 
 /// Configuration for [`NoiseEscapingVad`].
@@ -600,8 +613,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let _ = sock.read(&mut buf).await;
+            let mut buf = Vec::new();
+            sock.read_to_end(&mut buf).await.unwrap();
             let body = r#"{"text":"open notepad and type hello"}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -625,8 +638,8 @@ mod tests {
         let addr2 = listener2.local_addr().unwrap();
         let server2 = tokio::spawn(async move {
             let (mut sock, _) = listener2.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let _ = sock.read(&mut buf).await;
+            let mut buf = Vec::new();
+            sock.read_to_end(&mut buf).await.unwrap();
             let resp = "HTTP/1.1 302 Found\r\nLocation: https://evil.example/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             let _ = sock.write_all(resp.as_bytes()).await;
         });

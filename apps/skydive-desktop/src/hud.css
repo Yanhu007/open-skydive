@@ -332,6 +332,26 @@ body {
   filter: brightness(1.08);
 }
 
+#approval-banner {
+  max-width: 100%;
+  border-color: var(--warning);
+  white-space: nowrap;
+}
+
+#approval-reason {
+  color: var(--warning);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#approval-banner button {
+  flex-shrink: 0;
+}
+
+#decline-action {
+  background: var(--danger);
+}
+
 .hidden {
   display: none !important;
 }

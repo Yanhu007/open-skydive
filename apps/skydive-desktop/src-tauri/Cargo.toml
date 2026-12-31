@@ -9,6 +9,7 @@ publish.workspace = true
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+cpal = "0.16"
 serde.workspace = true
 serde_json.workspace = true
 skydive-copilot.workspace = true
@@ -17,6 +18,7 @@ skydive-proto.workspace = true
 skydive-server.workspace = true
 skydive-transport.workspace = true
 tauri = { version = "2", features = ["macos-private-api"] }
+tauri-plugin-global-shortcut = "2"
 tokio.workspace = true
 tracing.workspace = true
 

@@ -29,6 +29,12 @@ pub struct JsonRpcRequest {
     pub params: Value,
 }
 
+impl JsonRpcRequest {
+    pub fn is_computer_task(&self) -> bool {
+        self.method == "tools/call" && self.id.is_some() && self.params["name"] == "computer_task"
+    }
+}
+
 /// Outgoing JSON-RPC 2.0 response envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcResponse {
@@ -57,6 +63,10 @@ pub struct JsonRpcError {
 pub trait McpBackend: Send + Sync {
     /// Starts or executes a `computer_task`.
     fn run_task(&self, args: ComputerTaskArgs) -> Value;
+    /// Notify the requesting host when the task can accept steering.
+    fn run_task_with_start(&self, args: ComputerTaskArgs, _started: &dyn Fn(&str)) -> Value {
+        self.run_task(args)
+    }
     /// Steers an active task.
     fn steer_task(&self, args: ComputerSteerArgs) -> Value;
     /// Draws screen annotations.
@@ -81,6 +91,14 @@ impl<B: McpBackend> McpDispatcher<B> {
 
     /// Handles a single JSON-RPC 2.0 request and returns a response (if `id` was present).
     pub fn handle(&self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
+        self.handle_with_progress(req, &|_| {})
+    }
+
+    pub fn handle_with_progress(
+        &self,
+        req: JsonRpcRequest,
+        notify: &dyn Fn(Value),
+    ) -> Option<JsonRpcResponse> {
         let id = req.id?;
         let resp = match req.method.as_str() {
             "initialize" => ok_response(
@@ -92,13 +110,18 @@ impl<B: McpBackend> McpDispatcher<B> {
                 }),
             ),
             "tools/list" => ok_response(id, json!({ "tools": tool_catalog() })),
-            "tools/call" => self.handle_tool_call(id, &req.params),
+            "tools/call" => self.handle_tool_call(id, &req.params, notify),
             other => err_response(id, -32601, format!("method not found: `{other}`")),
         };
         Some(resp)
     }
 
-    fn handle_tool_call(&self, id: Value, params: &Value) -> JsonRpcResponse {
+    fn handle_tool_call(
+        &self,
+        id: Value,
+        params: &Value,
+        notify: &dyn Fn(Value),
+    ) -> JsonRpcResponse {
         let Some(name) = params.get("name").and_then(Value::as_str) else {
             return err_response(id, -32602, "missing `name` in tools/call params".to_owned());
         };
@@ -109,7 +132,13 @@ impl<B: McpBackend> McpDispatcher<B> {
 
         let result_val = match name {
             "computer_task" => match serde_json::from_value::<ComputerTaskArgs>(args) {
-                Ok(parsed) => self.backend.run_task(parsed),
+                Ok(parsed) => self.backend.run_task_with_start(parsed, &|task_id| {
+                    notify(json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/skydive/task_started",
+                        "params": { "task_id": task_id, "request_id": id },
+                    }));
+                }),
                 Err(e) => return err_response(id, -32602, e.to_string()),
             },
             "computer_steer" => match serde_json::from_value::<ComputerSteerArgs>(args) {
@@ -131,6 +160,7 @@ impl<B: McpBackend> McpDispatcher<B> {
         ok_response(
             id,
             json!({
+                "isError": matches!(result_val["status"].as_str(), Some("failed" | "busy")),
                 "content": [{ "type": "text", "text": result_val.to_string() }]
             }),
         )
