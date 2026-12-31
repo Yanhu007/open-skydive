@@ -347,11 +347,12 @@ activity policy or an instant-route speed claim.
    separated screenshot delivery from local transfer, decode and inter-read
    gaps. Even an in-memory source with dense wakeups missed three completion
    budgets. Do not pursue a faster sensor alone or retune the timers.
-2. For applications without a reliable activity signal, require a separate
-   outcome witness before claiming a durable result. Test equal visible
-   prefixes with different eventual outcomes, including after the deadline.
-   Do not use page labels, individual delays, task IDs or the scoring oracle
-   to decide when to stop.
+2. The [application transaction study](../research/miniskydive-realtime-comparison.md#application-commits-and-retained-outcomes)
+   also rules out a matching commit as generic proof of completion. Treat
+   an event as a reason to verify, not as authority to finish or retry.
+   A future proposal needs evidence of the intended content and the end of
+   the application's pending work. Do not use page labels, known delays,
+   task IDs or the scoring oracle to decide when to stop.
 3. Freeze new applications and compare both clocks against `main` and the
    preceding build again. Deferred release evidence does not explain a
    measured phase failure. Keep the recording and live-provider work below

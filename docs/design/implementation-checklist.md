@@ -6,9 +6,10 @@ This document is the end-to-end delivery checklist for `open-skydive` (Stage 0 t
 
 ## Realtime convergence tracker
 
-**2026-12-30 | [PR #24](https://github.com/Yanhu007/open-skydive/pull/24) | Core frozen; speed verdict: FAIL.**
-The [three-way regression and feasibility check](../research/miniskydive-realtime-comparison.md#reduced-core-and-the-settlement-floor)
-rule out meeting the measured targets through faster capture alone.
+**2026-12-31 | [PR #24](https://github.com/Yanhu007/open-skydive/pull/24) | Core frozen; speed verdict: FAIL.**
+Neither [faster capture alone](../research/miniskydive-realtime-comparison.md#reduced-core-and-the-settlement-floor)
+nor the [scoped application commit](../research/miniskydive-realtime-comparison.md#application-commits-and-retained-outcomes)
+met the measured targets. The prototype is not a product option.
 Stop adding features to the realtime loop. This is the active order of work;
 the milestone history below records what was tried, not what should ship.
 Check an item only with its revision and evidence. Record failures separately
@@ -59,13 +60,19 @@ used an isolated `CARGO_TARGET_DIR` and unchanged protections and deadlines.
 
 - [x] **C2.1 Development baseline (`c9a640f`).** Freeze three release builds, instant router only, all 128 old inputs and six arm orders. Initial images matched on all 384 starts. The full and reduced builds retained identical outcomes including the same 23 misses. Keep [continuous capture](../research/miniskydive-realtime-comparison.md#continuous-capture-and-direct-read-priority) and the 118 tracking controls separate.
 - [x] **C2.2 Local decomposition (`c9a640f`).** Measure screenshot delivery, bridge, decode and gaps separately. Replay masking and encoding off the task clock. Verified completion failed in all four families, even without inference.
-- [ ] **C2.3 Live comparison.** The candidate failed the non-interactive login check. Keep the previously authorized binary unchanged. With silent access on the actual builds, freeze matched goals, provider settings and order before measuring. Include lost first passes, retries and all starts. Do not pool cold, warm, scripted and zero-model paths.
+- [ ] **C2.3 Live comparison.** The frozen core (`22dad5d9cc39`) still lacked non-interactive login access on 2026-12-31. The previously authorized binary is unchanged. With silent access on the actual builds, freeze matched goals, provider settings and order before measuring. Include lost first passes, retries and all starts. Do not pool cold, warm, scripted and zero-model paths.
 
 ### 3. Test feasibility before expanding scope
 
 - [x] **C3.0 Stop the capture-only hypothesis (`c9a640f`).** A memory source with 120 Hz synthetic wakes still returned intermediate pixels on 32/32 delayed inputs. The unchanged 50 ms minimum exceeds three recomputed family budgets. No native listener or capture rollout.
-- [ ] **C3.1 Conditional prototype.** Only reopen for a new, falsifiable outcome signal scoped to the recipient and action. Time-box one lab prototype to **4-6 hours**. Distinguish receipts, visual changes and durable outcomes. Include identical prefixes followed by opposite outcomes, lost signals, withdrawal, replacement and takeover. Retain the guarded fallback when evidence is absent.
-- [ ] **C3.2 Decision.** Stop if the measured critical path alone exceeds any family budget, or if safety, first pass or work regresses. Recompute from frozen pairs. No timer tuning to fit examples. Investigate live inference separately.
+- [x] **C3.1 Bounded lab prototype (`c9a640f`, patch SHA-256 prefix `ec4f4379ccdf`).** Tested a versioned transaction receipt and one fresh authorized frame in an isolated build. The complete window retained 125/128 effects versus 103/128 on the reduced core and 96/128 on pinned `main`. An exact commit can be followed by a compensating write. The normal path remained in place for unregistered applications.
+- [x] **C3.2 Decision: stop.** On all four families, the prototype's median time from input return to executor return alone exceeded the entire completion budget against `main`. The first-input gate also failed. Do not change defaults, shorten timers or spend the independent holdout on this approach. Reopen only for a different mechanism that addresses both outcome finality and the latency floor. Live inference remains separate under C2.3.
+
+**Incomplete evidence, not a pass:** macOS Secure Input interrupted window B
+after 356/384 starts. Preserve the failed start and immutable prefix. The
+last 28 starts and 232 separate browser controls remain unrun. Keep
+unscored calibration, the 512 storage-only cases and the 32 cancellation
+checks separate from application results.
 
 ### 4. Independent acceptance
 

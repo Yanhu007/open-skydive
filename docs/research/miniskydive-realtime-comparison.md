@@ -12,6 +12,12 @@ The [decision-age audit](#decision-age-audit) and
 [tracking handoff and position checks](#tracking-handoff-and-position-checks)
 inform the [visual reliability plan](../design/implementation-roadmap.md#visual-reliability-plan).
 
+**[Application commits and retained outcomes](#application-commits-and-retained-outcomes):**
+the isolated prototype waited for a specific application transaction and
+then took one fresh frame. It improved delayed read-back against the
+reduced core, but missed the speed gates against `main`. A commit can
+contain the wrong value or be superseded. Do not ship this shortcut.
+
 **[Reduced core and the settlement floor](#reduced-core-and-the-settlement-floor):**
 the cleanup preserved the same 105/128 browser outcomes. Faster capture
 alone cannot meet three of the four measured completion budgets. Keep
@@ -3981,3 +3987,116 @@ action and recipient, including withdrawal and missing-signal controls.
 Local SHA-256 prefixes: three-arm plan `eb609a09c1f3`, ledger `46be3dac3616`,
 tracking plan `0a878aefda93`, memory plan `b22b061f0a75`, ledger `3dd3388dfe28`,
 frame-control logs `0ca1f04bd6bf` / `0787a202296f`.
+
+### Application commits and retained outcomes
+
+**2026-12-31.** Can a cooperating application attest to a single action
+early enough to replace visual settlement? A successful input call says
+the event was sent. A screenshot can show an optimistic change. Neither
+establishes that the intended record was written or that it stayed written.
+
+We compared the frozen `4159b98` and `c9a640f` release drivers with an
+isolated build of `c9a640f` that accepted a commit notice. The test used
+the instant router, Guardian and executor with real trusted Chrome events
+on local pages. All other experiments were off. The application wrote
+through a file-backed SQLite transaction (WAL, synchronous `FULL`). Only
+the application backend could issue a notice after `COMMIT` or `ROLLBACK`.
+The page could request a write but could not certify a commit. The host
+registered one operation at a time on its own connection. This is not a
+way to infer causality from arbitrary desktop events.
+
+The prototype bound one operation to its resource, starting revision,
+event kind, tab, document and recipient before dispatch. A matching commit
+had to advance exactly one revision. The host rechecked the original
+recipient and current revision on both sides of a new authorized capture.
+The frame had to be newer than the notice **and** the read request: a
+synchronous write can finish before the injector returns. No capability
+meant ordinary guarded settlement. Losing an expected notice could not
+authorize completion, extend the 800 ms limit or replay input.
+Only this disposable build tested a single post-commit frame instead of
+two stable comparisons. The application could not dispatch a command,
+approve an action or synthesize the instant router's terminal.
+
+The separate evaluator checked the actual value, version, operation and
+UI at return and again after pending application work drained. It reopened
+the database for an offline audit. A late read could invalidate but not
+rescue a start. We also required the final image to match the later full
+screen. No expected values, fault schedule or scoring data reached the
+witness. This tests a cooperative host, not general AX/UIA support, native
+input or a live model. The prototype is not part of the product.
+
+**Timing protocol.** Freeze both windows, all six arm orders, application
+behavior and negative controls before scoring. Each timing window has
+four families: editing a name, changing a selection, pinning an item and
+scrolling to a saved offset. Each family has 24 immediate and eight
+delayed transactions per build. Use new tabs and byte-identical initial
+WebP images. Include the probe's live target recheck in first-input time.
+Measure verified completion only on joint successes. Do not pool windows
+or treat this `source: replay` study as a promotion holdout.
+
+In window A, `main` retained 96/128 outcomes and the reduced core
+103/128. The prototype retained **125/128**, including 29/32 delayed
+transactions. On the three remaining scrolls, the value and UI matched
+but the later full-image hash differed. Keep these as failures. The cause
+of the pixel differences is unknown. No extra input or model request
+was needed. Post-input pulls totaled 128, 384 and 128 respectively.
+
+| Window A, 24 joint successes per family vs `main` | First input P50/P95, main vs probe (ms) | Verified P50/P95, main vs probe (ms) | Entire P50 budget (ms) | Probe after input alone, P50 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Selection | 3.798/4.973 vs 3.587/5.396 | 53.206/89.395 vs 55.514/91.408 | 42.565 | 51.493 |
+| Pin | 4.139/5.182 vs 3.492/4.010 | 55.905/89.344 vs 58.535/95.928 | 44.724 | 53.903 |
+| Rename | 4.379/5.216 vs 3.624/4.355 | 53.932/88.377 vs 54.936/88.664 | 43.146 | 50.632 |
+| Scroll | 9.564/14.620 vs 8.011/14.467 | 72.509/91.461 vs 91.137/107.274 | 58.007 | 81.027 |
+
+The last column excludes both the initial action and independent read.
+Even that interval exceeded the entire budget in every family. Against
+the **reduced core**, the probe cut verified P50 by 67.9-79.7% on 24-28
+joint successes per family. That is not the product comparison. Against
+**pinned main**, neither clock met the median target in any family.
+
+**Coverage limits.** Window B stopped after 356 of 384 starts when the
+post-run check reported macOS Secure Input. Retain that `main` attempt
+as failed, along with a separate stale-frame rejection on the prototype.
+The prefix is not a second complete comparison. The remaining 28 starts
+and the separately frozen 232 browser controls did not run. Do not
+substitute calibration or storage-only controls for them.
+
+In **unscored calibration**, a rollback, lost notification, conflicting
+revision, different action or resource, replacement control or tab, and
+compensation during capture each withheld completion. Simulated takeover
+while waiting or sampling paused the client. There were two counterexamples:
+the client reported completion for a matching commit with the wrong value
+and for a correct commit the application later reversed. Without enrollment,
+ordinary visual settlement also returned before one delayed write.
+
+**What a commit can prove.** Replay the 128 application requests from
+window A against a separate SQLite store, with four branches per request.
+These 512 storage controls issue no new input and are not desktop scores.
+All 512 update statements succeeded; another connection could not see
+their uncommitted writes. Matching the operation and revision excluded all
+128 rollbacks but accepted all 128 transactions that stored the old value.
+Comparing the actual content with the submitted value caught those errors.
+It could not distinguish any of the 128 retained writes from their twins
+that initially committed the correct content and then compensated it in a
+second transaction. Reopening the database confirmed the final values.
+
+Separately, changing one of nine fields in each of the 128 recorded
+notices admitted none of the 1,152 mismatches. In 32 in-memory actor
+controls, pause or stop retired the batch while the provider was blocked
+before or after sampling. Each kept one prior input and issued no more.
+The cancellation watermark took 15/23 microseconds P50/P95. This is
+software cancellation, not a physical takeover measurement.
+
+**Decision: stop.** The experiment disproves a generic completion rule,
+not the usefulness of transaction notifications. A receipt can identify
+when to recheck. It cannot authorize input or certify a goal. Only revisit
+this for an application that can independently attest to the requested
+content and the end of its own pending work, including compensation,
+within the measured budget. A later unrelated user edit is not the same
+as the application withdrawing its own change. Keep normal guarded reads
+and the original promotion criteria.
+
+Local SHA-256 prefixes: prototype patch `ec4f4379ccdf`, driver `09c667c33449`,
+plans A/B/controls `7a347c777f1d` / `8066a11cec22` / `be88c892e51a`,
+A ledger `3fb9a7a31d17`, interrupted B prefix `9ab79ff55803`,
+storage ledger `1e21b347f027`, cancellation ledger `e80db6efebf7`.
