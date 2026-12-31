@@ -38,6 +38,8 @@ use skydive_platform::{
 };
 use skydive_proto::{CommandBody, MouseButton};
 use skydive_server::{CopilotTurnRunner, ScriptedTurnRunner, TurnRunner};
+#[cfg(target_os = "macos")]
+use std::process::{Command, Stdio};
 
 #[tokio::main]
 async fn main() {
@@ -57,6 +59,13 @@ async fn main() {
         Some("authorize-keychain") => {
             if let Err(err) = standalone::check_keychain_access().await {
                 eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+            if args.len() == 1
+                && let Err(err) = std::env::current_exe()
+                    .and_then(|exe| verify_keychain_reuse(&mut Command::new(exe)))
+            {
+                eprintln!("error: cannot confirm reusable Keychain access: {err}");
                 std::process::exit(2);
             }
             println!("This lab executable can read the saved login.");
@@ -89,6 +98,33 @@ async fn main() {
         },
         _ => run_system_benchmarks().await,
     }
+}
+
+#[cfg(target_os = "macos")]
+fn verify_keychain_reuse(lab: &mut Command) -> std::io::Result<()> {
+    // A one-time Allow also satisfies the initial read. Only a new process
+    // with interaction disabled can establish that the next run is ready.
+    let status = lab
+        .args(["authorize-keychain", "--check"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(std::io::Error::other(format!(
+            "Keychain allowed one read, but a new process could not reuse it ({status}). \
+             Choose Always Allow only for a trusted build. No retry was attempted."
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn one_time_access_must_not_report_reusable_authorization() {
+    let mut denied = Command::new("/usr/bin/false");
+    assert!(verify_keychain_reuse(&mut denied).is_err());
+    assert!(denied.get_args().eq(["authorize-keychain", "--check"]));
+    verify_keychain_reuse(&mut Command::new("/usr/bin/true")).expect("silent access");
 }
 
 #[cfg(target_os = "macos")]

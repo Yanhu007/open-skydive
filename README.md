@@ -165,33 +165,40 @@ environment or host credentials for those clients and on other platforms.
 
 #### Reuse Keychain access in local macOS experiments
 
-Live lab runs never open Keychain dialogs, including during a lease
-refresh. To grant access, use the same trusted executable for setup
-and experiments. For example, keep one build outside Cargo's output:
+**Reuse the exact approved executable.** If you already have one, run
+`authorize-keychain --check` on it and keep using it. Do not replace it
+with `cargo run` or a new build. Live runs and lease refreshes never open
+Keychain dialogs. Approval to read the login is not a new GitHub sign-in.
+
+To stage another trusted build, use a fresh slot. On first use only,
+`--init-lab` creates `open-skydive-lab-local` with a non-exportable key
+in the login keychain, separate from desktop signing. It does not grant
+access to the saved login or install a trusted root. Alternatively, set
+`SKYDIVE_LAB_DEVELOPMENT_SHA1` to the full certificate fingerprint of an
+Apple Development identity approved for this project. Lab mode never
+selects a distribution identity or falls back if your selection is missing.
 
 ```sh
 cargo build --locked -p skydive-lab
-mkdir -p .skydive-local/bin
-install -m 700 target/debug/skydive-lab .skydive-local/bin/skydive-lab
-.skydive-local/bin/skydive-lab authorize-keychain
-.skydive-local/bin/skydive-lab authorize-keychain --check
+bash scripts/macos-local-identity.sh --init-lab
+bash scripts/macos-local-identity.sh --lab target/debug/skydive-lab baseline
+.skydive-local/signed-lab/baseline/skydive-lab authorize-keychain --check
 ```
 
-Choose **Always Allow** for this executable and the open-skydive login
-if you want macOS to remember your decision. **Allow** is one-time only.
-Neither command contacts GitHub or prints the grant. `--check` tests
-access without prompting. Use `.skydive-local/bin/skydive-lab` for later
-runs, not `cargo run`. A locked keychain, a revoked grant or a different
-code signature can require attention. After replacing the binary, run
-`--check` again. Identify the actual build in benchmark reports; a
-pinned copy is not automatically updated by a source change.
+If the login exists and the keychain is unlocked but the check fails, run
+`authorize-keychain` **without** `--check` on that copy only. Choose
+**Always Allow** for the trusted program and the open-skydive login if
+you want macOS to remember it. **Allow** grants one read. Setup now runs
+a fresh, non-interactive process before reporting reusable access. Neither
+command contacts GitHub or prints the grant.
 
-For repeated development builds, use a separate staging path and the
-same **project-specific** signing identity and identifier on every
-trusted build. Check access before any live run. The first signed build
-may need its own approval. Do not re-sign the pinned baseline, grant
-access to all applications, or substitute a previously approved binary
-for the candidate under test.
+`--lab` signs a copy with the fixed identifier `dev.open-skydive.lab.local`
+and verifies its signer. It will not overwrite a slot. **A matching signature
+requirement is not proof of Keychain access.** On the tested Mac, signing
+unchanged code again preserved access, but changing the code required a
+separate decision even with the same local certificate and identifier.
+Check each build before a comparison, record its actual digest, and do not
+substitute a previously approved binary or grant access to all applications.
 
 ### Local button requests
 
